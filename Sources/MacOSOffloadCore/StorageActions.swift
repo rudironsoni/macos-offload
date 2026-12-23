@@ -27,14 +27,19 @@ public struct StorageActions {
 
         if createImages {
             if !fileManager.fileExists(atPath: config.deviceStoreImage) {
-                let command = hdiutilCreateCommand(
+                let images = DiskImageTool(runner: runner)
+                actions.append(contentsOf: images.createPlan(
                     imagePath: config.deviceStoreImage,
                     size: "900g",
                     volumeName: "XcodeSimulatorDevices"
-                )
-                actions.append(command.map(\.shellQuoted).joined(separator: " "))
+                ))
                 if !dryRun {
-                    try runOrThrow(command)
+                    try images.create(
+                        imagePath: config.deviceStoreImage,
+                        size: "900g",
+                        volumeName: "XcodeSimulatorDevices",
+                        fileManager: fileManager
+                    )
                 }
             }
 
@@ -53,7 +58,7 @@ public struct StorageActions {
         let mountPoint = kind == .devices ? config.deviceMount : config.cacheMount
         let imagePath = kind == .devices ? config.deviceStoreImage : config.cacheImage
 
-        if isMounted(mountPoint) {
+        if try isMounted(mountPoint) {
             return ["already mounted \(mountPoint.shellQuoted)"]
         }
 
@@ -73,16 +78,7 @@ public struct StorageActions {
             }
         }
 
-        let command = [
-            "/usr/bin/hdiutil",
-            "attach",
-            imagePath,
-            "-mountpoint",
-            mountPoint,
-            "-nobrowse",
-            "-owners",
-            "on"
-        ]
+        let command = DiskImageTool(runner: runner).attachCommand(imagePath: imagePath, mountPoint: mountPoint)
 
         if !dryRun {
             try runOrThrow(command)
@@ -94,7 +90,7 @@ public struct StorageActions {
 
     public func unmount(_ kind: MountKind, config: StorageConfig, dryRun: Bool) throws -> [String] {
         let mountPoint = kind == .devices ? config.deviceMount : config.cacheMount
-        let command = ["/usr/bin/hdiutil", "detach", mountPoint]
+        let command = DiskImageTool(runner: runner).ejectCommand(target: mountPoint, force: false)
 
         if !dryRun {
             try runOrThrow(command)
@@ -214,22 +210,6 @@ public struct StorageActions {
         return actions
     }
 
-    private func hdiutilCreateCommand(imagePath: String, size: String, volumeName: String) -> [String] {
-        [
-            "/usr/bin/hdiutil",
-            "create",
-            "-size",
-            size,
-            "-type",
-            "SPARSEBUNDLE",
-            "-fs",
-            "APFS",
-            "-volname",
-            volumeName,
-            imagePath
-        ]
-    }
-
     private func preflightSystemScope(scope: LaunchdScope, dryRun: Bool) throws {
         guard !dryRun, scope == .system else {
             return
@@ -247,7 +227,7 @@ public struct StorageActions {
             "chmod 0700 \(config.cacheMount.shellQuoted) || true"
         ]
 
-        if isMounted(config.cacheMount) {
+        if try isMounted(config.cacheMount) {
             return actions
         }
 
@@ -276,11 +256,9 @@ public struct StorageActions {
         return actions
     }
 
-    private func isMounted(_ mountPoint: String) -> Bool {
-        guard let result = try? runner.run("/sbin/mount", arguments: [], environment: [:]), result.succeeded else {
-            return false
-        }
-        return TextParsers.mountLine(for: mountPoint, in: result.stdout) != nil
+    /// Throws when the mount table cannot be read: "unknown" must never be taken for "not mounted".
+    private func isMounted(_ mountPoint: String) throws -> Bool {
+        try MountStateFactory.matching(runner).mounts().entry(at: mountPoint) != nil
     }
 
     private func timestamp() -> String {

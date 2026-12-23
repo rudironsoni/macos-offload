@@ -80,9 +80,12 @@ public struct Doctor {
         }
 
         if requireShims {
-            checks.append(executableExists(config.xcrunShim, label: "xcrun wrapper exists"))
-            checks.append(executableExists(config.simctlShim, label: "simctl wrapper exists"))
-            checks.append(executableExists(config.xcodebuildShim, label: "xcodebuild wrapper exists"))
+            for (path, name) in [(config.xcrunShim, "xcrun"), (config.simctlShim, "simctl"), (config.xcodebuildShim, "xcodebuild")] {
+                checks.append(executableExists(path, label: "\(name) wrapper exists"))
+                if let check = shimToolCheck(path, name: name) {
+                    checks.append(check)
+                }
+            }
         }
 
         if validateSimctl {
@@ -91,6 +94,23 @@ public struct Doctor {
         }
 
         return DoctorReport(checks: checks)
+    }
+
+    /// A shim whose tool is gone runs the real command with no check at all. That keeps
+    /// builds working, and it must not look healthy.
+    private func shimToolCheck(_ path: String, name: String) -> DoctorCheck? {
+        guard let body = try? String(contentsOfFile: path, encoding: .utf8),
+              let tool = ShimTemplates.toolPath(inShim: body) else {
+            return nil
+        }
+        if fileManager.isExecutableFile(atPath: tool) {
+            return DoctorCheck(.pass, "\(name) wrapper calls macos-offload", detail: tool)
+        }
+        return DoctorCheck(
+            .fail,
+            "\(name) wrapper calls macos-offload",
+            detail: "\(tool) is missing, so the wrapper runs the real \(name) unchecked; run macos-offload install-shims again"
+        )
     }
 
     private func pathExists(_ path: String, label: String) -> DoctorCheck {
@@ -134,8 +154,15 @@ public struct Doctor {
 
         var checks = [DoctorCheck(.pass, "CoreSimulator Devices is mounted", detail: mountLine)]
 
-        let hdiutilInfo = hdiutilInfo()
-        if hdiutilInfo.contains(config.deviceStoreImage) {
+        let attachments: [DiskImageAttachment]
+        do {
+            attachments = try attachedImages()
+        } catch {
+            // Unknown is not "not attached": say what could not be read.
+            checks.append(Self.unlistableImagesCheck(error))
+            return checks
+        }
+        if !attachments.attachments(of: config.deviceStoreImage).isEmpty {
             checks.append(DoctorCheck(.pass, "CoreSimulator Devices uses managed sparsebundle backend", detail: config.deviceStoreImage))
             return checks
         }
@@ -169,11 +196,17 @@ public struct Doctor {
     private func strictStorageChecks(config: StorageConfig) -> [DoctorCheck] {
         var checks: [DoctorCheck] = []
 
-        let hdiutilInfo = hdiutilInfo()
-        checks.append(sparsebundleCheck(path: config.deviceStoreImage, label: "DeviceSet sparsebundle", hdiutilInfo: hdiutilInfo))
+        let attachments: [DiskImageAttachment]
+        do {
+            attachments = try attachedImages()
+        } catch {
+            return [Self.unlistableImagesCheck(error)]
+        }
+        let isAttached = !attachments.attachments(of: config.deviceStoreImage).isEmpty
+        checks.append(sparsebundleCheck(path: config.deviceStoreImage, label: "DeviceSet sparsebundle", isAttached: isAttached))
         checks.append(mountedAPFSCheck(mountPoint: config.deviceMount, label: "CoreSimulator Devices filesystem is APFS"))
 
-        if hdiutilInfo.contains(config.deviceStoreImage) {
+        if isAttached {
             checks.append(DoctorCheck(.pass, "DeviceSet sparsebundle is attached", detail: config.deviceStoreImage))
         } else {
             checks.append(DoctorCheck(.fail, "DeviceSet sparsebundle is not attached", detail: config.deviceStoreImage))
@@ -182,19 +215,20 @@ public struct Doctor {
         return checks
     }
 
-    private func sparsebundleCheck(path: String, label: String, hdiutilInfo: String) -> DoctorCheck {
+    private func sparsebundleCheck(path: String, label: String, isAttached: Bool) -> DoctorCheck {
         guard fileManager.fileExists(atPath: path) else {
             return DoctorCheck(.fail, "\(label) missing", detail: path)
         }
 
-        if hdiutilInfo.contains(path) {
+        if isAttached {
             return DoctorCheck(.pass, "\(label) is readable", detail: "\(path) is already attached")
         }
 
         do {
-            let result = try runner.run("/usr/bin/hdiutil", arguments: ["imageinfo", path], environment: [:])
+            let command = DiskImageTool(runner: runner).infoCommand(imagePath: path)
+            let result = try runner.run(command[0], arguments: Array(command.dropFirst()), environment: [:])
             guard result.succeeded else {
-                return DoctorCheck(.fail, "\(label) is not readable by hdiutil", detail: commandDetail(result))
+                return DoctorCheck(.fail, "\(label) is not a readable disk image", detail: commandDetail(result))
             }
 
             let output = [result.stdout, result.stderr].joined(separator: "\n")
@@ -259,8 +293,16 @@ public struct Doctor {
         }
     }
 
-    private func hdiutilInfo() -> String {
-        (try? runner.run("/usr/bin/hdiutil", arguments: ["info"], environment: [:]))?.stdout ?? ""
+    private func attachedImages() throws -> [DiskImageAttachment] {
+        try MountStateFactory.matching(runner).attachments()
+    }
+
+    private static func unlistableImagesCheck(_ error: Error) -> DoctorCheck {
+        DoctorCheck(
+            .fail,
+            "Attached disk images are listable",
+            detail: (error as? CommandError)?.message ?? error.localizedDescription
+        )
     }
 
     private func commandDetail(_ result: ProcessResult) -> String {

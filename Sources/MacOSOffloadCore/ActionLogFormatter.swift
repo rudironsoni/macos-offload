@@ -26,6 +26,33 @@ public enum ActionLogFormatter {
         if let path = suffix(after: "not mounted ", in: action) {
             return "\(displayName(for: path)) is already unmounted"
         }
+        if action.hasPrefix("/usr/sbin/diskutil eject force /dev/disk") || action.hasPrefix("/usr/sbin/diskutil eject /dev/disk") {
+            return "Detach stale sparsebundle attachment"
+        }
+        if action.hasPrefix("/usr/sbin/diskutil eject <device>") || action.hasPrefix("/usr/sbin/diskutil image attach --noMount ") {
+            return nil
+        }
+        if let path = suffix(after: "/usr/sbin/diskutil eject ", in: action) {
+            return "Unmount \(displayName(for: path))"
+        }
+        if action.hasPrefix("/usr/sbin/diskutil image create blank ") {
+            return "Create \(displayName(for: action)) sparsebundle"
+        }
+        if action.hasPrefix("/sbin/newfs_apfs ") {
+            return nil
+        }
+        if action.hasPrefix("/usr/sbin/diskutil image attach ") {
+            if let mountPoint = value(after: " --mountPoint ", in: action) {
+                return "Mount \(displayName(for: mountPoint))"
+            }
+            return "Attach sparsebundle"
+        }
+        if action.hasPrefix("reserve ") {
+            return "Reserve free space on the external volume"
+        }
+        if action.hasPrefix("release the free-space reserve") {
+            return "Release the free-space reserve"
+        }
         if action.hasPrefix("/usr/bin/hdiutil detach /dev/disk") {
             return "Detach stale sparsebundle attachment"
         }

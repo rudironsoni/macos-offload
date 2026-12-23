@@ -252,6 +252,10 @@ struct CLI {
             try mountsAgent(arguments: &arguments)
         case "verify":
             try mountsVerify(arguments: &arguments)
+        case "flush":
+            try mountsFlush(arguments: &arguments)
+        case "reserve":
+            try mountsReserve(arguments: &arguments)
         case "help", "-h", "--help":
             printMountsHelp()
         default:
@@ -302,6 +306,70 @@ struct CLI {
             dryRun: dryRun
         )
         printActions(actions, verbose: verbose)
+    }
+
+    /// Writes everything in the mounted images to the disk now. Safe to run before unplugging.
+    private func mountsFlush(arguments: inout Arguments) throws {
+        let config = try makeConfig(arguments: &arguments)
+        try arguments.rejectUnknown()
+
+        let outcomes = try MountFlusher().flush(config: MountActions().effectiveConfig(config))
+        if outcomes.isEmpty {
+            print("nothing to flush: no managed image is mounted")
+            return
+        }
+        var failed = false
+        for outcome in outcomes {
+            if let error = outcome.error {
+                failed = true
+                FileHandle.standardError.write(Data("FAIL \(outcome.path): \(error)\n".utf8))
+            } else {
+                print("flushed \(outcome.path)")
+            }
+        }
+        if failed {
+            throw ExitRequested(code: 74)
+        }
+    }
+
+    private func mountsReserve(arguments: inout Arguments) throws {
+        let release = arguments.popFlag("--release")
+        let restore = arguments.popFlag("--restore")
+        let dryRun = arguments.popFlag("--dry-run")
+        let sizeValue = arguments.popOption("--size-mb")
+        let given = try makeConfig(arguments: &arguments)
+        try arguments.rejectUnknown()
+        // Creating or deleting a file needs the same identity checks as a mount. Only showing
+        // the free space does not.
+        let config = (release || restore) && !dryRun
+            ? try MountActions().resolvedConfig(given)
+            : MountActions().effectiveConfig(given)
+        guard !(release && restore) else {
+            throw CommandError("use --release or --restore, not both", exitCode: 64)
+        }
+        let bytes = try SpaceReserve.bytes(fromMegabytes: sizeValue)
+        guard sizeValue == nil || restore else {
+            throw CommandError("--size-mb only applies to --restore", exitCode: 64)
+        }
+
+        let reserve = SpaceReserve()
+        if release {
+            try reserve.release(config: config, dryRun: dryRun).forEach { print($0) }
+        } else if restore {
+            guard FileManager.default.fileExists(atPath: config.root) else {
+                throw CommandError("configured external root is not available: \(config.root)", exitCode: 69)
+            }
+            let actions = try reserve.ensure(config: config, bytes: bytes, dryRun: dryRun)
+            let inPlace = sizeValue == nil
+                ? "the free-space reserve is already in place"
+                : "the free-space reserve is already in place and keeps its size. To change it: mounts reserve --release, then --restore --size-mb N"
+            (actions.isEmpty ? [inPlace] : actions).forEach { print($0) }
+        }
+        let check = reserve.check(config: config)
+        print(check.humanLine)
+        if check.status == .fail {
+            throw ExitRequested(code: 1)
+        }
     }
 
     private func mountsStatus(arguments: inout Arguments) throws {
@@ -585,18 +653,20 @@ struct CLI {
     }
 
     private func wrapper(arguments: [String], kind: WrapperKind) throws {
-        var mutable = Arguments(arguments)
-        let config = try makeConfig(arguments: &mutable)
+        // Only the options the shim put in front are ours. The rest is the user's command.
+        let invocation = WrapperInvocation.split(arguments)
+        let root = try RootResolver.resolveRoot(explicitRoot: invocation.root)
+        let config = StorageConfig(root: root, home: invocation.home ?? NSHomeDirectory())
         let dryRun = ProcessInfo.processInfo.environment["XCODE_SHIM_DRY_RUN"] == "1"
         let runner = WrapperRunner()
 
         switch kind {
         case .xcrun:
-            try runner.runXcrun(arguments: mutable.remaining, config: config)
+            try runner.runXcrun(arguments: invocation.toolArguments, config: config)
         case .simctl:
-            try runner.runSimctl(arguments: mutable.remaining, config: config)
+            try runner.runSimctl(arguments: invocation.toolArguments, config: config)
         case .xcodebuild:
-            try runner.runXcodebuild(arguments: mutable.remaining, config: config, dryRun: dryRun)
+            try runner.runXcodebuild(arguments: invocation.toolArguments, config: config, dryRun: dryRun)
         }
     }
 
@@ -689,6 +759,8 @@ struct CLI {
               macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--unload] [--on-reboot] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
+              macos-offload mounts flush [--root PATH] [--home PATH]
+              macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
               macos-offload xcodes install-profile [--root PATH] [--home PATH] [--load] [--dry-run] [--verbose]
               macos-offload xcodes doctor [--root PATH] [--home PATH] [--require-xcodes] [--strict] [--json]
               macos-offload xcodes env install [--root PATH] [--home PATH] [--directory PATH] [--dry-run] [--verbose]
@@ -737,6 +809,8 @@ struct CLI {
               macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--unload] [--on-reboot] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
+              macos-offload mounts flush [--root PATH] [--home PATH]
+              macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
 
             Only user-owned Devices, DerivedData, and Archives paths are mounted.
             CoreSimulator system paths remain on the internal volume.
@@ -775,12 +849,6 @@ struct CLI {
             """
         )
     }
-}
-
-enum WrapperKind {
-    case xcrun
-    case simctl
-    case xcodebuild
 }
 
 struct Arguments {

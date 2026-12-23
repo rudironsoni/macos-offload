@@ -14,11 +14,16 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let rootPath: String
     public let volumeUUID: String
+    /// Where the root sits inside its volume ("" for the volume itself). With the UUID this
+    /// finds the root again when the volume comes back under another name. Nil when the root
+    /// is not below its volume's mount point, and in files written by 0.3.3 and earlier.
+    public let volumeRelativePath: String?
 
-    public init(schemaVersion: Int = 1, rootPath: String, volumeUUID: String) {
+    public init(schemaVersion: Int = 1, rootPath: String, volumeUUID: String, volumeRelativePath: String? = nil) {
         self.schemaVersion = schemaVersion
         self.rootPath = rootPath
         self.volumeUUID = volumeUUID
+        self.volumeRelativePath = volumeRelativePath
     }
 }
 

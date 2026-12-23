@@ -35,7 +35,7 @@ import Testing
     let plan = try actions.mount(.devices, config: config, dryRun: true)
 
     #expect(plan.contains("mkdir -p /Users/rudi/Library/Developer/CoreSimulator"))
-    #expect(plan.contains("/usr/bin/hdiutil attach /Volumes/ExternalXcode/Xcode/CoreSimulator/DeviceSet.sparsebundle -mountpoint /Users/rudi/Library/Developer/CoreSimulator/Devices -nobrowse -owners on"))
+    #expect(plan.contains("/usr/sbin/diskutil image attach --mountPoint /Users/rudi/Library/Developer/CoreSimulator/Devices --nobrowse --mountOptions owners /Volumes/ExternalXcode/Xcode/CoreSimulator/DeviceSet.sparsebundle"))
 }
 
 @Test func systemLaunchdInstallRequiresRootOutsideDryRun() {

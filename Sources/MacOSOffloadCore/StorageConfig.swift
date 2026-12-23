@@ -60,6 +60,16 @@ public struct StorageConfig: Codable, Equatable, Sendable {
         self.mountSystemLaunchDaemonPath = "/Library/LaunchDaemons/io.github.rudironsoni.macos-offload.mounts-system.plist"
     }
 
+    /// The same configuration with the storage root somewhere else.
+    public func replacingRoot(_ newRoot: String) -> StorageConfig {
+        StorageConfig(root: newRoot, home: home, shimDirectory: shimDirectory, apfsDeviceVolumeName: apfsDeviceVolumeName)
+    }
+
+    /// A preallocated file on the external volume. Deleting it frees room when the volume is full.
+    public var spaceReservePath: String {
+        "\(xcodeRoot)/.macos-offload-reserve"
+    }
+
     public var xcrunShim: String {
         "\(shimDirectory)/xcrun"
     }

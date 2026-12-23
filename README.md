@@ -25,7 +25,7 @@ brew install macos-offload
 - `~/Library/Developer/Xcode/DerivedData`
 - `~/Library/Developer/Xcode/Archives`
 - Xcode applications stored directly under the external Xcode root
-- optional `xcrun`, `simctl`, and `xcodebuild` shims for explicit flag routing
+- optional `xcrun`, `simctl`, and `xcodebuild` shims that check the external disk before a command runs
 
 The storage root is your choice:
 
@@ -101,9 +101,49 @@ $MACOS_OFFLOAD_ROOT/Xcode/UserBackups/mounts/<timestamp>/
 
 It never deletes backups for you.
 
+### When the external disk is unplugged
+
+The tool is built for a disk that can disappear at any time:
+
+- While no image is mounted, each empty managed folder is read-only (mode 0555). A build or simulator that runs without the disk fails with "Permission denied" instead of quietly writing to the internal disk. `mounts uninstall` makes the folders writable again. A folder that already holds data is left as it is; the next install moves that data to the backup folder.
+- The agent writes pending data in every mounted image to the disk every 5 seconds. Data written less than about 5 seconds before an unplug can still be lost. `macos-offload mounts flush` does one flush now.
+- When the disk goes away, the agent releases the image attachments it left behind. It uses force only on a mount that is proven dead: one whose image file is gone and that fails a write test. A live mount is never ejected, also not one whose volume was renamed while mounted.
+- The disk is found by its volume UUID, so it may come back under another name or mount path. The saved root does not change.
+- If the mount table or the list of attached images cannot be read, commands stop with an error. They never treat "unknown" as "not mounted".
+
+Always eject the disk in Finder when you can. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
+
+### What the shims do
+
+The shims decide first what a command needs, then run the real tool in place of themselves, so input, signals, live output and exit codes are the tool's own.
+
+- Commands that never touch the managed folders run exactly as typed and never look at the disk: `xcodebuild -version`, `-license`, `-runFirstLaunch`, `-downloadPlatform`, `-create-xcframework`, `xcrun --find`, `simctl help`, `simctl list runtimes`, and others. So does every tool that is run through `xcrun`, such as `xcrun clang` or `xcrun swift`.
+- Queries and exports such as `xcodebuild -list`, `-showBuildSettings` or `-exportArchive` use the disk when it is there. Without it they still run, after one warning line on stderr.
+- Builds and simulator commands need the disk. Without it they are not started: the shim prints the reason and exits with code 69. A build that names its own `-derivedDataPath` on the Mac still runs, unless it uses a simulator. An archive also needs its own `-archivePath`.
+- When the disk is connected but its storage cannot be made ready, the shim says so, points to `macos-offload mounts status`, and exits with the code of that error.
+- Your arguments are never replaced or dropped. For an `xcodebuild` command that loads a project and does not name its own `-clonedSourcePackagesDirPath`, the shim adds one on the disk. It sets `TMPDIR` to the disk, and `NSUnbufferedIO=YES` for `xcodebuild` unless you set that variable yourself.
+- `MACOS_OFFLOAD_SHIM_BYPASS=1` runs the real tool untouched. If the `macos-offload` binary is removed, the shims run the real tools with no checks, and `macos-offload doctor --require-shims` reports that as a failure.
+
+### When the external disk fills up
+
+When the disk has no room left, macOS ejects the image that is being written and unflushed data is lost. The agent mounts the image again when it can.
+
+`mounts install` puts a 2 GB reserve file at `$MACOS_OFFLOAD_ROOT/Xcode/.macos-offload-reserve` when the disk has at least 4 GB free. `mounts status` warns below 5 GB free and fails below 1 GB. To recover from a full disk:
+
+```sh
+macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --release
+macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user
+# delete what you do not need, then put the reserve back
+macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore
+```
+
+An existing reserve keeps its size. For another size, release it and run `--restore --size-mb N`.
+
+Images are created and attached with `diskutil image` where macOS has it, and with `hdiutil` on older systems.
+
 ## Verification
 
-`mounts verify` runs the mount flow in a disposable scratch root:
+`mounts verify --mode user` runs the mount flow inside a scratch folder, with its own temporary home. It does not touch your real home:
 
 ```sh
 macos-offload mounts verify \
@@ -111,7 +151,13 @@ macos-offload mounts verify \
   --mode user
 ```
 
-`--mode e2e` can also recreate a disposable simulator, but only when `--allow-sim-delete` is set.
+`--mode e2e` is different. It is not disposable: it installs into your real home, loads the LaunchAgent, and uninstalls again. Only the disk images live in the scratch folder. Run it only on a machine with no install, such as a CI runner. It needs `--allow-sim-delete`, and it refuses to start, without changing anything, when:
+
+- `DerivedData`, `Archives` or `CoreSimulator/Devices` in your home contains anything, or is a symbolic link
+- a `macos-offload` LaunchAgent is installed or loaded, or `mounts.json` or `mount-state.json` already exists
+- one of those folders is a mount point, or the mount table cannot be read
+
+In both modes the scratch folder is kept, its path is printed, and the command exits non-zero when uninstall fails, when the folder holds `UserBackups` data, or when one of its disk images is still attached. In `e2e` mode the same happens when the LaunchAgent is still loaded after uninstall. Remove it yourself after you have looked inside.
 
 ## Retire Legacy System Mounts
 
