@@ -24,6 +24,9 @@ brew install macos-offload
 - `~/Library/Developer/CoreSimulator/Devices`
 - `~/Library/Developer/Xcode/DerivedData`
 - `~/Library/Developer/Xcode/Archives`
+- `~/Library/Developer/Xcode/iOS DeviceSupport`
+- `~/Library/Developer/Xcode/UserData/Previews`
+- `~/Library/Developer/XCTestDevices`
 - Xcode applications stored directly under the external Xcode root
 - optional `xcrun`, `simctl`, and `xcodebuild` shims that check the external disk before a command runs
 
@@ -101,6 +104,29 @@ $MACOS_OFFLOAD_ROOT/Xcode/UserBackups/mounts/<timestamp>/
 
 It never deletes backups for you.
 
+### Components and profiles
+
+Each managed folder is a component. `macos-offload components` lists them, says which are installed, and says what happens to each while the disk is unplugged.
+
+| Component | Folder |
+| --- | --- |
+| `devices` | `~/Library/Developer/CoreSimulator/Devices` |
+| `derived-data` | `~/Library/Developer/Xcode/DerivedData` |
+| `archives` | `~/Library/Developer/Xcode/Archives` |
+| `device-support` | `~/Library/Developer/Xcode/iOS DeviceSupport` |
+| `previews` | `~/Library/Developer/Xcode/UserData/Previews` |
+| `test-devices` | `~/Library/Developer/XCTestDevices` |
+
+A first `mounts install` selects all six components by default. To start with fewer folders, use `--only devices,derived-data` or exclude folders with `--except archives`. The `yolo` profile also allows components that can break running tools when unplugged. This version has no such components yet.
+
+The agent, status, flush, doctor and shims read the selection from `mounts.json`. An install from 0.3.3 keeps its three mounts (`devices`, `derived-data`, `archives`). Install or repair upgrades the file to schema version 2, which 0.3.3 refuses to read.
+
+- **Add folders** with `mounts install --only previews` or select a profile with `mounts repair --profile default --except previews`. Both commands keep existing components. On an existing install, `--except` alone adds nothing.
+- **Remove folders** with `mounts uninstall --only archives`. To keep just the named components and remove the rest, use `mounts uninstall --except devices,archives`. The data stays in the images. Removal unlocks the empty folders on the Mac.
+- **Remove the whole user install** with `mounts uninstall --scope user --unload`. This removes the agent and saved selection after all the mounts detach. Specify the same root and home you installed with.
+
+If adding components fails, the tool tries to detach the additions and restore the previous selection. It copies any original files back from the backup without deleting that backup. A busy mount stays listed and the error names it. Close the tool using it, inspect the backup and run `mounts uninstall --only NAME` to remove that addition. A failed first install keeps the requested list for retry with `mounts repair`.
+
 ### When the external disk is unplugged
 
 The tool is built for a disk that can disappear at any time:
@@ -119,7 +145,7 @@ The shims decide first what a command needs, then run the real tool in place of 
 
 - Commands that never touch the managed folders run exactly as typed and never look at the disk: `xcodebuild -version`, `-license`, `-runFirstLaunch`, `-downloadPlatform`, `-create-xcframework`, `xcrun --find`, `simctl help`, `simctl list runtimes`, and others. So does every tool that is run through `xcrun`, such as `xcrun clang` or `xcrun swift`.
 - Queries and exports such as `xcodebuild -list`, `-showBuildSettings` or `-exportArchive` use the disk when it is there. Without it they still run, after one warning line on stderr.
-- Builds and simulator commands need the disk. Without it they are not started: the shim prints the reason and exits with code 69. A build that names its own `-derivedDataPath` on the Mac still runs, unless it uses a simulator. An archive also needs its own `-archivePath`.
+- Builds and simulator commands that need a selected folder require the disk. When it is absent, the shim prints the reason and exits with code 69. A build that names its own `-derivedDataPath` on the Mac still runs, unless it uses a simulator. An archive also needs its own `-archivePath`.
 - When the disk is connected but its storage cannot be made ready, the shim says so, points to `macos-offload mounts status`, and exits with the code of that error.
 - Your arguments are never replaced or dropped. For an `xcodebuild` command that loads a project and does not name its own `-clonedSourcePackagesDirPath`, the shim adds one on the disk. It sets `TMPDIR` to the disk, and `NSUnbufferedIO=YES` for `xcodebuild` unless you set that variable yourself.
 - `MACOS_OFFLOAD_SHIM_BYPASS=1` runs the real tool untouched. If the `macos-offload` binary is removed, the shims run the real tools with no checks, and `macos-offload doctor --require-shims` reports that as a failure.
@@ -153,7 +179,7 @@ macos-offload mounts verify \
 
 `--mode e2e` is different. It is not disposable: it installs into your real home, loads the LaunchAgent, and uninstalls again. Only the disk images live in the scratch folder. Run it only on a machine with no install, such as a CI runner. It needs `--allow-sim-delete`, and it refuses to start, without changing anything, when:
 
-- `DerivedData`, `Archives` or `CoreSimulator/Devices` in your home contains anything, or is a symbolic link
+- a folder of any component in your home contains anything, or is a symbolic link
 - a `macos-offload` LaunchAgent is installed or loaded, or `mounts.json` or `mount-state.json` already exists
 - one of those folders is a mount point, or the mount table cannot be read
 

@@ -176,7 +176,7 @@ private final class MountAgentContext: @unchecked Sendable {
         effectiveRoot.invalidate()
         defer { effectiveRoot.invalidate() }
         do {
-            _ = try actions.reconcile(config: config, dryRun: false)
+            try actions.reconcileInstalled(config: config)
             isReconciling = false
             retryDelay = 1
             if lastLoggedError != nil {

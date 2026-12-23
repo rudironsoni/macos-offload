@@ -400,3 +400,15 @@ private func reviewTemporaryDirectory() throws -> String {
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
     return path
 }
+
+@Test func phaseFourMissingOptionValuesCannotTriggerAFullUninstall() throws {
+    let tool = try #require(builtTool())
+    let base = try reviewTemporaryDirectory()
+    let paths = ["--root", base + "/root", "--home", base + "/home", "--scope", "user", "--dry-run"]
+    for command in ["install", "repair", "uninstall"] {
+        for option in ["--only", "--except", "--profile", "--only=", "--except=, ", "--except="] {
+            let result = try run(tool, ["mounts", command] + paths + [option])
+            #expect(result.exitCode == 64, "\(command) \(option) returned \(result.exitCode)")
+        }
+    }
+}

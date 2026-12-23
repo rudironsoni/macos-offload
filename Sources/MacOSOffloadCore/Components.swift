@@ -1,0 +1,238 @@
+import Foundation
+
+/// How safe it is to keep a component on a disk that can be unplugged.
+public enum ComponentTier: String, Codable, Sendable, CaseIterable {
+    /// Unplugging the disk makes the tools that use it fail cleanly. Nothing else breaks.
+    case standard = "default"
+    /// Unplugging the disk can crash running tools or needs manual steps afterwards.
+    /// Only installed when asked for with `--profile yolo`.
+    case yolo
+}
+
+/// One thing that can be moved to the external disk.
+public struct Component: Sendable {
+    public let id: String
+    public let title: String
+    public let tier: ComponentTier
+    /// What the user sees while the disk is unplugged.
+    public let whenUnplugged: String
+    private let makeMounts: @Sendable (StorageConfig) -> [ManagedMount]
+
+    public init(
+        id: String,
+        title: String,
+        tier: ComponentTier,
+        whenUnplugged: String,
+        mounts: @escaping @Sendable (StorageConfig) -> [ManagedMount]
+    ) {
+        self.id = id
+        self.title = title
+        self.tier = tier
+        self.whenUnplugged = whenUnplugged
+        self.makeMounts = mounts
+    }
+
+    public func mounts(config: StorageConfig) -> [ManagedMount] {
+        makeMounts(config)
+    }
+}
+
+/// What the user asked for on the command line. Empty means "what is installed already", or
+/// the default profile on a first install.
+public struct ComponentRequest: Equatable, Sendable {
+    public let profile: ComponentTier?
+    public let only: [String]?
+    public let except: [String]
+
+    public static let none = ComponentRequest()
+
+    public init(profile: ComponentTier? = nil, only: [String]? = nil, except: [String] = []) {
+        self.profile = profile
+        self.only = only
+        self.except = except
+    }
+
+    public var isEmpty: Bool {
+        profile == nil && only == nil && except.isEmpty
+    }
+
+    /// Reads `--profile default|yolo`, `--only a,b` and `--except c,d`.
+    public static func parse(profile: String?, only: String?, except: String?) throws -> ComponentRequest {
+        var tier: ComponentTier?
+        if let profile {
+            guard let parsed = ComponentTier(rawValue: profile) else {
+                throw CommandError("expected profile: default or yolo", exitCode: 64)
+            }
+            tier = parsed
+        }
+        let included = only.map(list)
+        let excluded = except.map(list)
+        guard included?.isEmpty != true, excluded?.isEmpty != true else {
+            throw CommandError("--only and --except require at least one component", exitCode: 64)
+        }
+        return ComponentRequest(profile: tier, only: included, except: excluded ?? [])
+    }
+
+    private static func list(_ value: String) -> [String] {
+        value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+}
+
+public enum Components {
+    /// What 0.3.3 and earlier always installed. An install without a saved list has these.
+    public static let classicIDs = ["devices", "derived-data", "archives"]
+
+    public static let all: [Component] = [
+        Component(
+            id: "devices",
+            title: "Simulator devices",
+            tier: .standard,
+            whenUnplugged: "simctl and simulator builds are refused by the shims; a booted simulator stops working until the disk is back"
+        ) { config in
+            [ManagedMount(
+                id: "devices", scope: .user, imagePath: config.deviceStoreImage, mountPoint: config.deviceMount,
+                volumeName: "XcodeSimulatorDevices", defaultSize: "900g", requiredOwner: "user", requiredMode: "0755"
+            )]
+        },
+        Component(
+            id: "derived-data",
+            title: "Xcode DerivedData",
+            tier: .standard,
+            whenUnplugged: "builds are refused by the shims, or fail in Xcode with a permission error; everything in it can be rebuilt"
+        ) { config in
+            [ManagedMount(
+                id: "derived-data", scope: .user, imagePath: config.mountDerivedDataImage, mountPoint: config.mountDerivedDataMount,
+                volumeName: "XcodeDerivedData", defaultSize: "300g", requiredOwner: "user", requiredMode: "0755"
+            )]
+        },
+        Component(
+            id: "archives",
+            title: "Xcode Archives",
+            tier: .standard,
+            whenUnplugged: "archiving fails with a permission error, and the Organizer shows no archives"
+        ) { config in
+            [ManagedMount(
+                id: "archives", scope: .user, imagePath: config.mountArchivesImage, mountPoint: config.mountArchivesMount,
+                volumeName: "XcodeArchives", defaultSize: "200g", requiredOwner: "user", requiredMode: "0755"
+            )]
+        },
+        Component(
+            id: "device-support",
+            title: "iOS device support files",
+            tier: .standard,
+            whenUnplugged: "Xcode cannot prepare a connected iPhone or iPad for development until the disk is back"
+        ) { config in
+            [ManagedMount(
+                id: "device-support", scope: .user,
+                imagePath: "\(config.xcodeRoot)/XcodeDefaults/iOSDeviceSupport.sparsebundle",
+                mountPoint: "\(config.home)/Library/Developer/Xcode/iOS DeviceSupport",
+                volumeName: "XcodeDeviceSupport", defaultSize: "200g", requiredOwner: "user", requiredMode: "0755"
+            )]
+        },
+        Component(
+            id: "previews",
+            title: "SwiftUI preview data",
+            tier: .standard,
+            whenUnplugged: "SwiftUI previews fail to start until the disk is back"
+        ) { config in
+            [ManagedMount(
+                id: "previews", scope: .user,
+                imagePath: "\(config.xcodeRoot)/XcodeDefaults/Previews.sparsebundle",
+                mountPoint: "\(config.home)/Library/Developer/Xcode/UserData/Previews",
+                volumeName: "XcodePreviews", defaultSize: "100g", requiredOwner: "user", requiredMode: "0755"
+            )]
+        },
+        Component(
+            id: "test-devices",
+            title: "Simulator devices made by test runs",
+            tier: .standard,
+            whenUnplugged: "tests that clone simulators fail until the disk is back"
+        ) { config in
+            [ManagedMount(
+                id: "test-devices", scope: .user,
+                imagePath: "\(config.xcodeRoot)/CoreSimulator/XCTestDevices.sparsebundle",
+                mountPoint: "\(config.home)/Library/Developer/XCTestDevices",
+                volumeName: "XcodeTestDevices", defaultSize: "200g", requiredOwner: "user", requiredMode: "0755"
+            )]
+        }
+    ]
+
+    public static func component(_ id: String, in catalogue: [Component] = all) -> Component? {
+        catalogue.first { $0.id == id }
+    }
+
+    /// The components a request names, in the order of the catalogue.
+    ///
+    /// - `--profile default` is every component that is safe to unplug; `yolo` is every one.
+    /// - `--only` names components exactly. A risky one still needs `--profile yolo` next to
+    ///   it, so that it is never installed by a typing mistake.
+    /// - `--except` takes components away from either.
+    public static func select(_ request: ComponentRequest, catalogue: [Component] = all) throws -> [String] {
+        let known = Set(catalogue.map(\.id))
+        let unknown = ((request.only ?? []) + request.except).filter { !known.contains($0) }
+        guard unknown.isEmpty else {
+            throw CommandError(
+                "unknown component: \(unknown.joined(separator: ", "))\nComponents: \(catalogue.map(\.id).joined(separator: ", "))",
+                exitCode: 64
+            )
+        }
+
+        let profile = request.profile ?? .standard
+        var chosen: Set<String>
+        if let only = request.only {
+            let risky = only.filter { id in component(id, in: catalogue)?.tier == .yolo }
+            guard risky.isEmpty || profile == .yolo else {
+                throw CommandError(
+                    "\(risky.joined(separator: ", ")) can break running tools when the disk is unplugged. "
+                        + "To install it anyway add --profile yolo.",
+                    exitCode: 64
+                )
+            }
+            chosen = Set(only)
+        } else {
+            chosen = Set(catalogue.filter { profile == .yolo || $0.tier == .standard }.map(\.id))
+        }
+        chosen.subtract(request.except)
+
+        guard !chosen.isEmpty else {
+            throw CommandError("no component is left to install", exitCode: 64)
+        }
+        return catalogue.map(\.id).filter(chosen.contains)
+    }
+
+    /// The saved list of an install. A file from 0.3.3 has no list: it means the classic three.
+    /// An id this version does not know is an error, never silently dropped: its mount would be
+    /// left without anyone looking after it.
+    public static func installedIDs(saved: MountConfiguration?, catalogue: [Component] = all) throws -> [String] {
+        guard let saved else { return classicIDs }
+        guard MountConfiguration.supportedSchemaVersions.contains(saved.schemaVersion) else {
+            throw CommandError("unsupported mount configuration schema version: \(saved.schemaVersion)", exitCode: 78)
+        }
+        if saved.schemaVersion == 1, saved.components == nil { return classicIDs }
+        guard saved.schemaVersion == 2, let ids = saved.components, !ids.isEmpty, Set(ids).count == ids.count else {
+            throw CommandError("invalid component list in mounts.json for schema version \(saved.schemaVersion)", exitCode: 78)
+        }
+        let unknown = ids.filter { component($0, in: catalogue) == nil }
+        guard unknown.isEmpty else {
+            throw CommandError(
+                "the saved configuration names components this version does not know: \(unknown.joined(separator: ", ")). "
+                    + "It was written by a newer macos-offload; use that version.",
+                exitCode: 78
+            )
+        }
+        return ids
+    }
+
+    public static func mounts(ids: [String], config: StorageConfig, catalogue: [Component] = all) -> [ManagedMount] {
+        catalogue.filter { ids.contains($0.id) }.flatMap { $0.mounts(config: config) }
+    }
+}
+
+public struct ComponentStatus: Codable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let tier: ComponentTier
+    public let installed: Bool
+    public let whenUnplugged: String
+    public let mountPoints: [String]
+}

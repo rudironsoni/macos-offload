@@ -144,8 +144,7 @@ public struct MountVerification {
         keepReasons += scratchRootContents(root: root)
         if options.mode == .e2e {
             let config = StorageConfig(root: root, home: options.home)
-            // uninstall ignores a failed `launchctl bootout`, so check for ourselves: an agent
-            // that is still loaded would mount the scratch images again after they are deleted.
+            // Confirm cleanup independently before removing the scratch images.
             if itemExists(config.mountUserLaunchAgentPath) {
                 keepReasons.append("\(config.mountUserLaunchAgentPath) still exists after uninstall")
             }
@@ -196,7 +195,8 @@ public struct MountVerification {
     private func refuseE2EUnlessHomeIsUnused(config: StorageConfig) throws {
         var findings: [String] = []
 
-        for mount in ManagedMounts.user(config: config) {
+        // Every folder this version can manage, installed or not.
+        for mount in ManagedMounts.catalogue(config: config) {
             if let finding = managedPathFinding(mount.mountPoint) {
                 findings.append(finding)
             }
@@ -216,7 +216,7 @@ public struct MountVerification {
 
         do {
             let mounts = try MountStateFactory.matching(runner).mounts()
-            for mount in ManagedMounts.user(config: config) where mounts.entry(at: mount.mountPoint) != nil {
+            for mount in ManagedMounts.catalogue(config: config) where mounts.entry(at: mount.mountPoint) != nil {
                 findings.append("\(mount.mountPoint) is a mount point right now")
             }
         } catch {

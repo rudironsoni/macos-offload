@@ -143,6 +143,16 @@ public struct Doctor {
     }
 
     private func deviceMountChecks(config: StorageConfig) -> [DoctorCheck] {
+        // An install that left the simulators on the Mac has nothing to check here.
+        let installed: [ManagedMount]
+        do {
+            installed = try ManagedMounts.installed(config: config, fileManager: fileManager)
+        } catch {
+            return [DoctorCheck(.fail, "Saved configuration is usable", detail: (error as? CommandError)?.message ?? error.localizedDescription)]
+        }
+        guard installed.contains(where: { $0.mountPoint == config.deviceMount }) else {
+            return [DoctorCheck(.pass, "CoreSimulator Devices is not managed by this install")]
+        }
         guard let mountOutput = try? runner.run("/sbin/mount", arguments: [], environment: [:]),
               mountOutput.succeeded else {
             return [DoctorCheck(.fail, "Could not inspect mounts")]

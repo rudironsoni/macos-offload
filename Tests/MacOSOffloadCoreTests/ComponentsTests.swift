@@ -1,0 +1,779 @@
+import Foundation
+import Testing
+@testable import MacOSOffloadCore
+
+private let classic = ["devices", "derived-data", "archives"]
+private let defaults = ["devices", "derived-data", "archives", "device-support", "previews", "test-devices"]
+
+// MARK: - the catalogue
+
+@Test func theCatalogueIsConsistent() {
+    let config = StorageConfig(root: "/Volumes/Disk", home: "/Users/someone")
+    let mounts = ManagedMounts.catalogue(config: config)
+
+    #expect(Set(Components.all.map(\.id)).count == Components.all.count)
+    #expect(Set(mounts.map(\.id)).count == mounts.count)
+    #expect(Set(mounts.map(\.imagePath)).count == mounts.count)
+    #expect(Set(mounts.map(\.volumeName)).count == mounts.count)
+    #expect(Components.classicIDs == classic)
+    #expect(ManagedMounts.classic(config: config).map(\.id) == classic)
+    #expect(ManagedMounts.user(config: config).map(\.id) == defaults)
+
+    for mount in mounts {
+        // Only folders of the user, only images on the disk.
+        #expect(mount.scope == .user, "\(mount.id)")
+        #expect(mount.mountPoint.hasPrefix("/Users/someone/Library/Developer/"), "\(mount.id)")
+        #expect(mount.imagePath.hasPrefix("/Volumes/Disk/Xcode/") && mount.imagePath.hasSuffix(".sparsebundle"), "\(mount.id)")
+        // No mount inside another mount: the outer one would hide or trap the inner one.
+        for other in mounts where other.id != mount.id {
+            #expect(!PathMatching.isDescendant(mount.mountPoint, of: other.mountPoint), "\(mount.id) in \(other.id)")
+        }
+    }
+    // What keeps the Mac working is never in the list.
+    for forbidden in ["/Library/Developer/CommandLineTools", "/Library/Developer/CoreSimulator", "/Applications"] {
+        #expect(!mounts.contains { $0.mountPoint.hasPrefix(forbidden) })
+    }
+    #expect(Components.all.filter { $0.tier == .yolo }.isEmpty, "a risky component needs its own unplug test before it is listed")
+}
+
+// MARK: - choosing
+
+private let lab: [Component] = ["a", "b", "risky"].map { id in
+    Component(id: id, title: id, tier: id == "risky" ? .yolo : .standard, whenUnplugged: "") { _ in [] }
+}
+
+@Test func profilesOnlyAndExceptChooseComponents() throws {
+    #expect(try Components.select(.none, catalogue: lab) == ["a", "b"])
+    #expect(try Components.select(ComponentRequest(profile: .standard), catalogue: lab) == ["a", "b"])
+    #expect(try Components.select(ComponentRequest(profile: .yolo), catalogue: lab) == ["a", "b", "risky"])
+    #expect(try Components.select(ComponentRequest(profile: .yolo, except: ["a"]), catalogue: lab) == ["b", "risky"])
+    #expect(try Components.select(ComponentRequest(only: ["b", "a", "b"]), catalogue: lab) == ["a", "b"])
+    #expect(try Components.select(ComponentRequest(only: ["a", "b"], except: ["a"]), catalogue: lab) == ["b"])
+    #expect(try Components.select(ComponentRequest(profile: .yolo, only: ["risky"]), catalogue: lab) == ["risky"])
+}
+
+@Test func aRiskyComponentIsNeverChosenWithoutTheYoloProfile() {
+    let error = #expect(throws: CommandError.self) {
+        _ = try Components.select(ComponentRequest(only: ["a", "risky"]), catalogue: lab)
+    }
+    #expect(error?.exitCode == 64)
+    #expect(error?.message.contains("--profile yolo") == true)
+    #expect(error?.message.contains("risky") == true)
+}
+
+@Test func unknownNamesAndEmptyChoicesAreErrors() {
+    let unknown = #expect(throws: CommandError.self) {
+        _ = try Components.select(ComponentRequest(only: ["a", "nope"], except: ["neither"]), catalogue: lab)
+    }
+    #expect(unknown?.exitCode == 64)
+    #expect(unknown?.message.contains("nope, neither") == true)
+    #expect(unknown?.message.contains("a, b, risky") == true)
+
+    let empty = #expect(throws: CommandError.self) {
+        _ = try Components.select(ComponentRequest(except: ["a", "b"]), catalogue: lab)
+    }
+    #expect(empty?.exitCode == 64)
+}
+
+@Test func theCommandLineOptionsAreParsed() throws {
+    #expect(try ComponentRequest.parse(profile: nil, only: nil, except: nil) == .none)
+    #expect(try ComponentRequest.parse(profile: nil, only: nil, except: nil).isEmpty)
+    let request = try ComponentRequest.parse(profile: "yolo", only: "a, b,,c", except: "d")
+    #expect(request == ComponentRequest(profile: .yolo, only: ["a", "b", "c"], except: ["d"]))
+    #expect(try ComponentRequest.parse(profile: "default", only: nil, except: nil).profile == .standard)
+    let error = #expect(throws: CommandError.self) {
+        _ = try ComponentRequest.parse(profile: "everything", only: nil, except: nil)
+    }
+    #expect(error?.exitCode == 64)
+}
+
+// MARK: - a first install
+
+@Test func aFirstInstallMovesTheDefaultProfileAndSavesIt() throws {
+    let world = try ComponentWorld()
+
+    let actions = try world.install()
+
+    #expect(world.attached == defaults)
+    #expect(world.saved()?.components == defaults)
+    #expect(world.saved()?.schemaVersion == 2)
+    #expect(world.snapshot()?.mountedIDs == defaults)
+    #expect(world.snapshot()?.state == .ready)
+    #expect(actions.contains { $0.contains("iOS DeviceSupport") })
+}
+
+@Test func aFirstInstallOfOneComponentTouchesNothingElse() throws {
+    let world = try ComponentWorld()
+
+    _ = try world.install(ComponentRequest(only: ["derived-data"]))
+
+    #expect(world.attached == ["derived-data"])
+    #expect(world.saved()?.components == ["derived-data"])
+    for mount in ManagedMounts.catalogue(config: world.config) where mount.id != "derived-data" {
+        #expect(!FileManager.default.fileExists(atPath: mount.mountPoint), "\(mount.id) must not even be created")
+    }
+    // The agent later works on that list and no other.
+    world.detachAll()
+    _ = try world.actions.reconcile(config: world.config, dryRun: false)
+    #expect(world.attached == ["derived-data"])
+}
+
+@Test func aDryRunInstallSavesNothingAndShowsOnlyWhatWasAskedFor() throws {
+    let world = try ComponentWorld()
+
+    let actions = try world.install(ComponentRequest(only: ["archives", "previews"]), dryRun: true)
+
+    #expect(world.saved() == nil)
+    #expect(world.attached.isEmpty)
+    let attaches = actions.filter { $0.contains("image attach --mountPoint") }
+    #expect(attaches.count == 2)
+    #expect(attaches.contains { $0.contains("/Xcode/Archives") } && attaches.contains { $0.contains("UserData/Previews") })
+}
+
+@Test func aFailedFirstInstallKeepsWhatWasAskedForSoThatARetryContinues() throws {
+    let world = try ComponentWorld()
+    world.failAttach = ["archives"]
+
+    #expect(throws: CommandError.self) {
+        _ = try world.install(ComponentRequest(only: ["derived-data", "archives"]))
+    }
+    #expect(world.saved()?.components == ["derived-data", "archives"])
+
+    world.failAttach = []
+    _ = try world.install()
+    #expect(world.attached == ["derived-data", "archives"])
+}
+
+// MARK: - coming from 0.3.3
+
+@Test func anInstallFrom033KeepsItsThreeMountsUntilMoreIsAskedFor() throws {
+    let world = try ComponentWorld()
+    try world.writeSaved(#"{"rootPath":"\#(world.config.root)","schemaVersion":1,"volumeUUID":"local:\#(world.config.root)"}"#)
+
+    // The agent of the new version: the same three mounts, and the file is left as it was.
+    _ = try world.actions.reconcile(config: world.config, dryRun: false)
+    #expect(world.attached == classic)
+    #expect(world.saved()?.schemaVersion == 1)
+    #expect(world.saved()?.components == nil)
+    #expect(world.status().components?.filter(\.installed).map(\.id) == classic)
+
+    // Repair without options adds nothing, and now writes the list down.
+    _ = try world.install()
+    #expect(world.attached == classic)
+    #expect(world.saved()?.components == classic)
+    #expect(world.saved()?.schemaVersion == 2)
+    #expect(world.saved()?.volumeUUID == "local:\(world.config.root)")
+
+    // More is added only when it is asked for.
+    _ = try world.install(ComponentRequest(profile: .standard))
+    #expect(world.attached == defaults)
+    #expect(world.saved()?.components == defaults)
+}
+
+@Test func installNeverRemovesAComponentItOnlySaysHowTo() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices", "archives"]))
+
+    let actions = try world.install(ComponentRequest(only: ["previews"]))
+
+    #expect(world.attached == ["devices", "archives", "previews"])
+    #expect(world.saved()?.components == ["devices", "archives", "previews"])
+    #expect(actions.contains { $0.contains("devices, archives stays installed") && $0.contains("mounts uninstall --only devices,archives") })
+}
+
+@Test func aFailedAdditionLeavesTheSavedListAsItWas() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["derived-data"]))
+    world.failAttach = ["previews"]
+
+    #expect(throws: CommandError.self) {
+        _ = try world.install(ComponentRequest(only: ["previews"]))
+    }
+
+    #expect(world.saved()?.components == ["derived-data"], "the agent must not chase a mount that never worked")
+}
+
+@Test func aSavedListFromANewerVersionIsRefusedNotTrimmed() throws {
+    let world = try ComponentWorld()
+    try world.writeSaved(#"{"components":["derived-data","time-machine"],"rootPath":"\#(world.config.root)","schemaVersion":2,"volumeUUID":"local:\#(world.config.root)"}"#)
+
+    let error = #expect(throws: CommandError.self) {
+        _ = try world.actions.reconcile(config: world.config, dryRun: false)
+    }
+    #expect(error?.message.contains("time-machine") == true)
+    #expect(error?.message.contains("newer") == true)
+    #expect(world.attached.isEmpty)
+    #expect(world.status().checks.contains { $0.status == .fail && $0.label == "Saved configuration is usable" })
+
+    try world.writeSaved(#"{"rootPath":"\#(world.config.root)","schemaVersion":3,"volumeUUID":"x"}"#)
+    let schema = #expect(throws: CommandError.self) {
+        _ = try world.actions.reconcile(config: world.config, dryRun: false)
+    }
+    #expect(schema?.message.contains("schema version: 3") == true)
+}
+
+// MARK: - removing
+
+@Test func oneComponentCanBeRemovedWhileTheRestStays() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices", "derived-data", "archives"]))
+    let archives = world.config.mountArchivesMount
+
+    let actions = try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: world.config, dryRun: false)
+
+    #expect(world.attached == ["devices", "derived-data"])
+    #expect(world.saved()?.components == ["devices", "derived-data"])
+    #expect(try enginePermissions(archives) == 0o755, "an ordinary folder again")
+    #expect(actions.contains { $0.contains("eject") && $0.contains("Archives") })
+    #expect(FileManager.default.fileExists(atPath: world.config.mountArchivesImage), "the data stays in its image")
+    // The agent leaves the removed folder alone.
+    _ = try world.actions.reconcile(config: world.config, dryRun: false)
+    #expect(world.attached == ["devices", "derived-data"])
+}
+
+@Test func removingComponentsChecksWhatIsAskedFor() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices", "derived-data"]))
+    func refused(_ request: ComponentRequest) -> CommandError? {
+        #expect(throws: CommandError.self) {
+            _ = try world.actions.uninstall(components: request, config: world.config, dryRun: false)
+        }
+    }
+
+    #expect(refused(ComponentRequest(only: ["archives"]))?.message.contains("not installed: archives") == true)
+    #expect(refused(ComponentRequest(only: ["devices", "derived-data"]))?.message.contains("every installed component") == true)
+    #expect(refused(ComponentRequest(only: ["nope"]))?.message.contains("unknown component") == true)
+    #expect(refused(ComponentRequest(profile: .yolo, only: ["devices"]))?.message.contains("--profile does not apply") == true)
+    #expect(world.attached == ["devices", "derived-data"])
+    #expect(world.saved()?.components == ["devices", "derived-data"])
+
+    // --except: everything but the named ones.
+    let dryRun = try world.actions.uninstall(components: ComponentRequest(except: ["devices"]), config: world.config, dryRun: true)
+    #expect(dryRun.contains { $0.contains("DerivedData") })
+    #expect(world.attached == ["devices", "derived-data"], "a dry run removes nothing")
+    #expect(world.saved()?.components == ["devices", "derived-data"])
+}
+
+@Test func aComponentThatCannotBeUnmountedStaysOnTheList() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices", "derived-data", "archives"]))
+    world.failEject = ["derived-data"]
+
+    #expect(throws: CommandError.self) {
+        _ = try world.actions.uninstall(components: ComponentRequest(only: ["derived-data", "archives"]), config: world.config, dryRun: false)
+    }
+
+    #expect(world.attached == ["devices", "derived-data"])
+    #expect(world.saved()?.components == ["devices", "derived-data"])
+}
+
+@Test func aFullUninstallForgetsTheInstall() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["derived-data", "previews"]))
+
+    let dryRun = try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: true)
+    #expect(dryRun.contains { $0.hasPrefix("rm -f") && $0.contains("mounts.json") })
+    #expect(world.saved() != nil)
+
+    _ = try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+
+    #expect(world.attached.isEmpty)
+    #expect(world.saved() == nil)
+    #expect(world.snapshot() == nil)
+    // So the next install is a first install again, with its own choice.
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    #expect(world.saved()?.components == ["archives"])
+}
+
+@Test func aFullUninstallThatCouldNotUnmountEverythingKeepsItsRecords() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["derived-data", "archives"]))
+    world.failEject = ["archives"]
+
+    #expect(throws: CommandError.self) {
+        _ = try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    }
+
+    #expect(world.saved()?.components == ["derived-data", "archives"])
+}
+
+// MARK: - status, flush, shims
+
+@Test func statusChecksOnlyWhatIsInstalledAndListsTheRest() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["derived-data"]))
+
+    let report = world.status()
+
+    #expect(report.components?.map(\.id) == defaults)
+    #expect(report.components?.filter(\.installed).map(\.id) == ["derived-data"])
+    #expect(!report.checks.contains { $0.label.contains("Mount devices") || $0.label.contains("Mount archives") })
+    #expect(report.checks.contains { $0.label.hasPrefix("Mount derived-data is mounted at") && $0.status == .pass })
+
+    let healthy = MountStatusReport(checks: [DoctorCheck(.pass, "Mount derived-data is mounted at /x")], components: report.components)
+    let lines = MountStatusFormatter.messages(for: healthy)
+    #expect(lines.first == "OK Xcode DerivedData is mounted")
+    #expect(lines.contains("NOTE not installed: devices, archives, device-support, previews, test-devices. To add: macos-offload mounts install --only devices,archives,device-support,previews,test-devices"))
+    // Nothing installed at all: no advice about adding.
+    let none = MountStatusReport(checks: [], components: report.components?.map {
+        ComponentStatus(id: $0.id, title: $0.title, tier: $0.tier, installed: false, whenUnplugged: "", mountPoints: [])
+    })
+    #expect(!MountStatusFormatter.messages(for: none).contains { $0.hasPrefix("NOTE") })
+}
+
+@Test func statusOfAMachineWithoutAnInstallCallsNothingInstalled() throws {
+    let world = try ComponentWorld()
+    #expect(world.status().components?.contains(where: \.installed) == false)
+    #expect(try world.actions.componentStatuses(config: world.config).map(\.id) == defaults)
+}
+
+@Test func flushAndDoctorLeaveOutWhatIsNotInstalled() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    let syncer = RecordingSyncer()
+
+    let outcomes = try MountFlusher(state: world.state, syncer: syncer).flush(config: world.config)
+
+    let previews = "\(world.config.home)/Library/Developer/Xcode/UserData/Previews"
+    #expect(outcomes.map(\.path) == [world.config.mountArchivesMount, previews, world.config.root])
+
+    let doctor = Doctor(runner: world.runner).run(config: world.config, requireShims: false, validateSimctl: false)
+    #expect(doctor.checks.contains { $0.status == .pass && $0.label == "CoreSimulator Devices is not managed by this install" })
+}
+
+@Test func theShimsOnlyGuardWhatIsInstalled() {
+    let config = StorageConfig(root: "/Volumes/Disk", home: "/Users/someone")
+    let onlyArchives = Components.mounts(ids: ["archives"], config: config)
+    let onlyDevices = Components.mounts(ids: ["devices"], config: config)
+
+    // DerivedData stayed on the Mac: a build does not need the disk, an archive still does.
+    #expect(ShimPolicy.xcodebuild(["-scheme", "App", "build"], config: config, mounts: onlyArchives) == .prefersStorage)
+    #expect(ShimPolicy.xcodebuild(["-scheme", "App", "archive"], config: config, mounts: onlyArchives) == .requiresStorage)
+    #expect(ShimPolicy.xcodebuildBlocker(["-scheme", "App", "archive"], config: config, mounts: onlyArchives) == .archive)
+    #expect(ShimPolicy.xcodebuild(["-scheme", "App", "archive", "-archivePath", "/tmp/A.xcarchive"], config: config, mounts: onlyArchives) == .prefersStorage)
+    // The simulators stayed on the Mac: simctl is never held back, and neither is a simulator build.
+    #expect(ShimPolicy.simctl(["list", "devices"], config: config, mounts: onlyArchives) == .passThrough)
+    #expect(ShimPolicy.xcrun(["simctl", "boot", "X"], config: config, mounts: onlyArchives) == .passThrough)
+    let simulatorBuild = ["build", "-scheme", "App", "-destination", "platform=iOS Simulator,name=iPhone 16"]
+    #expect(ShimPolicy.xcodebuild(simulatorBuild, config: config, mounts: onlyArchives) == .prefersStorage)
+    // Only the simulators moved: simctl needs the disk, a build for a Mac does not.
+    #expect(ShimPolicy.simctl(["list", "devices"], config: config, mounts: onlyDevices) == .requiresStorage)
+    #expect(ShimPolicy.xcodebuild(simulatorBuild, config: config, mounts: onlyDevices) == .requiresStorage)
+    #expect(ShimPolicy.xcodebuild(["build", "-scheme", "App"], config: config, mounts: onlyDevices) == .prefersStorage)
+}
+
+@Test func theWrapperReadsTheInstalledListFromTheHome() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    world.detachAll()
+    let gone = StorageConfig(root: world.config.root, home: world.config.home)
+    try FileManager.default.removeItem(atPath: world.config.root)
+
+    // Disk away, simulators not on it: simctl runs untouched, with no look at the disk.
+    let plan = WrapperRunner(runner: world.runner).plan(.simctl, arguments: ["list", "devices"], config: gone)
+    #expect(plan == .exec(executable: "/usr/bin/xcrun", arguments: ["simctl", "list", "devices"], environment: [:], warning: nil))
+}
+
+@Test func theGuardOfTheRealHomeTestLooksAtEveryFolderOfTheCatalogue() throws {
+    let home = try engineTemporaryDirectory()
+    let scratch = try engineTemporaryDirectory()
+    let support = "\(home)/Library/Developer/Xcode/iOS DeviceSupport"
+    try FileManager.default.createDirectory(atPath: "\(support)/17.0", withIntermediateDirectories: true)
+    let options = MountVerificationOptions(
+        mode: .e2e, scratchRoot: scratch, home: home, toolPath: "/usr/bin/false", runtime: nil, deviceType: nil,
+        keepArtifacts: false, allowSystem: false, allowSimDelete: true, bootTimeoutSeconds: 1
+    )
+
+    let error = #expect(throws: CommandError.self) {
+        try MountVerification(runner: EngineRunner { executable, _ in
+            executable == "/bin/launchctl" ? ProcessResult(exitCode: 113, stdout: "", stderr: "") : nil
+        }).run(options: options) { _ in }
+    }
+
+    #expect(error?.message.contains("iOS DeviceSupport contains data") == true)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: scratch).isEmpty)
+}
+
+// MARK: - a pretend machine
+
+/// A root, a home, and disk images that attach and eject in memory.
+private final class ComponentWorld: @unchecked Sendable {
+    let config: StorageConfig
+    let state = LiveState()
+    var failAttach: Set<String> {
+        get { box.value.failAttach }
+        set { box.update { $0.failAttach = newValue } }
+    }
+    var failEject: Set<String> {
+        get { box.value.failEject }
+        set { box.update { $0.failEject = newValue } }
+    }
+    private let box = LockedBox((failAttach: Set<String>(), failEject: Set<String>()))
+    private(set) var runner: EngineRunner!
+
+    init() throws {
+        let root = try engineTemporaryDirectory()
+        let home = try engineTemporaryDirectory()
+        let config = StorageConfig(root: root, home: home)
+        self.config = config
+        let all = ManagedMounts.catalogue(config: config)
+        for mount in all {
+            try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true)
+        }
+        let state = self.state
+        let box = self.box
+        runner = EngineRunner { executable, arguments in
+            guard executable == "/usr/sbin/diskutil" else {
+                return nil
+            }
+            if arguments.starts(with: ["image", "attach", "--mountPoint"]), let image = arguments.last,
+               let mount = all.first(where: { $0.imagePath == image }) {
+                if box.value.failAttach.contains(mount.id) {
+                    return ProcessResult(exitCode: 1, stdout: "", stderr: "attach failed for \(mount.id)")
+                }
+                state.attach(mount)
+                return nil
+            }
+            if arguments.first == "eject", let target = arguments.last, let mount = all.first(where: { $0.mountPoint == target }) {
+                if box.value.failEject.contains(mount.id) {
+                    return ProcessResult(exitCode: 1, stdout: "", stderr: "\(mount.id) is busy")
+                }
+                state.detach(mount)
+                return nil
+            }
+            if arguments.first == "info", let target = arguments.last, state.isMounted(at: target) {
+                return ProcessResult(exitCode: 0, stdout: "   File System Personality:   APFS\n   Owners:                    Enabled\n", stderr: "")
+            }
+            return nil
+        }
+    }
+
+    var actions: MountActions {
+        MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: StaticMountProbe(dead: []))
+    }
+
+    /// The ids of what is mounted, in catalogue order.
+    var attached: [String] {
+        ManagedMounts.catalogue(config: config).filter { state.isMounted(at: $0.mountPoint) }.map(\.id)
+    }
+
+    func install(_ request: ComponentRequest = .none, dryRun: Bool = false) throws -> [String] {
+        try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: dryRun, components: request)
+    }
+
+    func detachAll() {
+        ManagedMounts.catalogue(config: config).forEach(state.detach)
+    }
+
+    func saved() -> MountConfiguration? {
+        try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default)
+    }
+
+    func snapshot() -> MountLifecycleSnapshot? {
+        MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)
+    }
+
+    func status() -> MountStatusReport {
+        actions.status(config: config, scope: .user)
+    }
+
+    func writeSaved(_ json: String) throws {
+        try FileManager.default.createDirectory(atPath: config.applicationSupportDirectory, withIntermediateDirectories: true)
+        try json.write(toFile: config.mountConfigurationPath, atomically: true, encoding: .utf8)
+    }
+}
+
+private final class LiveState: MountStateReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var mounted: [ManagedMount] = []
+
+    func attach(_ mount: ManagedMount) {
+        lock.withLock { mounted.append(mount) }
+    }
+
+    func detach(_ mount: ManagedMount) {
+        lock.withLock { mounted.removeAll { $0.id == mount.id } }
+    }
+
+    func isMounted(at path: String) -> Bool {
+        lock.withLock { mounted.contains { $0.mountPoint == path } }
+    }
+
+    func mounts() throws -> [MountEntry] {
+        lock.withLock {
+            mounted.enumerated().map { index, mount in
+                MountEntry(device: "/dev/disk\(20 + index)s1", mountPoint: mount.mountPoint, fileSystem: "apfs", ownersIgnored: false)
+            }
+        }
+    }
+
+    func attachments() throws -> [DiskImageAttachment] {
+        lock.withLock {
+            mounted.enumerated().map { index, mount in
+                DiskImageAttachment(imagePath: mount.imagePath, devices: ["/dev/disk\(20 + index)", "/dev/disk\(20 + index)s1"], mountPoints: [mount.mountPoint])
+            }
+        }
+    }
+}
+
+@Test func phaseFourRejectsEmptyFilters() {
+    for value in ["", "  ", ", ,"] {
+        #expect(throws: CommandError.self) { try ComponentRequest.parse(profile: nil, only: value, except: nil) }
+        #expect(throws: CommandError.self) { try ComponentRequest.parse(profile: nil, only: nil, except: value) }
+    }
+}
+
+@Test func phaseFourExceptAloneNeverExpandsAnExistingInstall() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    _ = try world.install(ComponentRequest(except: ["devices"]))
+    #expect(world.attached == ["archives"])
+    #expect(world.saved()?.components == ["archives"])
+    #expect(throws: CommandError.self) { try world.install(ComponentRequest(except: ["unknown"])) }
+}
+
+@Test func phaseFourInvalidRecordsStopAllChanges() throws {
+    for fields in [#""schemaVersion":2"#, #""schemaVersion":2,"components":[]"#,
+                   #""schemaVersion":2,"components":["archives","archives"]"#,
+                   #""schemaVersion":2,"components":["unknown"]"#,
+                   #""schemaVersion":1,"components":["archives"]"#, #""schemaVersion":3"#, "broken"] {
+        let world = try ComponentWorld()
+        _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+        let config = world.config
+        let record = #"{"rootPath":"\#(config.root)","volumeUUID":"local:\#(config.root)",\#(fields)}"#
+        try world.writeSaved(record)
+        #expect(!world.status().passed)
+        #expect(world.status().checks.contains { $0.label == "Saved configuration is usable" && $0.status == .fail })
+        #expect(throws: (any Error).self) { try MountFlusher(state: world.state, syncer: RecordingSyncer()).flush(config: config) }
+        #expect(throws: (any Error).self) {
+            try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: config, dryRun: false)
+        }
+        #expect(throws: (any Error).self) {
+            try world.actions.uninstall(config: config, scope: .user, unload: false, dryRun: false)
+        }
+        #expect(world.attached == ["archives", "previews"])
+        #expect(FileManager.default.fileExists(atPath: config.mountUserLaunchAgentPath))
+        #expect((try? String(contentsOfFile: config.mountConfigurationPath, encoding: .utf8)) == record)
+    }
+}
+
+@Test func phaseFourShimsCannotRecreateAnUninstalledSelection() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    _ = try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    _ = WrapperRunner(runner: world.runner).plan(.xcodebuild, arguments: ["build"], config: world.config)
+    #expect(world.saved() == nil)
+    #expect(world.snapshot() == nil)
+    #expect(world.attached.isEmpty)
+    _ = try world.install(ComponentRequest(only: ["previews"]))
+    #expect(world.attached == ["previews"])
+}
+
+@Test func phaseFourExplicitDeviceSetsAndTestClonesRespectTheSelection() throws {
+    let world = try ComponentWorld()
+    let config = world.config
+    let mounts = Components.mounts(ids: ["test-devices"], config: config)
+    let path = try #require(mounts.first).mountPoint
+    #expect(ShimPolicy.simctl(["--set", path, "list"], config: config, mounts: mounts) == .requiresStorage)
+    #expect(ShimPolicy.simctl(["--set", config.root + "/custom", "list"], config: config, mounts: mounts) == .requiresStorage)
+    #expect(ShimPolicy.xcrun(["simctl", "--set", path, "boot", "X"], config: config, mounts: mounts) == .requiresStorage)
+    #expect(ShimPolicy.simctl(["list"], config: config, mounts: mounts) == .passThrough)
+    let destination = ["-destination", "platform=iOS Simulator,name=iPhone 16"]
+    for action in ["test", "test-without-building"] {
+        #expect(ShimPolicy.xcodebuild(destination + [action], config: config, mounts: mounts) == .requiresStorage)
+    }
+    #expect(ShimPolicy.xcodebuild(destination + ["build"], config: config, mounts: mounts) == .prefersStorage)
+}
+
+@Test func phaseFourUninstallRefusesADifferentRootAndPreservesTheAgentOnFailure() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    world.detachAll()
+    let other = world.config.replacingRoot(try engineTemporaryDirectory())
+    #expect(throws: CommandError.self) {
+        try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: other, dryRun: false)
+    }
+    #expect(throws: CommandError.self) {
+        try world.actions.uninstall(config: other, scope: .user, unload: false, dryRun: false)
+    }
+    #expect(world.saved()?.components == ["archives", "previews"])
+    #expect(FileManager.default.fileExists(atPath: world.config.mountUserLaunchAgentPath))
+}
+
+@Test func phaseFourPartialUninstallUpdatesTheSnapshot() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    _ = try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: world.config, dryRun: false)
+    #expect(world.snapshot()?.mountedIDs == ["previews"])
+}
+
+@Test func phaseFourFailedAdditionsCannotLeaveUntrackedMountsOrLocks() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices"]))
+    world.failAttach = ["previews"]
+    #expect(throws: CommandError.self) {
+        try world.install(ComponentRequest(only: ["archives", "previews"]))
+    }
+    #expect(world.saved()?.components == ["devices"])
+    #expect(world.attached == ["devices"])
+    for mount in Components.mounts(ids: ["archives", "previews"], config: world.config) {
+        if FileManager.default.fileExists(atPath: mount.mountPoint) {
+            #expect(try enginePermissions(mount.mountPoint) == 0o755)
+        }
+    }
+}
+
+@Test func phaseFourBusyRollbackKeepsTheImageTrackedAndReportsIt() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices"]))
+    world.failAttach = ["previews"]
+    world.failEject = ["archives"]
+    let error = #expect(throws: CommandError.self) {
+        try world.install(ComponentRequest(only: ["archives", "previews"]))
+    }
+    #expect(error?.message.contains("archives") == true)
+    #expect(world.attached == ["devices", "archives"])
+    #expect(world.saved()?.components == ["devices", "archives"])
+}
+
+@Test func phaseFourFailedUninstallPreservesTheAgent() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    world.failEject = ["archives"]
+    #expect(throws: CommandError.self) {
+        try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    }
+    #expect(FileManager.default.fileExists(atPath: world.config.mountUserLaunchAgentPath))
+}
+
+@Test func phaseFourFailedAdditionRestoresOriginalFilesAndKeepsTheBackup() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices"]))
+    let path = world.config.mountArchivesMount
+    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    try "original".write(toFile: path + "/marker", atomically: true, encoding: .utf8)
+    world.failAttach = ["previews"]
+    #expect(throws: CommandError.self) { try world.install(ComponentRequest(only: ["archives", "previews"])) }
+    #expect((try? String(contentsOfFile: path + "/marker", encoding: .utf8)) == "original")
+    let backup = world.config.mountUserBackupRoot
+    let entries = try FileManager.default.subpathsOfDirectory(atPath: backup)
+    #expect(entries.contains { $0.hasSuffix("/archives/marker") })
+}
+
+@Test func phaseFourWrongBackendAtAManagedPathIsNeverForceEjected() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let point = world.config.mountArchivesMount
+    let foreign = world.config.root + "/lost/Foreign.sparsebundle"
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk60s1", mountPoint: point, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: foreign, devices: ["/dev/disk60"], mountPoints: [point])]
+    )
+    let actions = MountActions(runner: world.runner, state: state, probe: StaticMountProbe(dead: [point]))
+    _ = try actions.releaseOrphanedAttachments(config: world.config, dryRun: false)
+    #expect(throws: CommandError.self) { try actions.reconcile(config: world.config, dryRun: false) }
+    #expect(!world.runner.commands.contains { $0.contains("eject") })
+}
+
+@Test func phaseFourRefusesToForgetAStillLoadedAgent() throws {
+    for unload in [true, false] {
+        let world = try ComponentWorld()
+        _ = try world.install(ComponentRequest(only: ["previews"]))
+        let config = world.config
+        world.detachAll()
+        let runner = EngineRunner { executable, args in
+            guard executable == "/bin/launchctl" else { return nil }
+            if args.first == "print" {
+                return ProcessResult(exitCode: 0, stdout: "\(config.mountUserLaunchAgentLabel) = { ... }", stderr: "")
+            }
+            return ProcessResult(exitCode: 5, stdout: "", stderr: "bootout failed")
+        }
+        let actions = MountActions(runner: runner, state: world.state)
+        #expect(throws: CommandError.self) {
+            try actions.uninstall(config: config, scope: .user, unload: unload, dryRun: false)
+        }
+        #expect(world.saved()?.components == ["previews"])
+        #expect(FileManager.default.fileExists(atPath: config.mountUserLaunchAgentPath))
+        if !unload { #expect(!runner.commands.contains { $0.contains("bootout") }) }
+    }
+}
+
+@Test func phaseFourUninstallRefusesTheWrongVolumeAtTheRightPath() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["previews", "archives"]))
+    let config = world.config
+    world.detachAll()
+    let runner = EngineRunner { executable, args in
+        if executable == "/usr/sbin/diskutil", args.first == "info" {
+            return ProcessResult(exitCode: 0, stdout: "   Volume UUID:               OTHER-UUID\n", stderr: "")
+        }
+        return nil
+    }
+    let actions = MountActions(runner: runner, state: world.state)
+    #expect(throws: CommandError.self) {
+        try actions.uninstall(components: ComponentRequest(only: ["archives"]), config: config, dryRun: false)
+    }
+    #expect(throws: CommandError.self) {
+        try actions.uninstall(config: config, scope: .user, unload: false, dryRun: false)
+    }
+    #expect(world.saved()?.components == ["archives", "previews"])
+}
+
+@Test func phaseFourAnEjectThatLeavesAMountBehindCannotForgetIt() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices", "test-devices"]))
+    let actions = MountActions(runner: EngineRunner(), state: world.state)
+    #expect(throws: CommandError.self) {
+        try actions.uninstall(components: ComponentRequest(only: ["test-devices"]), config: world.config, dryRun: false)
+    }
+    #expect(world.saved()?.components == ["devices", "test-devices"])
+}
+
+@Test func phaseFourPreservesUnmanagedDataPermissionsOnRemoval() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "test-devices"]))
+    world.detachAll()
+    let path = world.config.mountArchivesMount
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+    try "local".write(toFile: path + "/local", atomically: true, encoding: .utf8)
+    _ = try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: world.config, dryRun: false)
+    #expect(try enginePermissions(path) == 0o700)
+    #expect(try String(contentsOfFile: path + "/local", encoding: .utf8) == "local")
+}
+
+@Test func phaseFourRollbackRechecksThePreviousSelectionBeforeReportingReady() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices"]))
+    world.failAttach = ["previews"]
+    #expect(throws: CommandError.self) { try world.install(ComponentRequest(only: ["archives", "previews"])) }
+    #expect(world.snapshot()?.state == .ready)
+    #expect(world.snapshot()?.mountedIDs == ["devices"])
+    world.failAttach = ["devices"]
+    world.detachAll()
+    #expect(throws: CommandError.self) { try world.install(ComponentRequest(only: ["archives"])) }
+    #expect(world.snapshot()?.state == .failed)
+}
+
+@Test func phaseFourUninstallNeverRecursivelyDeletesAStateDirectory() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["previews"]))
+    let path = world.config.mountStatePath
+    try FileManager.default.moveItem(atPath: path, toPath: path + ".saved")
+    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+    try "keep".write(toFile: path + "/marker", atomically: true, encoding: .utf8)
+    #expect(throws: (any Error).self) {
+        try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    }
+    #expect(FileManager.default.fileExists(atPath: path + "/marker"))
+    #expect(world.saved()?.components == ["previews"])
+}
+
+@Test func phaseFourAQueuedAgentEventAfterUninstallIsHarmless() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    _ = try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    try world.actions.reconcileInstalled(config: world.config)
+    #expect(world.saved() == nil)
+    #expect(world.snapshot() == nil)
+    #expect(world.attached.isEmpty)
+}

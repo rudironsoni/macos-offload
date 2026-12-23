@@ -50,6 +50,8 @@ struct CLI {
             try launchd(arguments: &arguments)
         case "mounts":
             try mounts(arguments: &arguments)
+        case "components":
+            try components(arguments: &arguments)
         case "xcodes":
             try xcodes(arguments: &arguments)
         case "sim":
@@ -104,6 +106,7 @@ struct CLI {
         let load = arguments.popFlag("--load")
         let installShims = arguments.popFlag("--install-shims")
         let verbose = arguments.popFlag("--verbose")
+        let request = try componentRequest(arguments: &arguments)
         let config = try makeConfig(arguments: &arguments, explicitShimDir: explicitShimDir)
         try arguments.rejectUnknown()
 
@@ -112,7 +115,8 @@ struct CLI {
             toolPath: toolPath,
             scope: scope,
             load: load,
-            dryRun: dryRun
+            dryRun: dryRun,
+            components: request
         )
         if installShims {
             plan.append(
@@ -269,10 +273,13 @@ struct CLI {
         let dryRun = arguments.popFlag("--dry-run")
         let load = arguments.popFlag("--load")
         let verbose = arguments.popFlag("--verbose")
+        let request = try componentRequest(arguments: &arguments)
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
-        let actions = try MountActions().install(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
+        let actions = try MountActions().install(
+            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request
+        )
         printActions(actions, verbose: verbose)
     }
 
@@ -282,21 +289,35 @@ struct CLI {
         let dryRun = arguments.popFlag("--dry-run")
         let load = arguments.popFlag("--load")
         let verbose = arguments.popFlag("--verbose")
+        let request = try componentRequest(arguments: &arguments)
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
-        let actions = try MountActions().repair(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
+        let actions = try MountActions().repair(
+            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request
+        )
         printActions(actions, verbose: verbose)
     }
 
     private func mountsUninstall(arguments: inout Arguments) throws {
-        let scope = try launchdScope(arguments.popOption("--scope") ?? "all")
+        let scopeValue = arguments.popOption("--scope")
+        let scope = try launchdScope(scopeValue ?? "all")
         let dryRun = arguments.popFlag("--dry-run")
         let unload = arguments.popFlag("--unload")
         let onReboot = arguments.popFlag("--on-reboot")
         let verbose = arguments.popFlag("--verbose")
+        let request = try componentRequest(arguments: &arguments)
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
+
+        if !request.isEmpty {
+            // Single components: the agent and everything else stay as they are.
+            guard !unload, !onReboot, scopeValue == nil || scope == .user else {
+                throw CommandError("--only and --except remove single components; they do not go with --unload, --on-reboot or a system scope", exitCode: 64)
+            }
+            printActions(try MountActions().uninstall(components: request, config: config, dryRun: dryRun), verbose: verbose)
+            return
+        }
 
         let actions = try MountActions().uninstall(
             config: config,
@@ -308,7 +329,37 @@ struct CLI {
         printActions(actions, verbose: verbose)
     }
 
-    /// Writes everything in the mounted images to the disk now. Safe to run before unplugging.
+    /// Lists what can be moved to the disk, and what this install has.
+    private func components(arguments: inout Arguments) throws {
+        let json = arguments.popFlag("--json")
+        let explicitHome = arguments.popOption("--home")
+        _ = arguments.popOption("--root")
+        try arguments.rejectUnknown()
+        // The list does not depend on the root: no disk is needed to print it.
+        let config = StorageConfig(root: "/Volumes/ExternalDisk", home: explicitHome ?? NSHomeDirectory())
+        let statuses = try MountActions().componentStatuses(config: config)
+        if json {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            FileHandle.standardOutput.write(try encoder.encode(statuses))
+            print()
+            return
+        }
+        for status in statuses {
+            print("\(status.id)  [\(status.tier.rawValue)]  \(status.installed ? "installed" : "not installed")")
+            print("    \(status.title): \(status.mountPoints.joined(separator: ", "))")
+            print("    Disk unplugged: \(status.whenUnplugged)")
+        }
+    }
+
+    private func componentRequest(arguments: inout Arguments) throws -> ComponentRequest {
+        try ComponentRequest.parse(
+            profile: arguments.popOption("--profile"),
+            only: arguments.popOption("--only"),
+            except: arguments.popOption("--except")
+        )
+    }
+
     private func mountsFlush(arguments: inout Arguments) throws {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
@@ -747,20 +798,21 @@ struct CLI {
 
             Usage:
               macos-offload doctor [--root PATH] [--require-shims] [--skip-simctl] [--strict] [--json]
-              macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--install-shims] [--load] [--dry-run] [--verbose]
+              macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]
               macos-offload init [--root PATH] [--dry-run] [--no-create-images] [--verbose]
               macos-offload mount devices [--root PATH] [--dry-run] [--verbose]
               macos-offload unmount devices [--root PATH] [--dry-run] [--verbose]
               macos-offload install-shims [--root PATH] [--shim-dir PATH] [--dry-run] [--verbose]
               macos-offload daemon install [--root PATH] [--home PATH] [--no-load] [--dry-run] [--verbose]
               macos-offload launchd install [--root PATH] [--home PATH] [--no-load] [--dry-run] [--verbose]
-              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-              macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--unload] [--on-reboot] [--dry-run] [--verbose]
+              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
+              macos-offload components [--home PATH] [--json]
               macos-offload xcodes install-profile [--root PATH] [--home PATH] [--load] [--dry-run] [--verbose]
               macos-offload xcodes doctor [--root PATH] [--home PATH] [--require-xcodes] [--strict] [--json]
               macos-offload xcodes env install [--root PATH] [--home PATH] [--directory PATH] [--dry-run] [--verbose]
@@ -804,15 +856,20 @@ struct CLI {
             macos-offload mounts manages APFS sparsebundle mountpoints at Apple paths.
 
             Usage:
-              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-              macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--unload] [--on-reboot] [--dry-run] [--verbose]
+              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
 
-            Only user-owned Devices, DerivedData, and Archives paths are mounted.
+            A first install moves every component of the default profile. Later installs keep
+            what is installed and add what --profile or --only names. LIST is separated by commas.
+            On an existing install, --except alone adds nothing. Uninstall --only LIST removes
+            the named components. Uninstall --except LIST keeps those and removes the rest.
+            To remove the entire user install, run macos-offload mounts uninstall --scope user --unload.
+            Run macos-offload components for the list. Only user-owned paths are mounted.
             CoreSimulator system paths remain on the internal volume.
             """
         )
@@ -879,10 +936,10 @@ struct Arguments {
 
     mutating func popOption(_ name: String) -> String? {
         if let index = values.firstIndex(of: name) {
+            // Leave an incomplete option for rejectUnknown(). Consuming it as nil
+            // could turn a scoped operation into the default, wider one.
+            guard index + 1 < values.count, !values[index + 1].hasPrefix("--") else { return nil }
             values.remove(at: index)
-            guard index < values.count else {
-                return nil
-            }
             return values.remove(at: index)
         }
 

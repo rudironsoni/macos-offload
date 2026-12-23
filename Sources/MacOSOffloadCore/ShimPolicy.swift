@@ -88,7 +88,8 @@ public enum ShimPolicy {
         return words
     }
 
-    public static func xcodebuild(_ arguments: [String], config: StorageConfig) -> ShimNeed {
+    /// `mounts` is what this install manages. Left out, it is the default profile.
+    public static func xcodebuild(_ arguments: [String], config: StorageConfig, mounts: [ManagedMount]? = nil) -> ShimNeed {
         let words = xcodebuildWords(arguments)
         if words.contains(where: xcodebuildPassThrough.contains) {
             return .passThrough
@@ -96,23 +97,32 @@ public enum ShimPolicy {
         if words.contains(where: xcodebuildPrefers.contains) {
             return .prefersStorage
         }
-        return xcodebuildBlocker(arguments, config: config) == nil ? .prefersStorage : .requiresStorage
+        return xcodebuildBlocker(arguments, config: config, mounts: mounts) == nil ? .prefersStorage : .requiresStorage
     }
 
     /// For a command that builds: what ties it to the disk, or nil when nothing does.
-    public static func xcodebuildBlocker(_ arguments: [String], config: StorageConfig) -> XcodebuildBlocker? {
+    public static func xcodebuildBlocker(
+        _ arguments: [String],
+        config: StorageConfig,
+        mounts: [ManagedMount]? = nil
+    ) -> XcodebuildBlocker? {
+        let mounts = mounts ?? ManagedMounts.user(config: config)
         // The simulators are on the disk wherever the build data goes.
-        if values(of: "-destination", in: arguments).contains(where: { $0.localizedCaseInsensitiveContains("simulator") }) {
+        let runsTests = xcodebuildWords(arguments).contains { $0 == "test" || $0 == "test-without-building" }
+        if values(of: "-destination", in: arguments).contains(where: { $0.localizedCaseInsensitiveContains("simulator") }),
+           isManagedOrOnDisk(config.deviceMount, config: config, mounts: mounts)
+            || (runsTests && mounts.contains { $0.id == "test-devices" }) {
             return .simulator
         }
-        // A build needs the disk unless it was told to keep its data somewhere that is not a
-        // managed folder and not on the disk.
-        guard let derivedData = value(of: "-derivedDataPath", in: arguments),
-              isElsewhere(derivedData, config: config) else {
+        // A build needs the disk when its data goes to a managed folder or to the disk. Without
+        // -derivedDataPath that is Xcode's own DerivedData folder.
+        let derivedData = value(of: "-derivedDataPath", in: arguments) ?? config.mountDerivedDataMount
+        if isManagedOrOnDisk(derivedData, config: config, mounts: mounts) {
             return .buildData
         }
         if xcodebuildWords(arguments).contains("archive") {
-            guard let archive = value(of: "-archivePath", in: arguments), isElsewhere(archive, config: config) else {
+            let archive = value(of: "-archivePath", in: arguments) ?? config.mountArchivesMount
+            if isManagedOrOnDisk(archive, config: config, mounts: mounts) {
                 return .archive
             }
         }
@@ -132,17 +142,16 @@ public enum ShimPolicy {
     /// What `simctl list` can show without the disk: both live on the internal disk.
     private static let simctlInternalLists: Set<String> = ["runtimes", "devicetypes"]
 
-    public static func simctl(_ arguments: [String], config: StorageConfig) -> ShimNeed {
+    public static func simctl(_ arguments: [String], config: StorageConfig, mounts: [ManagedMount]? = nil) -> ShimNeed {
+        let mounts = mounts ?? ManagedMounts.user(config: config)
+        var deviceSet = config.deviceMount
         var rest = arguments[...]
         while let option = rest.first, option == "--set" || option == "--profiles" {
             let path = rest.dropFirst().first
             rest = rest.dropFirst(2)
-            // Someone else's device set is none of our business.
-            if option == "--set", let path, !isManagedOrOnDisk(path, config: config) {
-                return .passThrough
-            }
+            if option == "--set", let path { deviceSet = path }
         }
-        guard let command = rest.first else {
+        guard isManagedOrOnDisk(deviceSet, config: config, mounts: mounts), let command = rest.first else {
             return .passThrough
         }
         if simctlHelp.contains(command) || command == "runtime" {
@@ -186,16 +195,16 @@ public enum ShimPolicy {
         return index < arguments.count ? index : nil
     }
 
-    public static func xcrun(_ arguments: [String], config: StorageConfig) -> ShimNeed {
+    public static func xcrun(_ arguments: [String], config: StorageConfig, mounts: [ManagedMount]? = nil) -> ShimNeed {
         guard let index = xcrunToolIndex(arguments) else {
             return .passThrough
         }
         let toolArguments = Array(arguments[(index + 1)...])
         switch arguments[index] {
         case "simctl":
-            return simctl(toolArguments, config: config)
+            return simctl(toolArguments, config: config, mounts: mounts)
         case "xcodebuild":
-            return xcodebuild(toolArguments, config: config)
+            return xcodebuild(toolArguments, config: config, mounts: mounts)
         default:
             // Compilers and other tools use no managed folder. They run exactly as typed: no
             // check of the disk before every compiler call, and nothing extra on stderr.
@@ -232,13 +241,9 @@ public enum ShimPolicy {
         arguments.indices.filter { arguments[$0] == option && $0 + 1 < arguments.count }.map { arguments[$0 + 1] }
     }
 
-    private static func isElsewhere(_ path: String, config: StorageConfig) -> Bool {
-        !isManagedOrOnDisk(path, config: config)
-    }
-
-    private static func isManagedOrOnDisk(_ path: String, config: StorageConfig) -> Bool {
+    private static func isManagedOrOnDisk(_ path: String, config: StorageConfig, mounts: [ManagedMount]) -> Bool {
         let absolute = path.hasPrefix("/") ? path : "\(FileManager.default.currentDirectoryPath)/\(path)"
-        let places = ManagedMounts.user(config: config).map(\.mountPoint) + [config.root]
+        let places = mounts.map(\.mountPoint) + [config.root]
         return places.contains { PathMatching.same(absolute, $0) || PathMatching.isDescendant(absolute, of: $0) }
     }
 }

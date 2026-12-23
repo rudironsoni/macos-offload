@@ -22,9 +22,25 @@ public enum MountStatusFormatter {
         }
 
         if messages.isEmpty, report.passed {
-            return ["OK all configured mount checks passed"]
+            messages = ["OK all configured mount checks passed"]
         }
-        return messages
+        return messages + availableMessages(for: report)
+    }
+
+    /// One line about what this version could also move, when the install is healthy.
+    private static func availableMessages(for report: MountStatusReport) -> [String] {
+        guard let components = report.components, components.contains(where: \.installed) else {
+            return []
+        }
+        func line(_ tier: ComponentTier, _ label: String, _ extra: String) -> String? {
+            let ids = components.filter { !$0.installed && $0.tier == tier }.map(\.id)
+            return ids.isEmpty ? nil
+                : "\(label): \(ids.joined(separator: ", ")). To add: macos-offload mounts install\(extra) --only \(ids.joined(separator: ","))"
+        }
+        return [
+            line(.standard, "NOTE not installed", ""),
+            line(.yolo, "NOTE not installed, risky when unplugged", " --profile yolo")
+        ].compactMap { $0 }
     }
 
     private static func message(for check: DoctorCheck) -> String? {
@@ -70,7 +86,7 @@ public enum MountStatusFormatter {
         case "xcode-apps":
             return "Xcode applications"
         default:
-            return id
+            return Components.component(id)?.title ?? id
         }
     }
 }

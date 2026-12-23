@@ -6,7 +6,7 @@ import Testing
     let config = StorageConfig(root: "/Volumes/ExternalXcode", home: "/Users/rudi")
     let mounts = ManagedMounts.all(config: config)
 
-    #expect(mounts.map(\.id) == ["devices", "derived-data", "archives"])
+    #expect(mounts.prefix(3).map(\.id) == ["devices", "derived-data", "archives"])
     #expect(mounts.first { $0.id == "derived-data" }?.mountPoint == "/Users/rudi/Library/Developer/Xcode/DerivedData")
     #expect(mounts.allSatisfy { $0.imagePath.hasPrefix("/Volumes/ExternalXcode/Xcode/") })
     #expect(ManagedMounts.legacySystem(config: config).map(\.id) == ["caches", "images", "volumes", "xcode-apps"])

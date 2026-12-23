@@ -70,7 +70,8 @@ public enum ActionLogFormatter {
             return attachMessage(for: action)
         }
         if action.hasPrefix("mv ") {
-            let source = action.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+            // A quoted path may hold spaces: "mv '/a/iOS DeviceSupport' /b".
+            let source = value(after: "mv ", in: action) ?? ""
             return "Back up existing \(displayName(for: source))"
         }
         if action.hasPrefix("write ") {
@@ -149,6 +150,21 @@ public enum ActionLogFormatter {
         }
         if normalized.contains("Xcode/Archives") || normalized.contains("Archives.sparsebundle") {
             return "Xcode Archives"
+        }
+        if normalized.contains("iOS DeviceSupport") || normalized.contains("iOSDeviceSupport.sparsebundle") {
+            return "iOS device support files"
+        }
+        if normalized.contains("UserData/Previews") || normalized.contains("Previews.sparsebundle") {
+            return "SwiftUI preview data"
+        }
+        if normalized.contains("XCTestDevices") {
+            return "Simulator devices made by test runs"
+        }
+        if normalized.hasSuffix("/mounts.json") {
+            return "saved configuration"
+        }
+        if normalized.hasSuffix("/mount-state.json") {
+            return "saved state"
         }
         if normalized.contains("CoreSimulator/Caches") || normalized.contains("Caches.sparsebundle") {
             return "CoreSimulator Caches"

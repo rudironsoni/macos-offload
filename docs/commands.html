@@ -61,7 +61,7 @@
         </p>
 
         <h2>Repair</h2>
-        <pre><code>macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--install-shims] [--load] [--dry-run] [--verbose]</code></pre>
+        <pre><code>macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]</code></pre>
         <p>
           <code>repair</code> creates the storage root if needed, mounts the device and cache stores, installs launchd jobs, and can install shims.
         </p>
@@ -100,13 +100,21 @@ macos-offload uninstall-launchd [--root PATH] [--home PATH] [--scope user|system
         </p>
 
         <h2>APFS mount manager</h2>
-        <pre><code>macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--unload] [--on-reboot] [--dry-run] [--verbose]
+        <pre><code>macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
 macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
 macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
 macos-offload mounts flush [--root PATH] [--home PATH]
-macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]</code></pre>
+macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
+macos-offload components [--home PATH] [--json]</code></pre>
+        <p>
+          <code>components</code> lists what can be moved, what is installed, and what happens to each component while the disk is unplugged.
+          A first <code>mounts install</code> moves the default profile. <code>--only</code> and <code>--except</code> take component names separated by commas. On an existing install, <code>mounts install</code> and <code>mounts repair</code> add what you name and never remove anything.
+          On an existing install, <code>--except</code> alone adds nothing. Use <code>--profile default --except LIST</code> to add the rest of the profile.
+          <code>mounts uninstall --only LIST</code> removes the named components. <code>mounts uninstall --except LIST</code> keeps those components and removes the others. Both leave the data in the images.
+          Use <code>mounts uninstall --scope user --unload</code> to remove the whole user install and its saved list.
+        </p>
         <p>
           <code>mounts flush</code> writes pending data in every mounted image to the external disk now. The agent does the same every 5 seconds.
           <code>mounts reserve</code> shows the free space of the external disk. <code>--release</code> deletes the reserve file to get room back on a full disk, and <code>--restore</code> creates it again.

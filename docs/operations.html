@@ -133,6 +133,15 @@ macos-offload sim reset \
           The verification step waits for bootstatus, runs <code>/bin/echo responsive</code> inside the simulator, and captures a screenshot. A listed device is not enough proof by itself.
         </p>
 
+        <h2>Add or remove a component</h2>
+        <pre><code>macos-offload components
+macos-offload mounts install --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --only device-support
+macos-offload mounts uninstall --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --only device-support</code></pre>
+        <p>
+          Adding keeps everything that is installed. If an addition fails, the tool tries to detach the new mounts, copy original folders back from their backups and restore the previous selection. It keeps the backups.
+          A busy mount stays listed. Close the tool using it and retry removal. Removing a component leaves its data in its image on the disk and unlocks the empty local folder.
+        </p>
+
         <h2>Back out user mount mode</h2>
         <pre><code>macos-offload mounts uninstall --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --unload</code></pre>
 

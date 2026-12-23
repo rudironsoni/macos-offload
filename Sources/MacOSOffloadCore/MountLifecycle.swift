@@ -11,6 +11,8 @@ public enum MountLifecycleState: String, Codable, Sendable {
 }
 
 public struct MountConfiguration: Codable, Equatable, Sendable {
+    /// 1: written by 0.3.3 and earlier, and by later versions until a list of components is
+    /// saved. 2: has `components`. An older tool refuses a file it does not understand.
     public let schemaVersion: Int
     public let rootPath: String
     public let volumeUUID: String
@@ -18,12 +20,41 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
     /// finds the root again when the volume comes back under another name. Nil when the root
     /// is not below its volume's mount point, and in files written by 0.3.3 and earlier.
     public let volumeRelativePath: String?
+    /// The installed components. Nil means the three that 0.3.3 always installed.
+    public let components: [String]?
+    /// The profile that was asked for last, for display only.
+    public let profile: String?
 
-    public init(schemaVersion: Int = 1, rootPath: String, volumeUUID: String, volumeRelativePath: String? = nil) {
-        self.schemaVersion = schemaVersion
+    public static let supportedSchemaVersions = 1...2
+
+    public init(
+        schemaVersion: Int? = nil,
+        rootPath: String,
+        volumeUUID: String,
+        volumeRelativePath: String? = nil,
+        components: [String]? = nil,
+        profile: String? = nil
+    ) {
+        self.schemaVersion = schemaVersion ?? (components == nil ? 1 : 2)
         self.rootPath = rootPath
         self.volumeUUID = volumeUUID
         self.volumeRelativePath = volumeRelativePath
+        self.components = components
+        self.profile = profile
+    }
+
+    func with(volumeRelativePath: String?) -> MountConfiguration {
+        MountConfiguration(
+            rootPath: rootPath, volumeUUID: volumeUUID, volumeRelativePath: volumeRelativePath,
+            components: components, profile: profile
+        )
+    }
+
+    func with(components: [String], profile: String?) -> MountConfiguration {
+        MountConfiguration(
+            rootPath: rootPath, volumeUUID: volumeUUID, volumeRelativePath: volumeRelativePath,
+            components: components, profile: profile ?? self.profile
+        )
     }
 }
 
@@ -60,13 +91,23 @@ enum MountLifecycleFiles {
         config: StorageConfig,
         fileManager: FileManager
     ) throws -> MountConfiguration? {
-        guard fileManager.fileExists(atPath: config.mountConfigurationPath) else {
-            return nil
+        let path = config.mountConfigurationPath
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw CommandError("cannot inspect mount configuration: \(path)", exitCode: 78)
         }
-        return try decoder.decode(
-            MountConfiguration.self,
-            from: Data(contentsOf: URL(fileURLWithPath: config.mountConfigurationPath))
-        )
+        guard info.st_mode & S_IFMT == S_IFREG else {
+            throw CommandError("expected a regular mount configuration file: \(path)", exitCode: 78)
+        }
+        let saved: MountConfiguration
+        do {
+            saved = try decoder.decode(MountConfiguration.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        } catch {
+            throw CommandError("cannot read \(path): \(error.localizedDescription)", exitCode: 78)
+        }
+        _ = try Components.installedIDs(saved: saved)
+        return saved
     }
 
     static func write(

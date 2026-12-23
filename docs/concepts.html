@@ -68,8 +68,19 @@
             <tr><td><code>~/Library/Developer/CoreSimulator/Devices</code></td><td>User</td><td><code>DeviceSet.sparsebundle</code></td></tr>
             <tr><td><code>~/Library/Developer/Xcode/DerivedData</code></td><td>User</td><td><code>DerivedData.sparsebundle</code></td></tr>
             <tr><td><code>~/Library/Developer/Xcode/Archives</code></td><td>User</td><td><code>Archives.sparsebundle</code></td></tr>
+            <tr><td><code>~/Library/Developer/Xcode/iOS DeviceSupport</code></td><td>User</td><td><code>iOSDeviceSupport.sparsebundle</code></td></tr>
+            <tr><td><code>~/Library/Developer/Xcode/UserData/Previews</code></td><td>User</td><td><code>Previews.sparsebundle</code></td></tr>
+            <tr><td><code>~/Library/Developer/XCTestDevices</code></td><td>User</td><td><code>XCTestDevices.sparsebundle</code></td></tr>
           </tbody>
         </table>
+
+        <h2>Components and profiles</h2>
+        <p>
+          Each managed path is a component: <code>devices</code>, <code>derived-data</code>, <code>archives</code>, <code>device-support</code>, <code>previews</code> and <code>test-devices</code>.
+          The default profile includes six Xcode folders. The yolo profile adds components that can break running tools when the disk is unplugged. This version has none yet.
+          The installed list is saved in <code>mounts.json</code>, and the agent, the status check, the doctor and the shims work on that list only.
+          An install from 0.3.3 keeps its three mounts until you ask for more.
+        </p>
 
         <h2>Why APFS sparsebundles</h2>
         <p>

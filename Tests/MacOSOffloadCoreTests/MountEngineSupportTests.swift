@@ -162,10 +162,10 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
 @Test func oneFailedFlushIsReportedAndDoesNotStopTheOthers() throws {
     let (config, _) = try engineFixture()
     let state = FakeMountState(
-        mounts: ManagedMounts.user(config: config).map {
+        mounts: ManagedMounts.classic(config: config).map {
             MountEntry(device: "/dev/disk9s1", mountPoint: $0.mountPoint, fileSystem: "apfs", ownersIgnored: false)
         },
-        attachments: ManagedMounts.user(config: config).map {
+        attachments: ManagedMounts.classic(config: config).map {
             DiskImageAttachment(imagePath: $0.imagePath, devices: ["/dev/disk9"], mountPoints: [$0.mountPoint])
         }
     )
@@ -335,7 +335,7 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
     let config = StorageConfig(root: savedRoot, home: home)
     let volume = try engineTemporaryDirectory()
     let relocated = StorageConfig(root: "\(volume)/offload", home: home)
-    for mount in ManagedMounts.user(config: relocated) {
+    for mount in ManagedMounts.classic(config: relocated) {
         try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true)
     }
     try MountLifecycleFiles.write(
@@ -437,7 +437,7 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
     let givenRoot = "/private/tmp/\(name)/offload"
     let volume = try engineTemporaryDirectory()
     let relocated = StorageConfig(root: "\(volume)/offload", home: home)
-    for mount in ManagedMounts.user(config: relocated) {
+    for mount in ManagedMounts.classic(config: relocated) {
         try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true)
     }
     try MountLifecycleFiles.write(

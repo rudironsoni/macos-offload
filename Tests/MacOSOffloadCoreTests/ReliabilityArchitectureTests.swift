@@ -5,11 +5,12 @@ import Testing
 @Test func supportedMountInventoryContainsOnlyUserOwnedPaths() {
     let config = StorageConfig(root: "/Volumes/ExternalXcode", home: "/Users/rudi")
 
-    #expect(ManagedMounts.all(config: config).map(\.id) == [
+    #expect(ManagedMounts.classic(config: config).map(\.id) == [
         "devices",
         "derived-data",
         "archives"
     ])
+    #expect(ManagedMounts.catalogue(config: config).allSatisfy { $0.scope == .user && $0.mountPoint.hasPrefix("/Users/rudi/") })
 }
 
 @Test func systemMountInstallationIsRetired() throws {
@@ -120,7 +121,7 @@ import Testing
         case "/sbin/mount":
             return ProcessResult(
                 exitCode: 0,
-                stdout: ManagedMounts.user(config: config)
+                stdout: ManagedMounts.classic(config: config)
                     .map { "/dev/disk1s1 on \($0.mountPoint) (apfs, local, owners)" }
                     .joined(separator: "\n"),
                 stderr: ""
@@ -128,7 +129,7 @@ import Testing
         case "/usr/bin/hdiutil":
             return ProcessResult(
                 exitCode: 0,
-                stdout: ManagedMounts.user(config: config)
+                stdout: ManagedMounts.classic(config: config)
                     .map {
                         """
                         image-path      : \($0.imagePath)
@@ -150,7 +151,7 @@ import Testing
         dryRun: true
     )
 
-    for mount in ManagedMounts.user(config: config) {
+    for mount in ManagedMounts.classic(config: config) {
         #expect(actions.contains { $0 == "/usr/sbin/diskutil eject \(mount.mountPoint)" })
     }
 }
@@ -159,7 +160,7 @@ import Testing
     let root = try reliabilityTemporaryDirectory()
     let home = try reliabilityTemporaryDirectory()
     let config = StorageConfig(root: root, home: home)
-    for mount in ManagedMounts.user(config: config) {
+    for mount in ManagedMounts.classic(config: config) {
         try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true)
     }
     try FileManager.default.createDirectory(atPath: config.deviceMount, withIntermediateDirectories: true)
@@ -178,7 +179,7 @@ import Testing
     let root = try reliabilityTemporaryDirectory()
     let home = try reliabilityTemporaryDirectory()
     let config = StorageConfig(root: root, home: home)
-    for mount in ManagedMounts.user(config: config) {
+    for mount in ManagedMounts.classic(config: config) {
         try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(atPath: mount.mountPoint, withIntermediateDirectories: true)
     }
@@ -190,7 +191,7 @@ import Testing
         case "/sbin/mount":
             return ProcessResult(
                 exitCode: 0,
-                stdout: ManagedMounts.user(config: config)
+                stdout: ManagedMounts.classic(config: config)
                     .map { "/dev/disk1s1 on \($0.mountPoint) (apfs, local, owners)" }
                     .joined(separator: "\n"),
                 stderr: ""
@@ -198,7 +199,7 @@ import Testing
         case "/usr/bin/hdiutil":
             return ProcessResult(
                 exitCode: 0,
-                stdout: ManagedMounts.user(config: config)
+                stdout: ManagedMounts.classic(config: config)
                     .map {
                         """
                         image-path      : \($0.imagePath)

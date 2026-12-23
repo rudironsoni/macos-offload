@@ -45,8 +45,16 @@ public struct WrapperRunner {
 
     /// With `dryRun` the disk is only looked at: nothing is mounted, written or locked.
     public func plan(_ kind: WrapperKind, arguments: [String], config: StorageConfig, dryRun: Bool = false) -> WrapperPlan {
-        Self.plan(kind, arguments: arguments, config: config, environment: ProcessInfo.processInfo.environment) {
-            try dryRun ? lookAtEnvironment(config: config) : prepareEnvironment(config: config)
+        let selection = Result { try ManagedMounts.installed(config: config, fileManager: fileManager) }
+        return Self.plan(
+            kind,
+            arguments: arguments,
+            config: config,
+            environment: ProcessInfo.processInfo.environment,
+            mounts: (try? selection.get()) ?? ManagedMounts.catalogue(config: config)
+        ) {
+            _ = try selection.get()
+            return try dryRun ? lookAtEnvironment(config: config) : prepareEnvironment(config: config)
         }
     }
 
@@ -58,6 +66,7 @@ public struct WrapperRunner {
         arguments: [String],
         config: StorageConfig,
         environment: [String: String],
+        mounts: [ManagedMount]? = nil,
         prepare: () throws -> StorageConfig
     ) -> WrapperPlan {
         let executable = kind == .xcodebuild ? "/usr/bin/xcodebuild" : "/usr/bin/xcrun"
@@ -71,11 +80,11 @@ public struct WrapperRunner {
         let need: ShimNeed
         switch kind {
         case .xcrun:
-            need = ShimPolicy.xcrun(arguments, config: config)
+            need = ShimPolicy.xcrun(arguments, config: config, mounts: mounts)
         case .simctl:
-            need = ShimPolicy.simctl(arguments, config: config)
+            need = ShimPolicy.simctl(arguments, config: config, mounts: mounts)
         case .xcodebuild:
-            need = ShimPolicy.xcodebuild(arguments, config: config)
+            need = ShimPolicy.xcodebuild(arguments, config: config, mounts: mounts)
         }
         guard need != .passThrough else {
             return untouched
@@ -116,7 +125,7 @@ public struct WrapperRunner {
                     tool: tool,
                     reason: reason,
                     diskIsAway: diskIsAway,
-                    blocker: xcodebuildArguments.flatMap { ShimPolicy.xcodebuildBlocker($0, config: config) }
+                    blocker: xcodebuildArguments.flatMap { ShimPolicy.xcodebuildBlocker($0, config: config, mounts: mounts) }
                 ),
                 exitCode: diskIsAway ? 69 : (error as? CommandError)?.exitCode ?? 70
             )
@@ -186,9 +195,11 @@ public struct WrapperRunner {
 
     private func prepareEnvironment(config: StorageConfig) throws -> StorageConfig {
         let actions = MountActions(runner: runner, fileManager: fileManager)
-        _ = try actions.reconcile(config: config, dryRun: false)
-        // The volume may be mounted under another name: use where it is now.
+        try actions.reconcileInstalled(config: config)
         let ready = actions.effectiveConfig(config)
+        guard fileManager.fileExists(atPath: ready.root) else {
+            throw CommandError("\(MountActions.rootUnavailable): \(config.root)", exitCode: 69)
+        }
         try fileManager.createDirectory(atPath: ready.tmp, withIntermediateDirectories: true)
         return ready
     }

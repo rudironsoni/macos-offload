@@ -159,7 +159,7 @@ import Testing
     }
 
     #expect(modesAtAttach.value == [0o555, 0o555, 0o555])
-    for mount in ManagedMounts.user(config: config) {
+    for mount in ManagedMounts.classic(config: config) {
         #expect(try enginePermissions(mount.mountPoint) == 0o555, "\(mount.id)")
         #expect(!FileManager.default.createFile(atPath: "\(mount.mountPoint)/stray", contents: Data()), "\(mount.id)")
     }
@@ -174,7 +174,7 @@ import Testing
 
     _ = try MountActions(runner: EngineRunner()).uninstall(config: config, scope: .user, unload: false, dryRun: false)
 
-    for mount in ManagedMounts.user(config: config) {
+    for mount in ManagedMounts.classic(config: config) {
         #expect(try enginePermissions(mount.mountPoint) == 0o755, "\(mount.id)")
     }
 }
@@ -229,8 +229,11 @@ func enginePermissions(_ path: String) throws -> Int {
 
 /// Tests leave temporary folders behind; make them deletable again.
 func engineUnlock(_ config: StorageConfig) throws {
-    for mount in ManagedMounts.user(config: config) {
+    for mount in ManagedMounts.classic(config: config) {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mount.mountPoint)
+    }
+    for mount in ManagedMounts.catalogue(config: config) {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mount.mountPoint)
     }
 }
 
@@ -250,7 +253,9 @@ final class EngineRunner: CommandRunning, @unchecked Sendable {
 
     func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
         lock.withLock { recorded.append(([executable] + arguments).joined(separator: " ")) }
-        return handler(executable, arguments) ?? ProcessResult(exitCode: 0, stdout: "", stderr: "")
+        if let result = handler(executable, arguments) { return result }
+        let missingAgent = executable == "/bin/launchctl" && arguments.first == "print"
+        return ProcessResult(exitCode: missingAgent ? 113 : 0, stdout: "", stderr: "")
     }
 }
 
@@ -488,7 +493,7 @@ final class LockedBox<Value>: @unchecked Sendable {
     // An install made by 0.3.3 has writable folders under its mounts.
     let home = try engineTemporaryDirectory()
     let config = StorageConfig(root: "/Volumes/macos-offload-test-gone-\(UUID().uuidString)", home: home)
-    for mount in ManagedMounts.user(config: config) {
+    for mount in ManagedMounts.classic(config: config) {
         try FileManager.default.createDirectory(atPath: mount.mountPoint, withIntermediateDirectories: true)
     }
     try "mine".write(toFile: "\(config.mountArchivesMount)/keep.txt", atomically: true, encoding: .utf8)
@@ -507,7 +512,7 @@ final class LockedBox<Value>: @unchecked Sendable {
 
 @Test func uninstallGoesOnAfterOneFailedUnmountAndUnlocksTheRest() throws {
     let (config, _) = try engineFixture()
-    for mount in ManagedMounts.user(config: config) {
+    for mount in ManagedMounts.classic(config: config) {
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: mount.mountPoint)
     }
     // Devices is mounted and its eject fails (busy). The other two are bare and locked.
