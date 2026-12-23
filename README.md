@@ -25,7 +25,7 @@ brew install macos-offload
 - `~/Library/Developer/Xcode/DerivedData`
 - `~/Library/Developer/Xcode/Archives`
 - Xcode applications stored directly under the external Xcode root
-- optional `xcrun`, `simctl`, and `xcodebuild` shims for explicit flag routing
+- optional `xcrun`, `simctl`, and `xcodebuild` shims that check the external disk before a command runs
 
 The storage root is your choice:
 
@@ -112,6 +112,17 @@ The tool is built for a disk that can disappear at any time:
 - If the mount table or the list of attached images cannot be read, commands stop with an error. They never treat "unknown" as "not mounted".
 
 Always eject the disk in Finder when you can. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
+
+### What the shims do
+
+The shims decide first what a command needs, then run the real tool in place of themselves, so input, signals, live output and exit codes are the tool's own.
+
+- Commands that never touch the managed folders run exactly as typed and never look at the disk: `xcodebuild -version`, `-license`, `-runFirstLaunch`, `-downloadPlatform`, `-create-xcframework`, `xcrun --find`, `simctl help`, `simctl list runtimes`, and others. So does every tool that is run through `xcrun`, such as `xcrun clang` or `xcrun swift`.
+- Queries and exports such as `xcodebuild -list`, `-showBuildSettings` or `-exportArchive` use the disk when it is there. Without it they still run, after one warning line on stderr.
+- Builds and simulator commands need the disk. Without it they are not started: the shim prints the reason and exits with code 69. A build that names its own `-derivedDataPath` on the Mac still runs, unless it uses a simulator. An archive also needs its own `-archivePath`.
+- When the disk is connected but its storage cannot be made ready, the shim says so, points to `macos-offload mounts status`, and exits with the code of that error.
+- Your arguments are never replaced or dropped. For an `xcodebuild` command that loads a project and does not name its own `-clonedSourcePackagesDirPath`, the shim adds one on the disk. It sets `TMPDIR` to the disk, and `NSUnbufferedIO=YES` for `xcodebuild` unless you set that variable yourself.
+- `MACOS_OFFLOAD_SHIM_BYPASS=1` runs the real tool untouched. If the `macos-offload` binary is removed, the shims run the real tools with no checks, and `macos-offload doctor --require-shims` reports that as a failure.
 
 ### When the external disk fills up
 

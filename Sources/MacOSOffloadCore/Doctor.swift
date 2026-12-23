@@ -80,9 +80,12 @@ public struct Doctor {
         }
 
         if requireShims {
-            checks.append(executableExists(config.xcrunShim, label: "xcrun wrapper exists"))
-            checks.append(executableExists(config.simctlShim, label: "simctl wrapper exists"))
-            checks.append(executableExists(config.xcodebuildShim, label: "xcodebuild wrapper exists"))
+            for (path, name) in [(config.xcrunShim, "xcrun"), (config.simctlShim, "simctl"), (config.xcodebuildShim, "xcodebuild")] {
+                checks.append(executableExists(path, label: "\(name) wrapper exists"))
+                if let check = shimToolCheck(path, name: name) {
+                    checks.append(check)
+                }
+            }
         }
 
         if validateSimctl {
@@ -91,6 +94,23 @@ public struct Doctor {
         }
 
         return DoctorReport(checks: checks)
+    }
+
+    /// A shim whose tool is gone runs the real command with no check at all. That keeps
+    /// builds working, and it must not look healthy.
+    private func shimToolCheck(_ path: String, name: String) -> DoctorCheck? {
+        guard let body = try? String(contentsOfFile: path, encoding: .utf8),
+              let tool = ShimTemplates.toolPath(inShim: body) else {
+            return nil
+        }
+        if fileManager.isExecutableFile(atPath: tool) {
+            return DoctorCheck(.pass, "\(name) wrapper calls macos-offload", detail: tool)
+        }
+        return DoctorCheck(
+            .fail,
+            "\(name) wrapper calls macos-offload",
+            detail: "\(tool) is missing, so the wrapper runs the real \(name) unchecked; run macos-offload install-shims again"
+        )
     }
 
     private func pathExists(_ path: String, label: String) -> DoctorCheck {

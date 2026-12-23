@@ -93,7 +93,7 @@
 
         <h2>Shims are optional</h2>
         <p>
-          Shims help with explicit argument routing, build products, archives, and <code>TMPDIR</code>. When APFS mount mode is active, default Apple tools can use the mounted paths without shims.
+          Shims check the external disk before a command runs, keep <code>TMPDIR</code> and package checkouts on the disk, and explain why a build cannot start while the disk is away. They do not change where build products go. When APFS mount mode is active, default Apple tools can use the mounted paths without shims.
         </p>
       </section>
     </main>

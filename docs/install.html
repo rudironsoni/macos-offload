@@ -96,7 +96,7 @@ macos-offload version</code></pre>
 macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope all</code></pre>
 
         <div class="note">
-          Keep the external volume mounted before opening Xcode or Simulator. The wrappers fail closed while it is absent, and the user agent reconciles automatically when the configured volume returns.
+          Keep the external volume mounted before opening Xcode or Simulator. While it is absent the wrappers refuse builds and simulator commands with an explanation, let everything else run, and the user agent mounts the images again when the configured volume returns.
         </div>
       </section>
     </main>

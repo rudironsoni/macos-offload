@@ -653,18 +653,20 @@ struct CLI {
     }
 
     private func wrapper(arguments: [String], kind: WrapperKind) throws {
-        var mutable = Arguments(arguments)
-        let config = try makeConfig(arguments: &mutable)
+        // Only the options the shim put in front are ours. The rest is the user's command.
+        let invocation = WrapperInvocation.split(arguments)
+        let root = try RootResolver.resolveRoot(explicitRoot: invocation.root)
+        let config = StorageConfig(root: root, home: invocation.home ?? NSHomeDirectory())
         let dryRun = ProcessInfo.processInfo.environment["XCODE_SHIM_DRY_RUN"] == "1"
         let runner = WrapperRunner()
 
         switch kind {
         case .xcrun:
-            try runner.runXcrun(arguments: mutable.remaining, config: config)
+            try runner.runXcrun(arguments: invocation.toolArguments, config: config)
         case .simctl:
-            try runner.runSimctl(arguments: mutable.remaining, config: config)
+            try runner.runSimctl(arguments: invocation.toolArguments, config: config)
         case .xcodebuild:
-            try runner.runXcodebuild(arguments: mutable.remaining, config: config, dryRun: dryRun)
+            try runner.runXcodebuild(arguments: invocation.toolArguments, config: config, dryRun: dryRun)
         }
     }
 
@@ -847,12 +849,6 @@ struct CLI {
             """
         )
     }
-}
-
-enum WrapperKind {
-    case xcrun
-    case simctl
-    case xcodebuild
 }
 
 struct Arguments {

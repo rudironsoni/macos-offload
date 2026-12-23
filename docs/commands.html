@@ -82,7 +82,14 @@ macos-offload unmount devices [--root PATH] [--dry-run] [--verbose]</code></pre>
         <h2>Install shims</h2>
         <pre><code>macos-offload install-shims [--root PATH] [--shim-dir PATH] [--dry-run] [--verbose]</code></pre>
         <p>
-          Shims wrap <code>xcrun</code>, <code>simctl</code>, and <code>xcodebuild</code> for explicit flag routing. They are optional when APFS mount mode is active.
+          Shims wrap <code>xcrun</code>, <code>simctl</code>, and <code>xcodebuild</code>. They are optional when APFS mount mode is active.
+          A shim decides first what the command needs. Commands that never touch the managed folders, such as <code>xcodebuild -version</code> or <code>simctl help</code>, run exactly as typed.
+          So does every tool that is run through <code>xcrun</code>, such as <code>xcrun clang</code>.
+          Queries and exports such as <code>xcodebuild -list</code> run without the external disk after one warning line. Builds and simulator commands are not started without the disk: the shim prints the reason and exits with code 69.
+          When the disk is connected but its storage cannot be made ready, the shim points to <code>macos-offload mounts status</code> and exits with the code of that error.
+          The shim never replaces or drops your arguments. For an <code>xcodebuild</code> command that loads a project and does not name its own <code>-clonedSourcePackagesDirPath</code>, it adds one on the disk. It sets <code>TMPDIR</code> to the disk.
+          If the <code>macos-offload</code> binary is removed, the shims run the real tools with no checks, and <code>doctor --require-shims</code> reports that as a failure.
+          Set <code>MACOS_OFFLOAD_SHIM_BYPASS=1</code> to run the real tool untouched.
         </p>
 
         <h2>Launchd</h2>

@@ -174,7 +174,7 @@ import Testing
     #expect(actions.status(config: config, scope: .user).lifecycle?.state == .failed)
 }
 
-@Test func simulatorWrapperFailsWithoutKillingCoreSimulatorProcesses() throws {
+@Test func planningASimulatorCommandNeverRunsSimctlOrKillsCoreSimulator() throws {
     let root = try reliabilityTemporaryDirectory()
     let home = try reliabilityTemporaryDirectory()
     let config = StorageConfig(root: root, home: home)
@@ -215,14 +215,19 @@ import Testing
         }
     }
 
-    do {
-        try WrapperRunner(runner: runner).runSimctl(arguments: ["list", "devices"], config: config)
-    } catch let exit as ExitRequested {
-        #expect(exit.code == 61)
-    }
+    // Making the disk ready must not run simctl or kill CoreSimulator. That simctl then
+    // replaces the wrapper process, with its own output and exit code, is checked with the
+    // built tool in ShimReviewTests.
+    let plan = WrapperRunner(runner: runner).plan(.simctl, arguments: ["list", "devices"], config: config)
 
+    guard case .exec(let executable, let arguments, _, _) = plan else {
+        Issue.record("expected exec, got \(plan)")
+        return
+    }
+    #expect(executable == "/usr/bin/xcrun")
+    #expect(arguments == ["simctl", "list", "devices"])
     #expect(!recorder.calls.contains { $0.0 == "/usr/bin/pkill" })
-    #expect(recorder.calls.filter { $0.0 == "/usr/bin/xcrun" }.count == 1)
+    #expect(!recorder.calls.contains { $0.0 == "/usr/bin/xcrun" })
 }
 
 private struct ReliabilityStubRunner: CommandRunning {
