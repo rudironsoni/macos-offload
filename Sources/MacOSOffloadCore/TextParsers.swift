@@ -27,6 +27,55 @@ public enum TextParsers {
             }
     }
 
+    /// Parses `mount` output lines such as "/dev/disk5s1 on /path (apfs, local, noowners)".
+    public static func mountEntries(in mountOutput: String) -> [MountEntry] {
+        mountOutput
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .compactMap { rawLine -> MountEntry? in
+                let line = String(rawLine)
+                guard let onRange = line.range(of: " on "),
+                      let optionsRange = line.range(of: " (", options: .backwards),
+                      optionsRange.lowerBound >= onRange.upperBound else {
+                    return nil
+                }
+                let options = line[optionsRange.upperBound...]
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ")"))
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                return MountEntry(
+                    device: String(line[..<onRange.lowerBound]),
+                    mountPoint: String(line[onRange.upperBound..<optionsRange.lowerBound]),
+                    fileSystem: options.first ?? "",
+                    ownersIgnored: options.contains("noowners")
+                )
+            }
+    }
+
+    /// Parses `hdiutil info` into one attachment per image section.
+    public static func hdiutilAttachments(in output: String) -> [DiskImageAttachment] {
+        output
+            .components(separatedBy: "================================================")
+            .compactMap { block -> DiskImageAttachment? in
+                guard let imagePath = value(forDiskutilKey: "image-path", in: block), imagePath.hasPrefix("/") else {
+                    return nil
+                }
+                var devices: [String] = []
+                var mountPoints: [String] = []
+                for line in block.split(separator: "\n", omittingEmptySubsequences: true) {
+                    let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                    guard let device = fields.first, device.hasPrefix("/dev/") else {
+                        continue
+                    }
+                    devices.append(device)
+                    if fields.count >= 3, let mountPoint = fields.last, mountPoint.hasPrefix("/") {
+                        mountPoints.append(mountPoint)
+                    }
+                }
+                return DiskImageAttachment(imagePath: imagePath, devices: devices, mountPoints: mountPoints)
+            }
+    }
+
     public static func volumeName(fromDiskutilInfo output: String) -> String? {
         value(forDiskutilKey: "Volume Name", in: output)
     }

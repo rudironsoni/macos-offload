@@ -1,0 +1,72 @@
+import Darwin
+import Foundation
+
+/// Forces everything written to a volume onto its storage.
+public protocol VolumeSyncing: Sendable {
+    func sync(mountPoint: String) throws
+}
+
+public struct SystemVolumeSyncer: VolumeSyncing {
+    public init() {}
+
+    public func sync(mountPoint: String) throws {
+        let descriptor = open(mountPoint, O_RDONLY)
+        guard descriptor >= 0 else {
+            throw CommandError("cannot open \(mountPoint) to flush it: \(String(cString: strerror(errno)))", exitCode: 74)
+        }
+        defer { close(descriptor) }
+        // Full sync: asks the drive itself to write its cache, and waits for it.
+        guard fsync_volume_np(descriptor, SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT) == 0 else {
+            throw CommandError("cannot flush \(mountPoint): \(String(cString: strerror(errno)))", exitCode: 74)
+        }
+    }
+}
+
+public struct FlushOutcome: Equatable, Sendable {
+    public let path: String
+    public let error: String?
+}
+
+/// Writes inside a mounted sparsebundle stay in memory for a while. If the disk is pulled in
+/// that window they are lost, even after fsync. One full sync makes everything before it safe,
+/// so the agent flushes every mounted image every few seconds.
+public struct MountFlusher: Sendable {
+    private let state: MountStateReading
+    private let syncer: VolumeSyncing
+
+    public init(state: MountStateReading = SystemMountState(), syncer: VolumeSyncing = SystemVolumeSyncer()) {
+        self.state = state
+        self.syncer = syncer
+    }
+
+    /// Flushes each managed mount that is really mounted from its image, then the external
+    /// volume that holds the images. Never touches a bare folder or a mount whose image is gone.
+    public func flush(config: StorageConfig, fileManager: FileManager = .default) throws -> [FlushOutcome] {
+        let mounts = try state.mounts()
+        let attachments = try state.attachments()
+        var outcomes: [FlushOutcome] = []
+
+        for managedMount in ManagedMounts.user(config: config) {
+            guard mounts.entry(at: managedMount.mountPoint) != nil,
+                  attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint),
+                  fileManager.fileExists(atPath: managedMount.imagePath) else {
+                continue
+            }
+            outcomes.append(sync(managedMount.mountPoint))
+        }
+
+        if !outcomes.isEmpty, fileManager.fileExists(atPath: config.root) {
+            outcomes.append(sync(config.root))
+        }
+        return outcomes
+    }
+
+    private func sync(_ path: String) -> FlushOutcome {
+        do {
+            try syncer.sync(mountPoint: path)
+            return FlushOutcome(path: path, error: nil)
+        } catch {
+            return FlushOutcome(path: path, error: (error as? CommandError)?.message ?? error.localizedDescription)
+        }
+    }
+}

@@ -97,7 +97,13 @@ macos-offload uninstall-launchd [--root PATH] [--home PATH] [--scope user|system
 macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
 macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--unload] [--on-reboot] [--dry-run] [--verbose]
 macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
-macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]</code></pre>
+macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
+macos-offload mounts flush [--root PATH] [--home PATH]
+macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]</code></pre>
+        <p>
+          <code>mounts flush</code> writes pending data in every mounted image to the external disk now. The agent does the same every 5 seconds.
+          <code>mounts reserve</code> shows the free space of the external disk. <code>--release</code> deletes the reserve file to get room back on a full disk, and <code>--restore</code> creates it again.
+        </p>
 
         <h2>xcodes compatibility</h2>
         <pre><code>macos-offload xcodes install-profile [--root PATH] [--home PATH] [--load] [--dry-run] [--verbose]

@@ -24,7 +24,7 @@ import Testing
         dryRun: true
     )
 
-    #expect(actions.contains { $0.contains("hdiutil create") && $0.contains("DerivedData.sparsebundle") && $0.contains("-type SPARSEBUNDLE") })
+    #expect(actions.contains { $0.contains("diskutil image create blank") && $0.contains("DerivedData.sparsebundle") && $0.contains("--format UDSB") })
     #expect(actions.contains { $0 == "write \(config.mountUserLaunchAgentPath)" })
     #expect(!actions.contains { $0.contains("/Library/Developer/CoreSimulator/Images") })
     #expect(!actions.contains { $0.contains("simctl runtime scan-and-mount") })
@@ -282,10 +282,10 @@ import Testing
         dryRun: true
     )
 
-    let detachIndex = try #require(actions.firstIndex { $0 == "/usr/bin/hdiutil detach /dev/disk12" })
-    let attachIndex = try #require(actions.firstIndex { $0.contains("hdiutil attach") && $0.contains(config.deviceStoreImage) })
+    let detachIndex = try #require(actions.firstIndex { $0 == "/usr/sbin/diskutil eject /dev/disk12" })
+    let attachIndex = try #require(actions.firstIndex { $0.contains("image attach") && $0.contains(config.deviceStoreImage) })
     #expect(detachIndex < attachIndex)
-    #expect(!actions.contains("/usr/bin/hdiutil detach /dev/disk13s1"))
+    #expect(!actions.contains { $0.contains("/dev/disk13s1") })
 }
 
 @Test func mountUninstallRefusesToDetachWrongBackend() throws {

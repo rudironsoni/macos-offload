@@ -101,6 +101,35 @@ $MACOS_OFFLOAD_ROOT/Xcode/UserBackups/mounts/<timestamp>/
 
 It never deletes backups for you.
 
+### When the external disk is unplugged
+
+The tool is built for a disk that can disappear at any time:
+
+- While no image is mounted, each empty managed folder is read-only (mode 0555). A build or simulator that runs without the disk fails with "Permission denied" instead of quietly writing to the internal disk. `mounts uninstall` makes the folders writable again. A folder that already holds data is left as it is; the next install moves that data to the backup folder.
+- The agent writes pending data in every mounted image to the disk every 5 seconds. Data written less than about 5 seconds before an unplug can still be lost. `macos-offload mounts flush` does one flush now.
+- When the disk goes away, the agent releases the image attachments it left behind. It uses force only on a mount that is proven dead: one whose image file is gone and that fails a write test. A live mount is never ejected, also not one whose volume was renamed while mounted.
+- The disk is found by its volume UUID, so it may come back under another name or mount path. The saved root does not change.
+- If the mount table or the list of attached images cannot be read, commands stop with an error. They never treat "unknown" as "not mounted".
+
+Always eject the disk in Finder when you can. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
+
+### When the external disk fills up
+
+When the disk has no room left, macOS ejects the image that is being written and unflushed data is lost. The agent mounts the image again when it can.
+
+`mounts install` puts a 2 GB reserve file at `$MACOS_OFFLOAD_ROOT/Xcode/.macos-offload-reserve` when the disk has at least 4 GB free. `mounts status` warns below 5 GB free and fails below 1 GB. To recover from a full disk:
+
+```sh
+macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --release
+macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user
+# delete what you do not need, then put the reserve back
+macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore
+```
+
+An existing reserve keeps its size. For another size, release it and run `--restore --size-mb N`.
+
+Images are created and attached with `diskutil image` where macOS has it, and with `hdiutil` on older systems.
+
 ## Verification
 
 `mounts verify --mode user` runs the mount flow inside a scratch folder, with its own temporary home. It does not touch your real home:

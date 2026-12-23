@@ -69,6 +69,30 @@ macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope 
           Normal output is intentionally short. Add <code>--verbose</code> to install, repair, uninstall, or status commands when you need the raw command list or every individual mount check.
         </p>
 
+        <h2>Unplug the external disk</h2>
+        <p>
+          Eject the disk in Finder when you can. The tool is also built for a disk that disappears without warning.
+        </p>
+        <ul>
+          <li>While no image is mounted, each empty managed folder is read-only. A build that runs without the disk fails with a permission error and writes nothing to the internal disk.</li>
+          <li>The agent writes pending data in every mounted image to the disk every 5 seconds. Writes from the last seconds before an unplug can be lost.</li>
+          <li>When the disk goes away, the agent releases the image attachments it left behind. It uses force only on a mount that is proven dead. When the disk returns, it mounts the images again.</li>
+          <li>The disk is found by its volume UUID, so it may return under another name.</li>
+        </ul>
+        <pre><code>macos-offload mounts flush --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"</code></pre>
+
+        <h2>Recover from a full external disk</h2>
+        <p>
+          When the disk has no room left, macOS ejects the image that is being written. <code>mounts status</code> warns below 5 GB free and fails below 1 GB.
+          The install keeps a 2 GB reserve file on the disk for this case.
+        </p>
+        <pre><code>macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --release
+macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user
+macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore</code></pre>
+        <p>
+          Delete what you do not need between the repair and the restore.
+        </p>
+
         <h2>Verify in a scratch root</h2>
         <pre><code>macos-offload mounts verify \
   --scratch-root "/Volumes/YourExternalVolume/macos-offload-verify" \

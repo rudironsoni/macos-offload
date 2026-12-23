@@ -215,17 +215,12 @@ public struct MountVerification {
         findings += launchAgentFindings(config: config)
 
         do {
-            let result = try runner.run("/sbin/mount", arguments: [], environment: [:])
-            if result.succeeded {
-                for mount in ManagedMounts.user(config: config)
-                where TextParsers.mountLine(for: mount.mountPoint, in: result.stdout) != nil {
-                    findings.append("\(mount.mountPoint) is a mount point right now")
-                }
-            } else {
-                findings.append("cannot read the mount table (mount exited \(result.exitCode)), so mounted paths cannot be ruled out")
+            let mounts = try MountStateFactory.matching(runner).mounts()
+            for mount in ManagedMounts.user(config: config) where mounts.entry(at: mount.mountPoint) != nil {
+                findings.append("\(mount.mountPoint) is a mount point right now")
             }
         } catch {
-            findings.append("cannot read the mount table (\(describe(error))), so mounted paths cannot be ruled out")
+            findings.append("\(describe(error)), so mounted paths cannot be ruled out")
         }
 
         guard findings.isEmpty else {
@@ -362,17 +357,12 @@ public struct MountVerification {
         }
 
         do {
-            let result = try runner.run("/usr/bin/hdiutil", arguments: ["info"], environment: [:])
-            if result.succeeded {
-                let attached = TextParsers.hdiutilImagePaths(under: root, in: result.stdout)
-                if !attached.isEmpty {
-                    reasons.append("disk images in it are still attached: \(attached.joined(separator: ", "))")
-                }
-            } else {
-                reasons.append("cannot list attached disk images (hdiutil exited \(result.exitCode)), so images in it may still be attached")
+            let attached = try MountStateFactory.matching(runner).attachments().attachments(under: root).map(\.imagePath)
+            if !attached.isEmpty {
+                reasons.append("disk images in it are still attached: \(attached.joined(separator: ", "))")
             }
         } catch {
-            reasons.append("cannot list attached disk images (\(describe(error))), so images in it may still be attached")
+            reasons.append("\(describe(error)), so images in it may still be attached")
         }
 
         return reasons

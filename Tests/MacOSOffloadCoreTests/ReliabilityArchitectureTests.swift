@@ -151,7 +151,7 @@ import Testing
     )
 
     for mount in ManagedMounts.user(config: config) {
-        #expect(actions.contains { $0.contains("detach") && $0.contains(mount.mountPoint) })
+        #expect(actions.contains { $0 == "/usr/sbin/diskutil eject \(mount.mountPoint)" })
     }
 }
 
