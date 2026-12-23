@@ -103,7 +103,7 @@ It never deletes backups for you.
 
 ## Verification
 
-`mounts verify` runs the mount flow in a disposable scratch root:
+`mounts verify --mode user` runs the mount flow inside a scratch folder, with its own temporary home. It does not touch your real home:
 
 ```sh
 macos-offload mounts verify \
@@ -111,7 +111,13 @@ macos-offload mounts verify \
   --mode user
 ```
 
-`--mode e2e` can also recreate a disposable simulator, but only when `--allow-sim-delete` is set.
+`--mode e2e` is different. It is not disposable: it installs into your real home, loads the LaunchAgent, and uninstalls again. Only the disk images live in the scratch folder. Run it only on a machine with no install, such as a CI runner. It needs `--allow-sim-delete`, and it refuses to start, without changing anything, when:
+
+- `DerivedData`, `Archives` or `CoreSimulator/Devices` in your home contains anything, or is a symbolic link
+- a `macos-offload` LaunchAgent is installed or loaded, or `mounts.json` or `mount-state.json` already exists
+- one of those folders is a mount point, or the mount table cannot be read
+
+In both modes the scratch folder is kept, its path is printed, and the command exits non-zero when uninstall fails, when the folder holds `UserBackups` data, or when one of its disk images is still attached. In `e2e` mode the same happens when the LaunchAgent is still loaded after uninstall. Remove it yourself after you have looked inside.
 
 ## Retire Legacy System Mounts
 

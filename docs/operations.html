@@ -75,6 +75,11 @@ macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope 
   --mode user</code></pre>
         <p>
           The command creates disposable sparsebundles, mounts them, checks status, unmounts them, and removes the scratch run directory.
+          It keeps that directory, prints its path, and exits non-zero when uninstall fails, when the directory holds backed-up user data, or when one of its images is still attached.
+        </p>
+        <p>
+          <code>--mode e2e</code> is not disposable. It installs into your real home and uninstalls again, so run it only on a machine with no install, such as a CI runner.
+          It refuses to start when a managed folder in your home contains data, when an install already exists, or when a managed folder is a mount point.
         </p>
 
         <h2>Run Apple tools without shims</h2>

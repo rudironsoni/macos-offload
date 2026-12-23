@@ -82,6 +82,14 @@ public enum TextParsers {
             }
     }
 
+    /// Image paths that `hdiutil info` lists as attached and that live inside `directory`.
+    public static func hdiutilImagePaths(under directory: String, in output: String) -> [String] {
+        output
+            .components(separatedBy: "================================================")
+            .compactMap { value(forDiskutilKey: "image-path", in: $0) }
+            .filter { isDescendant(path: $0, of: directory) }
+    }
+
     public static func hdiutilAttachedDevices(imagePath: String, in output: String) -> [String] {
         output
             .components(separatedBy: "================================================")
