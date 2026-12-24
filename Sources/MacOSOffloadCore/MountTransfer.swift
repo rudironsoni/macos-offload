@@ -15,7 +15,7 @@ extension MountActions {
     /// before the first move so later components cannot fail preflight halfway through.
     func installWithData(
         config given: StorageConfig, selection: Selection, policy: LocalDataPolicy,
-        agent: String, dryRun: Bool, finish: () throws -> [String]
+        agent: String, agentWasLoaded: Bool? = nil, dryRun: Bool, finish: () throws -> [String]
     ) throws -> [String] {
         let config = dryRun ? given : try resolvedConfig(given)
         let mounts = Components.mounts(ids: selection.ids, config: config)
@@ -112,6 +112,9 @@ extension MountActions {
                     try StorageTransfer.verify(journal.stage(mount), backup)
                 }
                 try SystemVolumeSyncer().sync(mountPoint: config.root)
+                // From here on the agent can stop, so recovery has to know about it.
+                journal.agentWasLoaded = agentWasLoaded
+                try journal.save(config)
                 return try finish()
             }
             try journal.finish(config)
@@ -137,7 +140,7 @@ extension MountActions {
         return actions
     }
 
-    func beginRemoval(config: StorageConfig, ids: [String]?, dryRun: Bool) throws -> MountOperation? {
+    func beginRemoval(config: StorageConfig, ids: [String]?, unload: Bool = false, dryRun: Bool) throws -> MountOperation? {
         try MountOperation.requireClear(config)
         guard !dryRun, let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) else { return nil }
         let verified = try uninstallConfig(config, dryRun: false)
@@ -150,8 +153,9 @@ extension MountActions {
                 try prep.requireShutdown(at: set.mountPoint)
             }
         }
-        let journal = try MountOperation(kind: .uninstall, config: verified, uuid: saved.volumeUUID,
+        var journal = try MountOperation(kind: .uninstall, config: verified, uuid: saved.volumeUUID,
                                          previous: saved, mounts: mounts, table: state.mounts(), components: selected)
+        if unload { journal.agentWasLoaded = try agentIsLoaded(config: config) }
         try journal.save(config)
         return journal
     }
@@ -224,6 +228,10 @@ extension MountActions {
                     try journal.record(mount.id, config: config)
                 }
                 if remaining.isEmpty {
+                    if unload {
+                        journal.agentWasLoaded = try agentIsLoaded(config: config)
+                        try journal.save(config)
+                    }
                     plans += try uninstallLocked(config: config, scope: .user, unload: unload, dryRun: false, alreadyDetached: true)
                 } else {
                     if ids.contains("xcode-apps") {
@@ -331,13 +339,20 @@ extension MountActions {
                 guard current == nil || current == journal.replacementAgent else {
                     throw CommandError("agent changed during recovery: \(url.path)")
                 }
+                // Stop it first. After another interruption nobody could tell which file it came from.
+                if journal.agentWasLoaded != nil { try stopAgent(config: config) }
                 try agent.write(to: url, options: current == nil ? .withoutOverwriting : .atomic)
                 try fileManager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
-                notes.append("Restored agent file. If previously loaded, run mounts repair --load to restart it.")
+                notes.append(journal.agentWasLoaded == nil
+                    ? "Restored agent file. If previously loaded, run mounts repair --load to restart it." : "Restored agent file.")
+            } else if journal.kind == .install, journal.agentWasLoaded == false {
+                try stopAgent(config: config)
             }
         } else if journal.kind == .install, fileManager.fileExists(atPath: config.mountUserLaunchAgentPath) {
-            guard try !agentIsLoaded(config: config) else { throw CommandError("agent still loaded") }
+            // This operation wrote the file. A login may have started it since.
+            try stopAgent(config: config)
             try unlinkRecord(config.mountUserLaunchAgentPath)
+            if journal.previous != nil, journal.agentWasLoaded != false { notes.append(Self.lostAgentFile) }
         }
         if journal.previous != nil, journal.kind != .install, !journal.priorMounts.isEmpty {
             let prior = Components.mounts(ids: journal.priorMounts, config: config)
@@ -354,6 +369,14 @@ extension MountActions {
                 lastError: verified == nil ? "Run mounts repair to reconnect the previous installation." : nil), config: config)
         }
         try journal.finish(config)
+        // The agent refuses to work while a journal exists, so start it last.
+        if journal.agentWasLoaded == true {
+            if journal.agent != nil {
+                notes += restartPreviousAgent(config: config)
+            } else if journal.kind != .install, (try? agentIsLoaded(config: config)) != true {
+                notes.append(Self.lostAgentFile)
+            }
+        }
         return ["Rolled back \(journal.kind.rawValue)."] + notes
     }
 }

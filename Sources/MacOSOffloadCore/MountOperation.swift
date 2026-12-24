@@ -13,6 +13,9 @@ struct MountOperation: Codable {
     let agent: Data?
     /// The agent file this operation writes. Recovery may replace it with `agent`.
     let replacementAgent: Data?
+    /// Whether the agent ran before this operation stopped or started it. Nil while the
+    /// operation has left launchd alone.
+    var agentWasLoaded: Bool?
     let priorMounts: [String]
     let ids: [String]
     var staged: [String: UInt64] = [:]

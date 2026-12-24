@@ -7,11 +7,11 @@
 - Pass through Apple tool queries and streams. Respect project build paths and explicit overrides.
 - Add optional Xcode, runtime and developer tool stores, including Homebrew and npm launchers. Request backup and Spotlight exclusions only for new rebuildable tool caches.
 - Check installed components in doctor, report macOS requirements and compact detached sparsebundles. Verify user mounts on a disposable APFS image in CI.
-- Restore the replaced agent file when an install or repair fails. Forget the selection of a failed first install.
+- Restore the replaced agent file when an install or repair fails, and start the agent again if it ran before. Wait for the old agent to stop before loading the new one. Forget the selection of a failed first install.
 - Mount images even when a tool store or the installer directory is missing, then report the missing folder.
 - Update shims and launchers after a storage root change. Run the real tools when shims outlive an uninstall and the disk is absent.
 - Skip sockets and pipes in copies and list them. Remove the time limit from compaction.
-- Ignore the mount agent of another home during uninstall and verification.
+- Ignore the mount agent of another home during install, uninstall and verification.
 - Create replacement simulators and complete requested checks before deleting the original by UDID.
 
 ## [0.3.3](https://github.com/rudironsoni/macos-offload/compare/v0.3.2...v0.3.3) (2026-07-26)

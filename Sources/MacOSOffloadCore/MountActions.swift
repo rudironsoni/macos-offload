@@ -85,33 +85,58 @@ public struct MountActions {
             let agent = MountLaunchdTemplates(config: scripted, toolPath: toolPath).userAgentPlist
             let launchers = ToolLaunchers(config: scripted, ids: plan.target)
             var undo: [() throws -> Void] = []
+            var agentNotes: [String] = []
+            // With a journal, its recovery owns the agent. Otherwise the undo below does.
+            var undoesAgent = false
+            let wasLoaded = try load && !dryRun ? agentIsLoaded(config: config) : nil
             if !dryRun {
-                let isFirstInstall = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) == nil
                 let path = config.mountUserLaunchAgentPath
                 let previous = try StorageTransfer.info(path) == nil ? nil : Data(contentsOf: URL(fileURLWithPath: path))
                 undo.append {
-                    // While a journal remains, recovery owns the agent file.
-                    try MountOperation.requireClear(config)
-                    guard try Data(contentsOf: URL(fileURLWithPath: path)) == Data(agent.utf8), previous != Data(agent.utf8),
-                          try !agentIsLoaded(config: config) else { return }
-                    if let previous {
-                        try previous.write(to: URL(fileURLWithPath: path), options: .atomic)
-                        try fileManager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
-                    } else if isFirstInstall {
-                        try unlinkRecord(path)
+                    guard undoesAgent else { return }
+                    do {
+                        let current = try StorageTransfer.info(path) == nil ? nil : Data(contentsOf: URL(fileURLWithPath: path))
+                        guard current == previous || current == Data(agent.utf8) else { throw CommandError("\(path) changed meanwhile") }
+                        if let previous {
+                            if current != previous {
+                                try previous.write(to: URL(fileURLWithPath: path), options: .atomic)
+                                try fileManager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
+                            }
+                            if wasLoaded == true { agentNotes = restartPreviousAgent(config: config) }
+                            if wasLoaded == false {
+                                do { try stopAgent(config: config) }
+                                catch { agentNotes = ["The agent still runs: \(describe(error))."] }
+                            }
+                        } else if current != nil {
+                            if wasLoaded == true { agentNotes = [Self.lostAgentFile] }
+                            if wasLoaded != nil {
+                                do { try stopAgent(config: config) }
+                                catch { agentNotes = ["The agent still runs: \(describe(error))."] }
+                            }
+                            guard try !agentIsLoaded(config: config) else { return }
+                            try unlinkRecord(path)
+                        }
+                    } catch {
+                        agentNotes = ["Could not restore the previous agent: \(describe(error)). Run mounts repair --load."]
                     }
                 }
             }
             do {
                 _ = try launchers.install(toolPath, dryRun: true, undo: &undo)
-                return try plan.notes + installWithData(config: config, selection: selection, policy: localData, agent: agent, dryRun: dryRun) {
+                return try plan.notes + installWithData(config: config, selection: selection, policy: localData, agent: agent,
+                                                       agentWasLoaded: wasLoaded, dryRun: dryRun) {
                     let setup = try beforeCommit()
                     let scripts = try launchers.install(toolPath, dryRun: dryRun, undo: &undo)
+                    undoesAgent = try StorageTransfer.info(MountOperation.path(config)) == nil
                     return try setup + scripts + installLaunchd(config: scripted, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
                 }
             } catch {
-                let failure = error
+                var failure = error
                 for revert in undo.reversed() { try? revert() }
+                if !agentNotes.isEmpty {
+                    failure = CommandError(([describe(error)] + agentNotes).joined(separator: "\n"),
+                                           exitCode: (error as? CommandError)?.exitCode ?? 74)
+                }
                 do { try rollbackSetup?() }
                 catch { throw CommandError("\(describe(failure)). Settings rollback failed: \(describe(error)). Run xcodes uninstall-profile.") }
                 throw failure
@@ -641,7 +666,7 @@ public struct MountActions {
             if !dryRun, scope != .system, !unload, try agentIsLoaded(config: config) {
                 throw CommandError("the mount agent is loaded. Run mounts uninstall --scope user --unload", exitCode: 78)
             }
-            var journal = try scope == .system ? nil : beginRemoval(config: config, ids: nil, dryRun: dryRun)
+            var journal = try scope == .system ? nil : beginRemoval(config: config, ids: nil, unload: unload, dryRun: dryRun)
             do {
                 var actions = try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun) { id in
                     try journal?.record(id, config: config)
@@ -661,7 +686,7 @@ public struct MountActions {
     /// The label is the same for every home. An agent that launchd loaded from the file of
     /// another home is not this one. Without a clear path it counts as this one.
     func agentIsLoaded(config: StorageConfig) throws -> Bool {
-        let target = "gui/\(getuid())/\(config.mountUserLaunchAgentLabel)"
+        let target = agentTarget(config)
         let result = try runner.run("/bin/launchctl", arguments: ["print", target], environment: [:])
         if result.succeeded {
             let prefix = "path = "
@@ -674,6 +699,45 @@ public struct MountActions {
         }
         if result.exitCode == 113 { return false } // launchd could not find this service
         throw CommandError("cannot determine whether \(target) is loaded: \(result.stderr)", exitCode: 69)
+    }
+
+    /// Stop the agent of this home and wait until launchd has let go of it. A bootstrap or a
+    /// check right after bootout would still find the old process.
+    func stopAgent(config: StorageConfig) throws {
+        guard try agentIsLoaded(config: config) else { return }
+        let result = try runner.run("/bin/launchctl", arguments: ["bootout", agentTarget(config)], environment: [:])
+        // 3 and 113: it left on its own in the meantime. 36: still in progress.
+        guard result.succeeded || [3, 36, 113].contains(result.exitCode) else {
+            throw CommandError("cannot stop the mount agent: \(result.stderr)", exitCode: 78)
+        }
+        // launchd kills a process that ignores the request after 20 seconds.
+        let deadline = Date().addingTimeInterval(25)
+        while try agentIsLoaded(config: config) {
+            guard Date() < deadline else { throw CommandError("mount agent is still loaded", exitCode: 78) }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+    }
+
+    private func startAgent(config: StorageConfig) throws {
+        try stopAgent(config: config)
+        try runOrThrow(["/bin/launchctl", "bootstrap", "gui/\(getuid())", config.mountUserLaunchAgentPath])
+    }
+
+    private func agentTarget(_ config: StorageConfig) -> String {
+        "gui/\(getuid())/\(config.mountUserLaunchAgentLabel)"
+    }
+
+    static let lostAgentFile = "The previous agent file was already missing, so that agent cannot start again. Run mounts repair --load."
+
+    /// Run the restored agent file. Always stop first: an agent that launchd still lists may be
+    /// about to exit.
+    func restartPreviousAgent(config: StorageConfig) -> [String] {
+        do {
+            try startAgent(config: config)
+            return ["Restarted the previous agent."]
+        } catch {
+            return ["Could not restart the previous agent: \(describe(error)). Run mounts repair --load."]
+        }
     }
 
     /// Never recursively remove a directory in place of a lifecycle file.
@@ -710,11 +774,8 @@ public struct MountActions {
                 throw firstFailure
             }
             if unload {
-                let domain = "gui/\(getuid())"
-                actions.append("launchctl bootout \(domain) \(config.mountUserLaunchAgentPath.shellQuoted)")
-                if loaded {
-                    try runOrThrow(["/bin/launchctl", "bootout", domain, config.mountUserLaunchAgentPath])
-                }
+                actions.append("launchctl bootout \(agentTarget(config))")
+                if !dryRun { try stopAgent(config: config) }
             }
             if !dryRun, try agentIsLoaded(config: config) {
                 throw CommandError("mount agent is still loaded. Keeping the configuration.", exitCode: 78)
@@ -1616,13 +1677,9 @@ public struct MountActions {
             }
 
             if load {
-                let uid = getuid()
-                actions.append("launchctl bootout gui/\(uid) \(config.mountUserLaunchAgentPath.shellQuoted) || true")
-                actions.append("launchctl bootstrap gui/\(uid) \(config.mountUserLaunchAgentPath.shellQuoted)")
-                if !dryRun {
-                    _ = try? runner.run("/bin/launchctl", arguments: ["bootout", "gui/\(uid)", config.mountUserLaunchAgentPath], environment: [:])
-                    try runOrThrow(["/bin/launchctl", "bootstrap", "gui/\(uid)", config.mountUserLaunchAgentPath])
-                }
+                actions.append("launchctl bootout \(agentTarget(config)) || true")
+                actions.append("launchctl bootstrap gui/\(getuid()) \(config.mountUserLaunchAgentPath.shellQuoted)")
+                if !dryRun { try startAgent(config: config) }
             }
         }
 

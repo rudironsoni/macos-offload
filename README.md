@@ -121,7 +121,7 @@ Restore verifies a staged copy on the internal disk and refuses to replace an oc
 
 Sockets and pipes that a stopped program left behind hold no data. Migration, backup, restore and tool transfers skip them and list the skipped paths.
 
-If a migration or restore fails, the tool tries to undo the changes, including the agent file it replaced. An interrupted operation or failed user uninstall can leave a journal at `~/Library/Application Support/macos-offload/mount-operation.json`. Close busy tools, reconnect the same disk and preview recovery with the original home and configured root. Recovery checks the saved UUID even if macOS assigned another mount point.
+If a migration or restore fails, the tool tries to undo the changes, including the agent file it replaced. An agent that ran before starts again. If that fails, the error says so. Then run `mounts repair --load`. An interrupted operation or failed user uninstall can leave a journal at `~/Library/Application Support/macos-offload/mount-operation.json`. Close busy tools, reconnect the same disk and preview recovery with the original home and configured root. Recovery checks the saved UUID even if macOS assigned another mount point.
 
 ```sh
 macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run
