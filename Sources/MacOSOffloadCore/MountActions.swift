@@ -29,9 +29,9 @@ public struct MountActions {
     /// cleanly when the disk is unplugged, not fill the internal disk with stray data.
     static let lockedMode = 0o555
 
-    private let runner: CommandRunning
-    private let fileManager: FileManager
-    private let state: MountStateReading
+    let runner: CommandRunning
+    let fileManager: FileManager
+    let state: MountStateReading
     private let images: DiskImageTool
     private let reserve: SpaceReserve
     private let probe: MountProbing
@@ -57,7 +57,9 @@ public struct MountActions {
         scope: LaunchdScope,
         load: Bool,
         dryRun: Bool,
-        components request: ComponentRequest = .none
+        components request: ComponentRequest = .none,
+        localData: LocalDataPolicy = .requireChoice,
+        beforeCommit: @escaping () throws -> [String] = { [] }
     ) throws -> [String] {
         if scope == .system {
             throw CommandError(
@@ -71,15 +73,14 @@ public struct MountActions {
                 exitCode: 78
             )
         }
-        try preflight(scope: scope, dryRun: dryRun)
         let work = {
+            try MountOperation.requireClear(config)
             let plan = try componentPlan(request, config: config)
             let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
-            var actions = plan.notes
-            actions += try reconcileLocked(config: config, dryRun: dryRun, createImages: true, selection: selection) {
-                try installLaunchd(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
+            return try plan.notes + installWithData(config: config, selection: selection, policy: localData, dryRun: dryRun) {
+                let setup = try beforeCommit()
+                return try setup + installLaunchd(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
             }
-            return actions
         }
         // Plan and publish under the same lock as agent reconciliation and removal.
         return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
@@ -91,9 +92,10 @@ public struct MountActions {
         scope: LaunchdScope,
         load: Bool,
         dryRun: Bool,
-        components request: ComponentRequest = .none
+        components request: ComponentRequest = .none,
+        localData: LocalDataPolicy = .requireChoice
     ) throws -> [String] {
-        try install(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request)
+        try install(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: localData)
     }
 
     /// The components an install or repair works on, and what to tell the user about it.
@@ -135,7 +137,8 @@ public struct MountActions {
         createImages: Bool = false
     ) throws -> [String] {
         let work = {
-            try reconcileLocked(config: config, dryRun: dryRun, createImages: createImages, selection: nil)
+            try MountOperation.requireClear(config)
+            return try reconcileLocked(config: config, dryRun: dryRun, createImages: createImages, selection: nil)
         }
         return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
     }
@@ -144,6 +147,7 @@ public struct MountActions {
     /// queued wakeup cannot recreate a configuration or mount old images.
     func reconcileInstalled(config: StorageConfig) throws {
         try MountLifecycleFiles.withLock(config: config, fileManager: fileManager) {
+            try MountOperation.requireClear(config)
             guard try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) != nil else {
                 return
             }
@@ -151,7 +155,7 @@ public struct MountActions {
         }
     }
 
-    private func reconcileLocked(
+    func reconcileLocked(
         config: StorageConfig,
         dryRun: Bool,
         createImages: Bool,
@@ -384,7 +388,7 @@ public struct MountActions {
     }
 
     /// Removal can run offline. Accept only the configured root or its verified relocation.
-    private func uninstallConfig(_ given: StorageConfig, dryRun: Bool) throws -> StorageConfig {
+    func uninstallConfig(_ given: StorageConfig, dryRun: Bool) throws -> StorageConfig {
         guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
             return given
         }
@@ -413,6 +417,7 @@ public struct MountActions {
             throw CommandError("--profile does not apply to uninstall. Name components with --only or --except.", exitCode: 64)
         }
         let work: () throws -> [String] = {
+            try MountOperation.requireClear(given)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
                 throw CommandError("nothing is installed for \(given.home)", exitCode: 78)
             }
@@ -434,6 +439,7 @@ public struct MountActions {
             }
 
             let config = try uninstallConfig(given, dryRun: dryRun)
+            var journal = try beginRemoval(config: config, ids: named, dryRun: dryRun)
             var actions: [String] = []
             var removed: [String] = []
             var firstFailure: Error?
@@ -443,6 +449,7 @@ public struct MountActions {
                         actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
                     }
                     removed.append(id)
+                    try journal?.record(id, config: config)
                 } catch {
                     firstFailure = firstFailure ?? error
                 }
@@ -463,8 +470,10 @@ public struct MountActions {
                 }
             }
             if let firstFailure {
-                throw firstFailure
+                throw CommandError("\(describe(firstFailure))\nRun mounts recover to undo the interrupted uninstall.",
+                                   exitCode: (firstFailure as? CommandError)?.exitCode ?? 74)
             }
+            try journal?.finish(config)
             return actions
         }
         // Under the lock, so that the agent does not mount a folder again while it is removed.
@@ -490,12 +499,26 @@ public struct MountActions {
             }
         }
         let work = {
-            try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun)
+            if !dryRun, scope != .system, !unload, try agentIsLoaded(config: config) {
+                throw CommandError("the mount agent is loaded. Run mounts uninstall --scope user --unload", exitCode: 78)
+            }
+            var journal = try scope == .system ? nil : beginRemoval(config: config, ids: nil, dryRun: dryRun)
+            do {
+                let actions = try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun) { id in
+                    try journal?.record(id, config: config)
+                }
+                try journal?.finish(config)
+                return actions
+            } catch {
+                guard journal != nil else { throw error }
+                throw CommandError("\(describe(error))\nRun mounts recover with the same root and home to undo the interrupted uninstall.",
+                                   exitCode: (error as? CommandError)?.exitCode ?? 74)
+            }
         }
         return try dryRun || scope == .system ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
     }
 
-    private func agentIsLoaded(config: StorageConfig) throws -> Bool {
+    func agentIsLoaded(config: StorageConfig) throws -> Bool {
         let target = "gui/\(getuid())/\(config.mountUserLaunchAgentLabel)"
         let result = try runner.run("/bin/launchctl", arguments: ["print", target], environment: [:])
         if result.succeeded { return true }
@@ -504,13 +527,16 @@ public struct MountActions {
     }
 
     /// Never recursively remove a directory in place of a lifecycle file.
-    private func unlinkRecord(_ path: String) throws {
+    func unlinkRecord(_ path: String) throws {
         if unlink(path) != 0, errno != ENOENT {
             throw CommandError("cannot remove \(path): \(String(cString: strerror(errno)))", exitCode: 74)
         }
     }
 
-    private func uninstallLocked(config given: StorageConfig, scope: LaunchdScope, unload: Bool, dryRun: Bool) throws -> [String] {
+    func uninstallLocked(
+        config given: StorageConfig, scope: LaunchdScope, unload: Bool, dryRun: Bool,
+        alreadyDetached: Bool = false, didDetach: (String) throws -> Void = { _ in }
+    ) throws -> [String] {
         let config = try scope == .system ? given : uninstallConfig(given, dryRun: dryRun)
         var actions: [String] = []
         if scope == .user || scope == .all {
@@ -520,9 +546,10 @@ public struct MountActions {
             }
             // Attempt every mount, but keep the agent and records if any eject fails.
             var firstFailure: Error?
-            for managedMount in try ManagedMounts.installed(config: config, fileManager: fileManager) {
+            for managedMount in try ManagedMounts.installed(config: config, fileManager: fileManager) where !alreadyDetached {
                 do {
                     actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
+                    try didDetach(managedMount.id)
                 } catch {
                     firstFailure = firstFailure ?? error
                 }
@@ -584,6 +611,7 @@ public struct MountActions {
 
     public func status(config: StorageConfig, scope: LaunchdScope) -> MountStatusReport {
         do {
+            try MountOperation.requireClear(config)
             let statuses = try componentStatuses(config: config)
             return MountStatusReport(
                 checks: mountChecks(config: effectiveConfig(config), scope: scope, includeLaunchd: true),
@@ -754,8 +782,6 @@ public struct MountActions {
         for managedMount in mounts {
             actions += try mount(
                 managedMount: managedMount,
-                backupRoot: backupRoot(for: managedMount, config: config),
-                allowBackup: createImages,
                 dryRun: dryRun,
                 rollback: rollback
             )
@@ -769,7 +795,7 @@ public struct MountActions {
         let notes: [String]
     }
 
-    private struct DetectedVolume {
+    struct DetectedVolume {
         let uuid: String
         let relativePath: String?
     }
@@ -885,7 +911,7 @@ public struct MountActions {
 
     /// The volume that holds `path`: its UUID, and where `path` sits inside it.
     /// `diskutil info` only accepts disks and mount points, so the device is looked up first.
-    private func detectVolume(of path: String) throws -> DetectedVolume {
+    func detectVolume(of path: String) throws -> DetectedVolume {
         var info = statfs()
         guard statfs(path, &info) == 0 else {
             throw CommandError(
@@ -928,7 +954,7 @@ public struct MountActions {
         return DetectedVolume(uuid: uuid, relativePath: detectedUUID == nil ? nil : relativePath)
     }
 
-    private func verifiedMountedIDs(mounts managedMounts: [ManagedMount]) throws -> [String] {
+    func verifiedMountedIDs(mounts managedMounts: [ManagedMount]) throws -> [String] {
         let mounts = try state.mounts()
         let attachments = try state.attachments()
 
@@ -948,7 +974,7 @@ public struct MountActions {
         return mountedIDs
     }
 
-    private func writeLifecycleSnapshot(
+    func writeLifecycleSnapshot(
         snapshot: MountLifecycleSnapshot,
         config: StorageConfig
     ) throws {
@@ -967,10 +993,8 @@ public struct MountActions {
         )
     }
 
-    private func mount(
+    func mount(
         managedMount: ManagedMount,
-        backupRoot: String,
-        allowBackup: Bool,
         dryRun: Bool,
         rollback: AdditionRollback?
     ) throws -> [String] {
@@ -1036,8 +1060,6 @@ public struct MountActions {
         actions.append(
             contentsOf: try prepareMountpoint(
                 managedMount,
-                backupRoot: backupRoot,
-                allowBackup: allowBackup,
                 dryRun: dryRun,
                 rollback: rollback
             )
@@ -1098,11 +1120,11 @@ public struct MountActions {
         return [command.map(\.shellQuoted).joined(separator: " ")]
     }
 
-    private func unmount(managedMount: ManagedMount, dryRun: Bool) throws -> [String] {
+    func unmount(managedMount: ManagedMount, dryRun: Bool, unlock: Bool = true) throws -> [String] {
         try rejectSymlink(managedMount.mountPoint)
         let mounts = try state.mounts()
         guard mounts.entry(at: managedMount.mountPoint) != nil else {
-            return ["not mounted \(managedMount.mountPoint.shellQuoted)"] + (try unlockMountpoint(managedMount, dryRun: dryRun))
+            return ["not mounted \(managedMount.mountPoint.shellQuoted)"] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
         }
 
         guard try state.attachments().contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) else {
@@ -1116,7 +1138,7 @@ public struct MountActions {
                 throw CommandError("still mounted after eject: \(managedMount.mountPoint)", exitCode: 78)
             }
         }
-        return [command.map(\.shellQuoted).joined(separator: " ")] + (try unlockMountpoint(managedMount, dryRun: dryRun))
+        return [command.map(\.shellQuoted).joined(separator: " ")] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
     }
 
     /// After uninstall the folder is an ordinary folder on the internal disk again.
@@ -1137,10 +1159,10 @@ public struct MountActions {
         return ["chmod \(managedMount.requiredMode) \(managedMount.mountPoint.shellQuoted)"]
     }
 
-    private final class AdditionRollback {
+    final class AdditionRollback {
         let previous: MountConfiguration
         let additions: Set<String>
-        var prepared: [(mount: ManagedMount, backup: String?, mode: Int?)] = []
+        var prepared: [(mount: ManagedMount, mode: Int?)] = []
 
         let resolved: StorageConfig
         let wasReady: Bool
@@ -1156,7 +1178,7 @@ public struct MountActions {
     private func rollbackAdditions(_ rollback: AdditionRollback, config: StorageConfig) -> (message: String, ready: Bool) {
         var retained: Set<String> = []
         var failures: [String] = []
-        for (mount, backup, mode) in rollback.prepared.reversed() {
+        for (mount, mode) in rollback.prepared.reversed() {
             let path = mount.mountPoint
             do {
                 try rejectSymlink(path)
@@ -1164,20 +1186,7 @@ public struct MountActions {
                 guard try state.mounts().entry(at: path) == nil else {
                     throw CommandError("still mounted at \(path)")
                 }
-                if let backup {
-                    // Stage beside the destination. rmdir can only remove an empty
-                    // placeholder. An exclusive rename cannot replace a concurrent writer.
-                    let stage = path + ".restore-" + UUID().uuidString
-                    do {
-                        try fileManager.copyItem(atPath: backup, toPath: stage)
-                        guard rmdir(path) == 0 || errno == ENOENT,
-                              renamex_np(stage, path, UInt32(RENAME_EXCL)) == 0 else {
-                            throw CommandError("cannot restore over \(path)")
-                        }
-                    } catch {
-                        throw CommandError("\(describe(error)). Backup: \(backup). Staging path: \(stage)")
-                    }
-                } else if let mode {
+                if let mode {
                     try fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
                 }
             } catch {
@@ -1213,8 +1222,6 @@ public struct MountActions {
 
     private func prepareMountpoint(
         _ managedMount: ManagedMount,
-        backupRoot: String,
-        allowBackup: Bool,
         dryRun: Bool,
         rollback: AdditionRollback?
     ) throws -> [String] {
@@ -1224,39 +1231,19 @@ public struct MountActions {
             try fileManager.createDirectory(atPath: parent, withIntermediateDirectories: true)
         }
 
-        var backup: String?
         var originalMode: Int?
         if fileManager.fileExists(atPath: managedMount.mountPoint) {
             originalMode = try fileManager.attributesOfItem(atPath: managedMount.mountPoint)[.posixPermissions] as? Int
-            // An unreadable folder is not an empty folder.
-            let contents = try fileManager.contentsOfDirectory(atPath: managedMount.mountPoint)
-            if !contents.isEmpty {
-                guard allowBackup else {
-                    throw CommandError(
-                        "refusing runtime reconciliation because mountpoint contains data: \(managedMount.mountPoint)",
-                        exitCode: 78
-                    )
-                }
-                let backupDirectory = "\(backupRoot)/\(timestamp())/\(managedMount.id)"
-                let manifest = "\(backupDirectory).manifest"
-                actions.append("mkdir -p \(URL(fileURLWithPath: backupDirectory).deletingLastPathComponent().path.shellQuoted)")
-                actions.append("write \(manifest.shellQuoted)")
-                actions.append("mv \(managedMount.mountPoint.shellQuoted) \(backupDirectory.shellQuoted)")
-                if !dryRun {
-                    try fileManager.createDirectory(
-                        atPath: URL(fileURLWithPath: backupDirectory).deletingLastPathComponent().path,
-                        withIntermediateDirectories: true
-                    )
-                    let body = "id=\(managedMount.id)\nmountPoint=\(managedMount.mountPoint)\nbackup=\(backupDirectory)\n"
-                    try body.write(toFile: manifest, atomically: true, encoding: .utf8)
-                    try fileManager.moveItem(atPath: managedMount.mountPoint, toPath: backupDirectory)
-                    backup = backupDirectory
-                }
+            if !dryRun, try !fileManager.contentsOfDirectory(atPath: managedMount.mountPoint).isEmpty {
+                throw CommandError(
+                    "refusing runtime reconciliation because mountpoint contains data: \(managedMount.mountPoint)",
+                    exitCode: 78
+                )
             }
         }
 
         if let rollback, rollback.additions.contains(managedMount.id) {
-            rollback.prepared.append((managedMount, backup, originalMode))
+            rollback.prepared.append((managedMount, originalMode))
         }
         let lockedMode = String(Self.lockedMode, radix: 8)
         actions.append("mkdir -p \(managedMount.mountPoint.shellQuoted)")
@@ -1397,29 +1384,11 @@ public struct MountActions {
         }
     }
 
-    private func backupRoot(for managedMount: ManagedMount, config: StorageConfig) -> String {
-        switch managedMount.scope {
-        case .user:
-            config.mountUserBackupRoot
-        case .system:
-            config.mountSystemBackupRoot
-        }
-    }
-
     private func isSymlink(_ path: String) -> Bool {
         (try? fileManager.destinationOfSymbolicLink(atPath: path)) != nil
     }
 
-    private func preflight(scope: LaunchdScope, dryRun: Bool) throws {
-        guard !dryRun, scope == .system else {
-            return
-        }
-        guard geteuid() == 0 else {
-            throw CommandError("system mount scope requires root. Re-run with sudo or use --scope user.", exitCode: 77)
-        }
-    }
-
-    private func runOrThrow(_ command: [String]) throws {
+    func runOrThrow(_ command: [String]) throws {
         guard let executable = command.first else {
             throw CommandError("empty command")
         }
@@ -1446,16 +1415,7 @@ public struct MountActions {
         }
     }
 
-    private func describe(_ error: Error) -> String {
+    func describe(_ error: Error) -> String {
         (error as? CommandError)?.message ?? error.localizedDescription
-    }
-
-    private func timestamp() -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return formatter.string(from: Date())
     }
 }

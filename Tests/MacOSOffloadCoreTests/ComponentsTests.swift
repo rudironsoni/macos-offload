@@ -457,8 +457,8 @@ private final class ComponentWorld: @unchecked Sendable {
         ManagedMounts.catalogue(config: config).filter { state.isMounted(at: $0.mountPoint) }.map(\.id)
     }
 
-    func install(_ request: ComponentRequest = .none, dryRun: Bool = false) throws -> [String] {
-        try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: dryRun, components: request)
+    func install(_ request: ComponentRequest = .none, dryRun: Bool = false, localData: LocalDataPolicy = .requireChoice) throws -> [String] {
+        try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: dryRun, components: request, localData: localData)
     }
 
     func detachAll() {
@@ -653,7 +653,7 @@ private final class LiveState: MountStateReading, @unchecked Sendable {
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
     try "original".write(toFile: path + "/marker", atomically: true, encoding: .utf8)
     world.failAttach = ["previews"]
-    #expect(throws: CommandError.self) { try world.install(ComponentRequest(only: ["archives", "previews"])) }
+    #expect(throws: CommandError.self) { try world.install(ComponentRequest(only: ["archives", "previews"]), localData: .backupOnly) }
     #expect((try? String(contentsOfFile: path + "/marker", encoding: .utf8)) == "original")
     let backup = world.config.mountUserBackupRoot
     let entries = try FileManager.default.subpathsOfDirectory(atPath: backup)
@@ -745,7 +745,7 @@ private final class LiveState: MountStateReading, @unchecked Sendable {
     let world = try ComponentWorld()
     _ = try world.install(ComponentRequest(only: ["devices"]))
     world.failAttach = ["previews"]
-    #expect(throws: CommandError.self) { try world.install(ComponentRequest(only: ["archives", "previews"])) }
+    #expect(throws: CommandError.self) { try world.install(ComponentRequest(only: ["archives", "previews"]), localData: .backupOnly) }
     #expect(world.snapshot()?.state == .ready)
     #expect(world.snapshot()?.mountedIDs == ["devices"])
     world.failAttach = ["devices"]
@@ -776,4 +776,156 @@ private final class LiveState: MountStateReading, @unchecked Sendable {
     #expect(world.saved() == nil)
     #expect(world.snapshot() == nil)
     #expect(world.attached.isEmpty)
+}
+
+@Test func phaseFiveUnfinishedWorkBlocksAgentAndConfigurationChanges() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    world.detachAll()
+    let path = world.config.applicationSupportDirectory + "/mount-operation.json"
+    try "truncated".write(toFile: path, atomically: true, encoding: .utf8)
+    #expect(throws: CommandError.self) { try world.actions.reconcileInstalled(config: world.config) }
+    #expect(throws: CommandError.self) { try world.install() }
+    #expect(throws: CommandError.self) {
+        try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: world.config, dryRun: false)
+    }
+    #expect(throws: CommandError.self) {
+        try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    }
+    #expect(world.attached.isEmpty)
+    #expect(world.saved()?.components == ["archives", "previews"])
+}
+
+@Test func phaseFiveFirstInstallFailureNeverStrandsLocalData() throws {
+    let world = try ComponentWorld()
+    let path = world.config.mountArchivesMount
+    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    try "original".write(toFile: path + "/marker", atomically: true, encoding: .utf8)
+    world.failAttach = ["previews"]
+    #expect(throws: CommandError.self) { try world.install(ComponentRequest(only: ["archives", "previews"]), localData: .backupOnly) }
+    #expect((try? String(contentsOfFile: path + "/marker", encoding: .utf8)) == "original")
+    #expect(world.attached.isEmpty)
+}
+
+@Test func phaseFiveRestoreRequiresVerifiedMountsAndEnoughSpace() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let config = world.config
+    let actions = try world.actions.restore(config: config, dryRun: true)
+    #expect(actions.contains { $0.contains("Verify") })
+    #expect(world.attached == ["archives"])
+    #expect(throws: CommandError.self) {
+        try world.actions.restore(config: config, dryRun: false, freeBytes: { _ in 0 })
+    }
+    #expect(world.attached == ["archives"])
+    world.detachAll()
+    #expect(throws: CommandError.self) { try world.actions.restore(config: config, dryRun: false) }
+    #expect(world.saved()?.components == ["archives"])
+}
+
+@Test func phaseFiveUninstallCanBeReversedAfterAnInterruptedEject() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    world.failEject = ["previews"]
+    #expect(throws: CommandError.self) {
+        try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    }
+    #expect(world.attached == ["previews"])
+    #expect(try MountOperation.load(world.config).completed == ["archives"])
+    world.failEject = []
+    _ = try world.actions.recover(config: world.config, dryRun: true)
+    #expect(world.attached == ["previews"])
+    _ = try world.actions.recover(config: world.config, dryRun: false)
+    #expect(world.attached == ["archives", "previews"])
+    #expect(world.saved()?.components == ["archives", "previews"])
+}
+
+@Test func phaseFiveAgentRefusalDoesNotCreateAnUninstallJournal() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let runner = EngineRunner { executable, _ in
+        executable == "/bin/launchctl" ? ProcessResult(exitCode: 0, stdout: "running", stderr: "") : nil
+    }
+    #expect(throws: CommandError.self) {
+        try MountActions(runner: runner, state: world.state).uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    }
+    #expect(!FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+    #expect(world.attached == ["archives"])
+}
+
+@Test func phaseFiveRestoreRejectsAnOccupiedInternalTargetWithoutChangingIt() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let path = world.config.mountArchivesMount
+    // The test mount table changes on eject. The underlying directory still holds a local file.
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    try "local".write(toFile: path + "/keep", atomically: true, encoding: .utf8)
+    #expect(throws: CommandError.self) { try world.actions.restore(config: world.config, dryRun: false) }
+    #expect(try String(contentsOfFile: path + "/keep", encoding: .utf8) == "local")
+    #expect(world.saved()?.components == ["archives"])
+    #expect(FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+}
+
+@Test func phaseFiveInternalDiskCannotBeEjectedOrHaveToolsStopped() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    #expect(throws: CommandError.self) { try world.actions.eject(config: world.config, dryRun: false) }
+    #expect(!world.runner.commands.contains { $0.contains("/bin/kill") || $0.contains(" eject ") })
+    #expect(world.attached == ["archives"])
+}
+
+@Test func phaseFivePreviewRejectsUnrelatedStorage() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    try world.writeSaved(#"{"rootPath":"\#(world.config.root)","volumeUUID":"OTHER","components":["archives"],"schemaVersion":2}"#)
+    #expect(throws: CommandError.self) { try world.actions.restore(config: world.config, dryRun: true) }
+    #expect(world.attached == ["archives"])
+}
+
+@Test func phaseFiveRecoveryNeverReplacesAnotherInstallation() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    world.failEject = ["previews"]
+    #expect(throws: CommandError.self) {
+        try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    }
+    try world.writeSaved(#"{"rootPath":"/unrelated","volumeUUID":"OTHER","components":["archives"],"schemaVersion":2}"#)
+    #expect(throws: CommandError.self) { try world.actions.recover(config: world.config, dryRun: false) }
+    #expect(world.saved()?.volumeUUID == "OTHER")
+    #expect(world.attached == ["previews"])
+}
+
+@Test func phaseFiveBusyAdditionDoesNotStrandOtherOriginals() throws {
+    let world = try ComponentWorld()
+    let path = world.config.mountArchivesMount
+    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    try "original".write(toFile: path + "/marker", atomically: true, encoding: .utf8)
+    world.failAttach = ["test-devices"]
+    world.failEject = ["previews"]
+    #expect(throws: CommandError.self) {
+        try world.install(ComponentRequest(only: ["archives", "previews", "test-devices"]), localData: .backupOnly)
+    }
+    #expect((try? String(contentsOfFile: path + "/marker", encoding: .utf8)) == "original")
+    #expect(world.attached == ["previews"])
+    world.failEject = []
+    _ = try world.actions.recover(config: world.config, dryRun: false)
+    #expect(world.attached.isEmpty)
+    #expect(try String(contentsOfFile: path + "/marker", encoding: .utf8) == "original")
+}
+
+@Test func phaseFiveFailureInFinalSetupRestoresTheOriginalDirectory() throws {
+    let world = try ComponentWorld()
+    let path = world.config.mountArchivesMount
+    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    try "original".write(toFile: path + "/marker", atomically: true, encoding: .utf8)
+    #expect(throws: CommandError.self) {
+        try world.actions.install(config: world.config, toolPath: "/tmp/macos-offload", scope: .user, load: false,
+                                  dryRun: false, components: ComponentRequest(only: ["archives"]), localData: .backupOnly) {
+            #expect(world.attached == ["archives"])
+            throw CommandError("shim write failed")
+        }
+    }
+    #expect(world.attached.isEmpty)
+    #expect(world.saved() == nil)
+    #expect(try String(contentsOfFile: path + "/marker", encoding: .utf8) == "original")
 }

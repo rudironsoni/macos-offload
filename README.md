@@ -46,14 +46,14 @@ Install `macos-offload`, then set the external storage root:
 export MACOS_OFFLOAD_ROOT="/Volumes/YourExternalVolume"
 ```
 
-Preview the user-level plan:
+The examples below use `--migrate` to copy local files to empty images and retain a backup. Read [Existing local files](#existing-local-files) before choosing. Preview the user-level plan with the external disk connected.
 
 ```sh
 macos-offload repair \
   --root "$MACOS_OFFLOAD_ROOT" \
   --home "$HOME" \
   --scope user \
-  --install-shims \
+  --migrate --install-shims \
   --dry-run
 ```
 
@@ -64,7 +64,7 @@ macos-offload repair \
   --root "$MACOS_OFFLOAD_ROOT" \
   --home "$HOME" \
   --scope user \
-  --install-shims \
+  --migrate --install-shims \
   --load
 ```
 
@@ -82,7 +82,7 @@ macos-offload doctor \
 Use `mounts` when you want Apple tools to see their normal paths backed by APFS sparsebundles:
 
 ```sh
-macos-offload mounts install \
+macos-offload mounts install --migrate \
   --root "$MACOS_OFFLOAD_ROOT" \
   --home "$HOME" \
   --scope user \
@@ -96,13 +96,35 @@ macos-offload mounts status \
 
 Default command output is concise. It shows the human-readable steps and status that matter during normal use. Add `--verbose` when you need raw commands or the full mount-check list.
 
-`mounts install` rejects symlinked Apple paths. It also refuses to detach a mount that belongs to another backend. If a managed directory already contains data, the tool moves that data under:
+### Existing local files
 
-```text
-$MACOS_OFFLOAD_ROOT/Xcode/UserBackups/mounts/<timestamp>/
+Close Xcode and Simulator, shut down all simulators and stop builds before moving data. Use an APFS volume. If any selected local folder contains files, install and repair require an explicit choice, including in unattended scripts and dry runs.
+
+- `--migrate` makes a verified backup and copies its contents into an empty image. Allow room for both copies and extra space for image creation. An occupied image causes migration to stop without merging.
+- `--backup-only` makes the same backup and mounts the image without adding the local files to it. Your old local files will only be in the backup.
+
+Both choices retain the backup under `$MACOS_OFFLOAD_ROOT/Xcode/UserBackups/mounts/<operation-uuid>/<component>`. Verification checks names, file types, permissions, symlink targets and file contents. The tool rejects symlinked mount paths and refuses to detach another backend. Keep an independent backup as well. The images and these backups share a disk.
+
+### Restore, recover and eject
+
+To bring back the current **mounted image contents**, preview a restore. Check the space estimate, then repeat without `--dry-run`. Use `--only archives` for one component. Omit `--unload` for a partial restore.
+
+```sh
+macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --only archives --dry-run
+macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --unload --dry-run
 ```
 
-It never deletes backups for you.
+Restore verifies a staged copy on the internal disk and refuses to replace an occupied folder. A full restore removes the user installation. Images and backups stay on the SSD. Restore does not import files saved separately by `--backup-only`.
+
+If a migration or restore fails, the tool tries to undo the changes. An interrupted operation or failed user uninstall can leave a journal at `~/Library/Application Support/macos-offload/mount-operation.json`. Close busy tools, reconnect the same disk and preview recovery with the original home and the root on that volume.
+
+```sh
+macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run
+```
+
+Repeat without `--dry-run` to undo the unfinished operation. Keep the journal and any `.offload-<uuid>` folders until recovery finishes. Inspect retained staging copies before removing them yourself. If a copy failed, inspect the image before retrying migration. A partially populated image will block a new migration.
+
+Save your work before running `macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"`. Preview with `--dry-run`. Eject shuts down simulators in managed device sets, waits for shutdown, then sends SIGTERM to your processes whose executables are on the external volume, including tools outside the storage root. It flushes and detaches the images before ejecting the disk. If eject fails, leave the disk connected.
 
 ### Components and profiles
 
@@ -125,19 +147,19 @@ The agent, status, flush, doctor and shims read the selection from `mounts.json`
 - **Remove folders** with `mounts uninstall --only archives`. To keep just the named components and remove the rest, use `mounts uninstall --except devices,archives`. The data stays in the images. Removal unlocks the empty folders on the Mac.
 - **Remove the whole user install** with `mounts uninstall --scope user --unload`. This removes the agent and saved selection after all the mounts detach. Specify the same root and home you installed with.
 
-If adding components fails, the tool tries to detach the additions and restore the previous selection. It copies any original files back from the backup without deleting that backup. A busy mount stays listed and the error names it. Close the tool using it, inspect the backup and run `mounts uninstall --only NAME` to remove that addition. A failed first install keeps the requested list for retry with `mounts repair`.
+If adding components fails, the tool tries to detach the additions and restore the original folders and previous selection. If a mount stays busy, close the tool using it. Follow the recovery instructions when a journal remains.
 
 ### When the external disk is unplugged
 
 The tool is built for a disk that can disappear at any time:
 
-- While no image is mounted, each empty managed folder is read-only (mode 0555). A build or simulator that runs without the disk fails with "Permission denied" instead of quietly writing to the internal disk. `mounts uninstall` makes the folders writable again. A folder that already holds data is left as it is; the next install moves that data to the backup folder.
+- While no image is mounted, each empty managed folder is read-only (mode 0555). A build or simulator that runs without the disk fails with "Permission denied" instead of quietly writing to the internal disk. `mounts uninstall` makes the folders writable again. A folder containing local data stays untouched until you choose a data policy.
 - The agent writes pending data in every mounted image to the disk every 5 seconds. Data written less than about 5 seconds before an unplug can still be lost. `macos-offload mounts flush` does one flush now.
 - When the disk goes away, the agent releases the image attachments it left behind. It uses force only on a mount that is proven dead: one whose image file is gone and that fails a write test. A live mount is never ejected, also not one whose volume was renamed while mounted.
 - The disk is found by its volume UUID, so it may come back under another name or mount path. The saved root does not change.
 - If the mount table or the list of attached images cannot be read, commands stop with an error. They never treat "unknown" as "not mounted".
 
-Always eject the disk in Finder when you can. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
+Use `macos-offload eject` before disconnecting. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
 
 ### What the shims do
 
@@ -238,7 +260,7 @@ macos-offload init
 macos-offload mount devices
 macos-offload unmount devices
 macos-offload install-shims
-macos-offload mounts install|repair|status|verify|uninstall
+macos-offload mounts install|repair|status|verify|uninstall|restore|recover|eject
 macos-offload xcodes install-profile|doctor|env
 macos-offload sim runtimes|devices|recreate|reset|verify|open
 ```

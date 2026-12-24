@@ -20,29 +20,31 @@ public struct XcodesCompatibilityActions {
         config: StorageConfig,
         toolPath: String,
         load: Bool,
-        dryRun: Bool
+        dryRun: Bool,
+        localData: LocalDataPolicy = .requireChoice
     ) throws -> [String] {
-        var actions = try MountActions(runner: runner, fileManager: fileManager).install(
+        return try MountActions(runner: runner, fileManager: fileManager).install(
             config: config,
             toolPath: toolPath,
             scope: .user,
             load: load,
-            dryRun: dryRun
-        )
-        actions.append(contentsOf: try installEnvironment(directory: config.xcodeRoot, dryRun: dryRun))
-
-        if !dryRun {
-            let report = doctor(config: config, requireXcodes: false, strict: false)
-            guard report.passed else {
-                let detail = report.checks
-                    .filter { $0.status == .fail }
-                    .map(\.humanLine)
-                    .joined(separator: "\n")
-                throw CommandError(detail.isEmpty ? "xcodes compatibility profile verification failed" : detail)
+            dryRun: dryRun,
+            localData: localData
+        ) {
+            let actions = try self.installEnvironment(directory: config.xcodeRoot, dryRun: dryRun)
+            if !dryRun {
+                let report = self.doctor(config: config, requireXcodes: false, strict: false)
+                guard report.passed else {
+                    let detail = report.checks
+                        .filter { $0.status == .fail }
+                        .map(\.humanLine)
+                        .joined(separator: "\n")
+                    throw CommandError(detail.isEmpty ? "xcodes compatibility profile verification failed" : detail)
+                }
             }
-        }
 
-        return actions
+            return actions
+        }
     }
 
     public func installEnvironment(directory: String, dryRun: Bool) throws -> [String] {

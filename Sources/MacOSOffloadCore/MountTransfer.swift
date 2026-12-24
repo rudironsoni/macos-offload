@@ -1,0 +1,315 @@
+import Darwin
+import Foundation
+
+extension MountActions {
+    private func requireIdle(_ config: StorageConfig) throws {
+        try StorageTransfer.requireIdle(runner)
+        let prep = EjectPreparation(runner: runner)
+        for set in Components.mounts(ids: ["devices", "test-devices"], config: config) {
+            try StorageTransfer.checkPath(set.mountPoint, below: config.home)
+            try prep.requireShutdown(at: set.mountPoint)
+        }
+    }
+
+    /// Resolve identity without writing a first-install record. Capture every source
+    /// before the first move so later components cannot fail preflight halfway through.
+    func installWithData(
+        config given: StorageConfig, selection: Selection, policy: LocalDataPolicy,
+        dryRun: Bool, finish: () throws -> [String]
+    ) throws -> [String] {
+        let config = dryRun ? given : try resolvedConfig(given)
+        let mounts = Components.mounts(ids: selection.ids, config: config)
+        let table = try state.mounts()
+        _ = try state.attachments()
+        var sources: [ManagedMount] = []
+        for mount in mounts {
+            let path = mount.mountPoint
+            try StorageTransfer.checkPath(path, below: config.home)
+            try StorageTransfer.checkPath(mount.imagePath, below: config.root)
+            guard !PathMatching.isDescendant(config.root, of: path), !PathMatching.same(config.root, path),
+                  !PathMatching.isDescendant(path, of: config.xcodeRoot) else {
+                throw CommandError("managed folder overlaps storage: \(path)")
+            }
+            if table.entry(at: path) != nil {
+                // Leave dead attachments to the mount engine, which probes them.
+                continue
+            }
+            guard table.nested(under: path).isEmpty else {
+                throw CommandError("nested mounts: \(path)", exitCode: 78)
+            }
+            if try StorageTransfer.info(path) != nil, try !StorageTransfer.entries(path).isEmpty {
+                sources.append(mount)
+            }
+        }
+        if !sources.isEmpty, policy == .requireChoice {
+            throw CommandError("local data in \(sources.map(\.mountPoint).joined(separator: ", ")). Choose --migrate to copy it into empty images or --backup-only to keep it in UserBackups.", exitCode: 64)
+        }
+        var actions: [String] = []
+        if !dryRun || fileManager.fileExists(atPath: config.root) {
+            try StorageTransfer.checkAPFS(config.root)
+        }
+        guard !sources.isEmpty else {
+            return try reconcileLocked(config: given, dryRun: dryRun, createImages: true, selection: selection, finish: finish)
+        }
+        try requireIdle(config)
+        let bytes = try sources.reduce(Int64(0)) { try $0 + StorageTransfer.bytes($1.mountPoint) }
+        let needed = bytes * (policy == .migrate ? 2 : 1) + Int64(mounts.count) * 64 * 1024 * 1024
+        try StorageTransfer.checkSpace(needed: needed, available: SpaceReserve.volumeFreeBytes(at: config.root), path: config.root)
+        try StorageTransfer.checkPath(config.mountUserBackupRoot, below: config.root)
+        let uuid = try detectVolume(of: config.root).uuid
+        let previous = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager)
+        var journal = try MountOperation(kind: .install, config: config, uuid: uuid, previous: previous, mounts: mounts, table: table)
+        for mount in sources {
+            actions.append("Verify backup of \(mount.id) at \(journal.backup(mount, config: config))")
+            if policy == .migrate { actions.append("Verify migration of \(mount.id) into its empty image") }
+        }
+        if dryRun {
+            return try actions + reconcileLocked(config: given, dryRun: true, createImages: true, selection: selection, finish: finish)
+        }
+        try journal.save(config)
+        do {
+            for mount in sources {
+                let path = mount.mountPoint
+                let backup = journal.backup(mount, config: config)
+                let stage = journal.stage(mount)
+                guard let inode = try StorageTransfer.info(path)?.st_ino else { throw CommandError("source disappeared: \(path)") }
+                journal.staged[mount.id] = inode
+                try journal.save(config)
+                try fileManager.createDirectory(atPath: backup, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try StorageTransfer.copy(path, to: backup)
+                try "id=\(mount.id)\nmountPoint=\(path)\nbackup=\(backup)\n".write(toFile: backup + ".manifest", atomically: true, encoding: .utf8)
+                try requireIdle(config)
+                let current = try state.mounts()
+                guard current.entry(at: path) == nil, current.nested(under: path).isEmpty,
+                      try StorageTransfer.info(path)?.st_ino == inode else { throw CommandError("source changed: \(path)") }
+                try StorageTransfer.renameExclusive(path, stage)
+                try StorageTransfer.verify(stage, backup)
+                try journal.record(mount.id, config: config)
+            }
+            actions += try reconcileLocked(config: given, dryRun: false, createImages: true, selection: selection) {
+                for mount in sources {
+                    let backup = journal.backup(mount, config: config)
+                    if policy == .migrate {
+                        _ = try verifiedMountedIDs(mounts: [mount])
+                        try StorageTransfer.copy(backup, to: mount.mountPoint, intoImage: true)
+                        try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
+                        _ = try verifiedMountedIDs(mounts: [mount])
+                    }
+                    try StorageTransfer.verify(journal.stage(mount), backup)
+                }
+                try SystemVolumeSyncer().sync(mountPoint: config.root)
+                return try finish()
+            }
+            try journal.finish(config)
+        } catch {
+            try failAndUndo(error, journal, config)
+        }
+        // Only discard the temporary local source after commit, a fresh identity
+        // check and a final comparison. Never remove backups or images.
+        for mount in sources {
+            let stage = journal.stage(mount)
+            do {
+                let current = try state.mounts()
+                guard current.entry(at: stage) == nil, current.nested(under: stage).isEmpty,
+                      try StorageTransfer.info(stage)?.st_ino == journal.staged[mount.id],
+                      try detectVolume(of: config.root).uuid == uuid else { throw CommandError("storage changed") }
+                try StorageTransfer.verify(stage, journal.backup(mount, config: config))
+                try fileManager.removeItem(atPath: stage)
+            } catch {
+                actions.append("Check retained local staging path \(stage): \(describe(error))")
+            }
+        }
+        return actions
+    }
+
+    func beginRemoval(config: StorageConfig, ids: [String]?, dryRun: Bool) throws -> MountOperation? {
+        try MountOperation.requireClear(config)
+        guard !dryRun, let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) else { return nil }
+        let verified = try uninstallConfig(config, dryRun: false)
+        let selected = try ids ?? Components.installedIDs(saved: saved)
+        let mounts = Components.mounts(ids: selected, config: verified)
+        let journal = try MountOperation(kind: .uninstall, config: verified, uuid: saved.volumeUUID,
+                                         previous: saved, mounts: mounts, table: state.mounts())
+        try journal.save(config)
+        return journal
+    }
+
+    public func restore(
+        config given: StorageConfig, only: [String]? = nil, unload: Bool = false, dryRun: Bool,
+        freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes
+    ) throws -> [String] {
+        func work() throws -> [String] {
+            try MountOperation.requireClear(given)
+            guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
+                throw CommandError("nothing is installed for \(given.home)", exitCode: 78)
+            }
+            let config = try resolvedConfig(given)
+            try StorageTransfer.checkAPFS(config.root)
+            let installed = try Components.installedIDs(saved: saved)
+            let ids = only ?? installed
+            guard !ids.isEmpty, Set(ids).isSubset(of: installed) else {
+                throw CommandError("restore requires installed components", exitCode: 64)
+            }
+            let remaining = installed.filter { !ids.contains($0) }
+            guard remaining.isEmpty || !unload else { throw CommandError("--unload requires a full restore", exitCode: 64) }
+            if remaining.isEmpty, !unload, try agentIsLoaded(config: config) {
+                throw CommandError("use mounts restore --unload to stop the installed agent", exitCode: 78)
+            }
+            let mounts = Components.mounts(ids: ids, config: config)
+            let table = try state.mounts()
+            _ = try verifiedMountedIDs(mounts: mounts)
+            try requireIdle(config)
+            var plans: [String] = []
+            var required: Int64 = 64 * 1024 * 1024
+            for mount in mounts {
+                try StorageTransfer.checkPath(mount.mountPoint, below: config.home)
+                guard table.nested(under: mount.mountPoint).isEmpty else { throw CommandError("nested mount: \(mount.mountPoint)") }
+                required += try StorageTransfer.bytes(mount.mountPoint, image: true)
+                plans.append("Verify restored copy of \(mount.id) before replacing the empty local folder at \(mount.mountPoint)")
+            }
+            try StorageTransfer.checkSpace(needed: required, available: freeBytes(config.home), path: config.home)
+            plans.insert("Restore requires \(required) bytes including headroom", at: 0)
+            if dryRun { return plans }
+            var journal = try MountOperation(kind: .restore, config: config, uuid: saved.volumeUUID,
+                                             previous: saved, mounts: mounts, table: table)
+            try journal.save(config)
+            do {
+                for mount in mounts {
+                    let stage = journal.stage(mount)
+                    try fileManager.createDirectory(atPath: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                    journal.staged[mount.id] = try StorageTransfer.info(stage)?.st_ino
+                    try journal.save(config)
+                    try StorageTransfer.copy(mount.mountPoint, to: stage, fromImage: true)
+                }
+                try requireIdle(config)
+                _ = try verifiedMountedIDs(mounts: mounts)
+                for mount in mounts {
+                    let path = mount.mountPoint
+                    let stage = journal.stage(mount)
+                    try StorageTransfer.verify(path, stage, fromImage: true)
+                    plans += try unmount(managedMount: mount, dryRun: false)
+                    try StorageTransfer.publish(stage, at: path)
+                    try journal.record(mount.id, config: config)
+                }
+                if remaining.isEmpty {
+                    plans += try uninstallLocked(config: config, scope: .user, unload: unload, dryRun: false, alreadyDetached: true)
+                } else {
+                    try MountLifecycleFiles.write(configuration: saved.with(components: remaining, profile: nil), config: config, fileManager: fileManager)
+                    let verified = try verifiedMountedIDs(mounts: Components.mounts(ids: remaining, config: config))
+                    try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: .ready, rootPath: config.root,
+                        volumeUUID: saved.volumeUUID, mountedIDs: verified), config: config)
+                }
+                try journal.finish(config)
+            } catch {
+                try failAndUndo(error, journal, config)
+            }
+            return plans
+        }
+        return try dryRun ? work() : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
+    }
+
+    private func failAndUndo(_ failure: Error, _ journal: MountOperation, _ config: StorageConfig) throws -> Never {
+        var message = describe(failure)
+        do {
+            let actions = try undo(journal, config)
+            message += "\n" + actions.joined(separator: "\n")
+        } catch {
+            message += "\nRecovery incomplete: \(describe(error)). Run mounts recover with the same root and home. Journal: \(MountOperation.path(config))"
+        }
+        throw CommandError(message, exitCode: (failure as? CommandError)?.exitCode ?? 74)
+    }
+
+    public func recover(config: StorageConfig, dryRun: Bool) throws -> [String] {
+        func work() throws -> [String] {
+            let journal = try MountOperation.load(config)
+            var plans = ["Undo interrupted \(journal.kind.rawValue) for \(journal.ids.joined(separator: ", "))"]
+            if !journal.completed.isEmpty {
+                plans.append("Recorded completed steps for \(journal.completed.joined(separator: ", "))")
+            }
+            guard try detectVolume(of: config.root).uuid == journal.volumeUUID else {
+                throw CommandError("recovery volume UUID mismatch", exitCode: 78)
+            }
+            if dryRun { return plans }
+            try requireIdle(config)
+            return try plans + undo(journal, config)
+        }
+        return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
+    }
+
+    private func undo(_ journal: MountOperation, _ config: StorageConfig) throws -> [String] {
+        if let current = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) {
+            let expectedRoot = journal.previous?.rootPath ?? journal.root
+            guard current.volumeUUID.caseInsensitiveCompare(journal.volumeUUID) == .orderedSame,
+                  PathMatching.same(current.rootPath, expectedRoot) else {
+                throw CommandError("installation changed during recovery. Check the saved root and volume UUID.", exitCode: 78)
+            }
+        }
+        let mounts = Components.mounts(ids: journal.ids, config: config)
+        var notes: [String] = []
+        var failures: [String] = []
+        for mount in mounts.reversed() {
+            do {
+                let path = mount.mountPoint
+                let stage = journal.stage(mount)
+                try StorageTransfer.checkPath(path, below: config.home)
+                if journal.kind == .install, !journal.priorMounts.contains(mount.id) {
+                    if try state.mounts().entry(at: path) != nil {
+                        _ = try unmount(managedMount: mount, dryRun: false)
+                    }
+                    if let original = journal.staged[mount.id] {
+                        if try StorageTransfer.info(path)?.st_ino == original { continue }
+                        guard try StorageTransfer.info(stage)?.st_ino == original else {
+                            throw CommandError("original missing or changed: \(stage)")
+                        }
+                        try StorageTransfer.publish(stage, at: path)
+                    }
+                } else if journal.kind == .restore, let inode = journal.staged[mount.id] {
+                    if try state.mounts().entry(at: path) == nil, try StorageTransfer.info(path)?.st_ino == inode {
+                        try StorageTransfer.renameExclusive(path, stage)
+                    }
+                    if try StorageTransfer.info(stage) != nil {
+                        notes.append("Retained restore staging directory: \(stage)")
+                    }
+                }
+            } catch {
+                // A busy image must not strand unrelated local folders.
+                failures.append("\(mount.id): \(describe(error))")
+            }
+        }
+        guard failures.isEmpty else { throw CommandError((failures + notes).joined(separator: "\n")) }
+        if let previous = journal.previous {
+            try MountLifecycleFiles.write(configuration: previous, config: config, fileManager: fileManager)
+        } else {
+            try unlinkRecord(config.mountStatePath)
+            try unlinkRecord(config.mountConfigurationPath)
+        }
+        if let agent = journal.agent {
+            let url = URL(fileURLWithPath: config.mountUserLaunchAgentPath)
+            if fileManager.fileExists(atPath: url.path) {
+                guard try Data(contentsOf: url) == agent else { throw CommandError("agent changed during recovery: \(url.path)") }
+            } else {
+                try agent.write(to: url, options: .withoutOverwriting)
+                notes.append("Restored agent file. If previously loaded, run mounts repair --load to restart it.")
+            }
+        } else if journal.kind == .install, fileManager.fileExists(atPath: config.mountUserLaunchAgentPath) {
+            guard try !agentIsLoaded(config: config) else { throw CommandError("agent still loaded") }
+            try unlinkRecord(config.mountUserLaunchAgentPath)
+        }
+        if journal.previous != nil, journal.kind != .install, !journal.priorMounts.isEmpty {
+            let prior = Components.mounts(ids: journal.priorMounts, config: config)
+            for mount in prior {
+                _ = try self.mount(managedMount: mount, dryRun: false, rollback: nil)
+            }
+            _ = try verifiedMountedIDs(mounts: prior)
+        }
+        if let previous = journal.previous {
+            let original = Components.mounts(ids: try Components.installedIDs(saved: previous), config: config)
+            let verified = try? verifiedMountedIDs(mounts: original)
+            try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: verified == nil ? .failed : .ready,
+                rootPath: config.root, volumeUUID: previous.volumeUUID, mountedIDs: verified ?? [],
+                lastError: verified == nil ? "Run mounts repair to reconnect the previous installation." : nil), config: config)
+        }
+        try journal.finish(config)
+        return ["Rolled back \(journal.kind.rawValue)."] + notes
+    }
+}

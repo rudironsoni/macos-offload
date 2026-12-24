@@ -56,14 +56,14 @@
           <li>Run <code>doctor --strict</code>.</li>
         </ol>
         <pre><code>export MACOS_OFFLOAD_ROOT="/Volumes/YourExternalVolume"
-macos-offload repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --install-shims --dry-run
-macos-offload repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --install-shims --load
+macos-offload repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --migrate --install-shims --dry-run
+macos-offload repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --migrate --install-shims --load
 sudo macos-offload mounts uninstall --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope system --unload --on-reboot
 macos-offload doctor --root "$MACOS_OFFLOAD_ROOT" --require-shims --strict</code></pre>
 
         <h2>Enable APFS mount mode</h2>
-        <pre><code>macos-offload mounts install --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --dry-run
-macos-offload mounts install --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --load
+        <pre><code>macos-offload mounts install --migrate --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --dry-run
+macos-offload mounts install --migrate --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --load
 macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope all</code></pre>
         <p>
           Normal output is intentionally short. Add <code>--verbose</code> to install, repair, uninstall, or status commands when you need the raw command list or every individual mount check.
@@ -135,12 +135,26 @@ macos-offload sim reset \
 
         <h2>Add or remove a component</h2>
         <pre><code>macos-offload components
-macos-offload mounts install --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --only device-support
+macos-offload mounts install --migrate --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --only device-support
 macos-offload mounts uninstall --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --only device-support</code></pre>
         <p>
-          Adding keeps everything that is installed. If an addition fails, the tool tries to detach the new mounts, copy original folders back from their backups and restore the previous selection. It keeps the backups.
-          A busy mount stays listed. Close the tool using it and retry removal. Removing a component leaves its data in its image on the disk and unlocks the empty local folder.
+          Adding keeps everything that is installed. If an addition fails, the tool tries to detach the new mounts, put the original folders back and restore the previous selection. It keeps the backups.
+          A busy mount stays listed. Close the tool using it and check for a recovery journal. Removing a component leaves its data in its image on the disk and unlocks the empty local folder.
         </p>
+
+        <h2>Return files to the Mac</h2>
+        <p>Shut down simulators and close Xcode and Simulator. Keep the images mounted. Restore checks free space, copies the current image contents to the Mac and verifies them before detaching. It refuses to overwrite a local folder containing data. It leaves the image and all backups on the external disk. Files saved with <code>--backup-only</code> remain separate.</p>
+        <pre><code>macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --only archives --dry-run
+macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --unload --dry-run</code></pre>
+        <p>Choose one preview and remove <code>--dry-run</code> to proceed. A full restore also removes the user installation.</p>
+
+        <h2>Undo an interrupted operation</h2>
+        <p>If automatic rollback fails or an uninstall stops partway through, keep the journal in <code>~/Library/Application Support/macos-offload/mount-operation.json</code>. Close busy tools and reconnect the same volume. Preview the steps below, then repeat without <code>--dry-run</code>. Inspect any retained staging directories and images before retrying.</p>
+        <pre><code>macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>
+
+        <h2>Eject the disk</h2>
+        <p>Save your work. Eject waits for managed simulators to shut down and sends SIGTERM to your tools running from anywhere on this volume. It flushes and detaches the images, then ejects the disk. Leave the disk connected on failure.</p>
+        <pre><code>macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>
 
         <h2>Back out user mount mode</h2>
         <pre><code>macos-offload mounts uninstall --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --unload</code></pre>

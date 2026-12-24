@@ -189,12 +189,12 @@ import Testing
         toolPath: "/opt/homebrew/bin/macos-offload",
         scope: .user,
         load: false,
-        dryRun: true
+        dryRun: true, localData: .backupOnly
     )
 
-    #expect(actions.contains { $0.contains("mv \(config.deviceMount)") && $0.contains(config.mountUserBackupRoot) })
-    #expect(!actions.contains { $0.contains("mv \(config.deviceMount)") && $0.contains(config.mountSystemBackupRoot) })
-    #expect(!actions.contains { $0.contains("mv \(config.deviceMount)") && $0.contains(config.mountBackupRoot) })
+    #expect(actions.contains { $0.contains("Verify backup of devices") && $0.contains(config.mountUserBackupRoot) })
+    #expect(!actions.contains { $0.contains("Verify backup of devices") && $0.contains(config.mountSystemBackupRoot) })
+    #expect(!actions.contains { $0.contains("Verify backup of devices") && $0.contains(config.mountBackupRoot) })
 }
 
 @Test func mountInstallRejectsAlreadyMountedWrongBackend() throws {
@@ -325,7 +325,7 @@ private struct MountStubRunner: CommandRunning {
         arguments: [String],
         environment: [String: String]
     ) throws -> ProcessResult {
-        results[executable] ?? ProcessResult(exitCode: 0, stdout: "", stderr: "")
+        results[executable] ?? ProcessResult(exitCode: 0, stdout: executable == "/bin/ps" ? "0 1 /sbin/launchd" : "", stderr: "")
     }
 }
 

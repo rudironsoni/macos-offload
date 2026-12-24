@@ -140,7 +140,7 @@ private func temporaryVerificationDirectory() throws -> String {
 }
 
 @Test func mountVerificationE2ERefusesWhenLifecycleFilesExist() throws {
-    for fileName in ["mounts.json", "mount-state.json"] {
+    for fileName in ["mounts.json", "mount-state.json", "mount-operation.json"] {
         let scratchRoot = try temporaryVerificationDirectory()
         let home = try temporaryVerificationDirectory()
         let config = StorageConfig(root: "/Volumes/Real", home: home)

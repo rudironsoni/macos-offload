@@ -254,6 +254,9 @@ final class EngineRunner: CommandRunning, @unchecked Sendable {
     func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
         lock.withLock { recorded.append(([executable] + arguments).joined(separator: " ")) }
         if let result = handler(executable, arguments) { return result }
+        if executable == "/bin/ps" {
+            return ProcessResult(exitCode: 0, stdout: "\(getuid()) 111 /bin/test\n", stderr: "")
+        }
         let missingAgent = executable == "/bin/launchctl" && arguments.first == "print"
         return ProcessResult(exitCode: missingAgent ? 113 : 0, stdout: "", stderr: "")
     }

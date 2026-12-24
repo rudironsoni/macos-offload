@@ -48,6 +48,8 @@ struct CLI {
             try daemon(arguments: &arguments)
         case "launchd":
             try launchd(arguments: &arguments)
+        case "eject":
+            try storageOperation("eject", arguments: &arguments)
         case "mounts":
             try mounts(arguments: &arguments)
         case "components":
@@ -103,6 +105,7 @@ struct CLI {
         let explicitShimDir = arguments.popOption("--shim-dir")
         let scope = try launchdScope(arguments.popOption("--scope") ?? "all")
         let dryRun = arguments.popFlag("--dry-run")
+        let policy = try dataPolicy(&arguments)
         let load = arguments.popFlag("--load")
         let installShims = arguments.popFlag("--install-shims")
         let verbose = arguments.popFlag("--verbose")
@@ -110,22 +113,16 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments, explicitShimDir: explicitShimDir)
         try arguments.rejectUnknown()
 
-        var plan = try MountActions().install(
+        let plan = try MountActions().install(
             config: config,
             toolPath: toolPath,
             scope: scope,
             load: load,
             dryRun: dryRun,
-            components: request
-        )
-        if installShims {
-            plan.append(
-                contentsOf: try StorageActions().installShims(
-                    config: config,
-                    toolPath: toolPath,
-                    dryRun: dryRun
-                )
-            )
+            components: request, localData: policy
+        ) {
+            guard installShims else { return [] }
+            return try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: dryRun)
         }
 
         printActions(plan, verbose: verbose)
@@ -252,6 +249,8 @@ struct CLI {
             try mountsUninstall(arguments: &arguments)
         case "status":
             try mountsStatus(arguments: &arguments)
+        case "restore", "recover", "eject":
+            try storageOperation(subcommand, arguments: &arguments)
         case "agent":
             try mountsAgent(arguments: &arguments)
         case "verify":
@@ -267,10 +266,36 @@ struct CLI {
         }
     }
 
+    private func dataPolicy(_ arguments: inout Arguments) throws -> LocalDataPolicy {
+        let migrate = arguments.popFlag("--migrate")
+        let backup = arguments.popFlag("--backup-only")
+        guard !(migrate && backup) else { throw CommandError("choose --migrate or --backup-only", exitCode: 64) }
+        return migrate ? .migrate : backup ? .backupOnly : .requireChoice
+    }
+
+    private func storageOperation(_ name: String, arguments: inout Arguments) throws {
+        let dryRun = arguments.popFlag("--dry-run")
+        let verbose = arguments.popFlag("--verbose")
+        let unload = name == "restore" && arguments.popFlag("--unload")
+        let only = name == "restore" ? arguments.popOption("--only") : nil
+        let request = try ComponentRequest.parse(profile: nil, only: only, except: nil)
+        let config = try makeConfig(arguments: &arguments)
+        try arguments.rejectUnknown()
+        let actions = MountActions()
+        let plan: [String]
+        switch name {
+        case "restore": plan = try actions.restore(config: config, only: request.only, unload: unload, dryRun: dryRun)
+        case "recover": plan = try actions.recover(config: config, dryRun: dryRun)
+        default: plan = try actions.eject(config: config, dryRun: dryRun)
+        }
+        printActions(plan, verbose: verbose)
+    }
+
     private func mountsInstall(arguments: inout Arguments) throws {
         let toolPath = arguments.popOption("--tool-path") ?? defaultToolPath()
         let scope = try launchdScope(arguments.popOption("--scope") ?? "all")
         let dryRun = arguments.popFlag("--dry-run")
+        let policy = try dataPolicy(&arguments)
         let load = arguments.popFlag("--load")
         let verbose = arguments.popFlag("--verbose")
         let request = try componentRequest(arguments: &arguments)
@@ -278,7 +303,7 @@ struct CLI {
         try arguments.rejectUnknown()
 
         let actions = try MountActions().install(
-            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request
+            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
         )
         printActions(actions, verbose: verbose)
     }
@@ -287,6 +312,7 @@ struct CLI {
         let toolPath = arguments.popOption("--tool-path") ?? defaultToolPath()
         let scope = try launchdScope(arguments.popOption("--scope") ?? "all")
         let dryRun = arguments.popFlag("--dry-run")
+        let policy = try dataPolicy(&arguments)
         let load = arguments.popFlag("--load")
         let verbose = arguments.popFlag("--verbose")
         let request = try componentRequest(arguments: &arguments)
@@ -294,7 +320,7 @@ struct CLI {
         try arguments.rejectUnknown()
 
         let actions = try MountActions().repair(
-            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request
+            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
         )
         printActions(actions, verbose: verbose)
     }
@@ -525,6 +551,7 @@ struct CLI {
     private func xcodesInstallProfile(arguments: inout Arguments) throws {
         let toolPath = arguments.popOption("--tool-path") ?? defaultToolPath()
         let dryRun = arguments.popFlag("--dry-run")
+        let policy = try dataPolicy(&arguments)
         let load = arguments.popFlag("--load")
         let verbose = arguments.popFlag("--verbose")
         let config = try makeConfig(arguments: &arguments)
@@ -534,7 +561,8 @@ struct CLI {
             config: config,
             toolPath: toolPath,
             load: load,
-            dryRun: dryRun
+            dryRun: dryRun,
+            localData: policy
         )
         printActions(actions, verbose: verbose)
     }
@@ -798,22 +826,26 @@ struct CLI {
 
             Usage:
               macos-offload doctor [--root PATH] [--require-shims] [--skip-simctl] [--strict] [--json]
-              macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]
+              macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]
               macos-offload init [--root PATH] [--dry-run] [--no-create-images] [--verbose]
               macos-offload mount devices [--root PATH] [--dry-run] [--verbose]
               macos-offload unmount devices [--root PATH] [--dry-run] [--verbose]
               macos-offload install-shims [--root PATH] [--shim-dir PATH] [--dry-run] [--verbose]
               macos-offload daemon install [--root PATH] [--home PATH] [--no-load] [--dry-run] [--verbose]
               macos-offload launchd install [--root PATH] [--home PATH] [--no-load] [--dry-run] [--verbose]
-              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
-              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
               macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
+              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
+              macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
+              macos-offload eject [--root PATH] [--home PATH] [--dry-run] [--verbose]
+              macos-offload mounts eject [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
               macos-offload components [--home PATH] [--json]
-              macos-offload xcodes install-profile [--root PATH] [--home PATH] [--load] [--dry-run] [--verbose]
+              macos-offload xcodes install-profile [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
               macos-offload xcodes doctor [--root PATH] [--home PATH] [--require-xcodes] [--strict] [--json]
               macos-offload xcodes env install [--root PATH] [--home PATH] [--directory PATH] [--dry-run] [--verbose]
               macos-offload install-launchd [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
@@ -856,13 +888,21 @@ struct CLI {
             macos-offload mounts manages APFS sparsebundle mountpoints at Apple paths.
 
             Usage:
-              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
-              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
               macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
+              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
+              macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
+              macos-offload mounts eject [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
+
+            Existing local data requires --migrate (verify a copy inside an empty image)
+            or --backup-only (keep the verified backup without importing it).
+            Restore copies mounted data back to empty internal folders. Recover reverses
+            an interrupted operation. Eject stops tools and ejects the external disk.
 
             A first install moves every component of the default profile. Later installs keep
             what is installed and add what --profile or --only names. LIST is separated by commas.
@@ -897,7 +937,7 @@ struct CLI {
             macos-offload xcodes configures transparent storage for xcodes and Apple tools.
 
             Usage:
-              macos-offload xcodes install-profile [--root PATH] [--home PATH] [--load] [--dry-run] [--verbose]
+              macos-offload xcodes install-profile [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
               macos-offload xcodes doctor [--root PATH] [--home PATH] [--require-xcodes] [--strict] [--json]
               macos-offload xcodes env install [--root PATH] [--home PATH] [--directory PATH] [--dry-run] [--verbose]
 

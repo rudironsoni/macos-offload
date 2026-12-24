@@ -81,14 +81,14 @@ macos-offload repair \
   --root "$MACOS_OFFLOAD_ROOT" \
   --home "$HOME" \
   --scope user \
-  --install-shims \
+  --migrate --install-shims \
   --dry-run
 
 macos-offload repair \
   --root "$MACOS_OFFLOAD_ROOT" \
   --home "$HOME" \
   --scope user \
-  --install-shims \
+  --migrate --install-shims \
   --load
 
 macos-offload doctor \
@@ -100,7 +100,7 @@ macos-offload doctor \
         <p>
           Use <code>mounts</code> when you want the default Apple paths backed directly by APFS sparsebundles:
         </p>
-        <pre><code>macos-offload mounts install --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --load
+        <pre><code>macos-offload mounts install --migrate --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --load
 macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope all</code></pre>
 
         <div class="warning">

@@ -412,3 +412,38 @@ private func reviewTemporaryDirectory() throws -> String {
         }
     }
 }
+
+@Test func phaseFiveExistingFilesRequireConsentAndDryRunsAreReadOnly() throws {
+    let binary = try #require(builtTool())
+    let folder = try reviewTemporaryDirectory()
+    let config = StorageConfig(root: folder + "/disk", home: folder + "/home")
+    try FileManager.default.createDirectory(atPath: config.root, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(atPath: config.mountArchivesMount, withIntermediateDirectories: true)
+    let marker = config.mountArchivesMount + "/marker"
+    try "original".write(toFile: marker, atomically: true, encoding: .utf8)
+    for command in ["install", "repair"] {
+        let options = ["mounts", command, "--scope", "user", "--root", config.root, "--home", config.home, "--only", "archives", "--dry-run"]
+        let refused = try run(binary, options)
+        #expect(refused.exitCode != 0 && refused.stderr.contains("--migrate") && refused.stderr.contains("--backup-only"))
+        for flag in ["--migrate", "--backup-only"] {
+            let plan = try run(binary, options + [flag])
+            #expect(plan.exitCode == 0, "\(plan.stderr)")
+            #expect(plan.stdout.contains("Verify backup"))
+            #expect(plan.stdout.contains("Verify migration") == (flag == "--migrate"))
+        }
+        #expect(try run(binary, options + ["--migrate", "--backup-only"]).exitCode == 64)
+    }
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "original")
+    #expect(!FileManager.default.fileExists(atPath: config.applicationSupportDirectory))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: config.root).isEmpty)
+}
+
+@Test func phaseFiveStorageCommandsRequireAnInstallation() throws {
+    let tool = try #require(builtTool())
+    let folder = try reviewTemporaryDirectory()
+    for name in ["restore", "eject", "recover"] {
+        let result = try run(tool, ["mounts", name, "--root", folder, "--home", folder + "/home", "--dry-run"])
+        #expect(result.exitCode == 78)
+    }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty)
+}

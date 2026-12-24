@@ -206,7 +206,8 @@ public struct MountVerification {
             (config.mountUserLaunchAgentPath, "an installed LaunchAgent"),
             (config.userLaunchAgentPath, "a LaunchAgent from an older release"),
             (config.mountConfigurationPath, "the configuration of an existing install"),
-            (config.mountStatePath, "the state of an existing install")
+            (config.mountStatePath, "the state of an existing install"),
+            (MountOperation.path(config), "an unfinished storage operation")
         ]
         for (path, meaning) in installFiles where itemExists(path) {
             findings.append("\(path) exists (\(meaning))")

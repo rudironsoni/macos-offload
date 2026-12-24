@@ -42,7 +42,7 @@
           <p class="eyebrow">setup</p>
           <h1>Install the CLI, choose a root, then let launchd do the routine work.</h1>
           <p class="lead">
-            User-owned mounts run without sudo. The system cache helper needs sudo because it manages paths under <code>/Library/Developer</code>.
+            User-owned mounts run without sudo. System simulator runtimes stay on the internal disk.
           </p>
         </div>
 
@@ -63,11 +63,12 @@ macos-offload version</code></pre>
         <pre><code>export MACOS_OFFLOAD_ROOT="/Volumes/YourExternalVolume"</code></pre>
 
         <h2>Preview user changes</h2>
+        <p>Close Xcode and Simulator and shut down simulators first. These examples use <code>--migrate</code> to copy existing files into empty images and keep verified backups on the APFS disk. Choose <code>--backup-only</code> to leave local files in the backup alone. See <a href="operations.html">restore and recovery</a>.</p>
         <pre><code>macos-offload repair \
   --root "$MACOS_OFFLOAD_ROOT" \
   --home "$HOME" \
   --scope user \
-  --install-shims \
+  --migrate --install-shims \
   --dry-run</code></pre>
 
         <h2>Install user-owned pieces</h2>
@@ -75,7 +76,7 @@ macos-offload version</code></pre>
   --root "$MACOS_OFFLOAD_ROOT" \
   --home "$HOME" \
   --scope user \
-  --install-shims \
+  --migrate --install-shims \
   --load</code></pre>
         <p>
           This installs the user LaunchAgent and optional shims. It does not write root-owned files.
@@ -92,7 +93,7 @@ macos-offload version</code></pre>
         <p>
           For direct mounts at the Apple paths, use the <code>mounts</code> group:
         </p>
-        <pre><code>macos-offload mounts install --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --load
+        <pre><code>macos-offload mounts install --migrate --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --load
 macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope all</code></pre>
 
         <div class="note">
