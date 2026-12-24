@@ -183,13 +183,22 @@ private let diskAway = CommandError("configured external root is not available: 
 
     // Without the disk the dry run shows the refusal the real run would give.
     let gone = StorageConfig(root: "\(root)/not-there", home: home)
+    try saveInstall(gone)
+    let before = try FileManager.default.subpathsOfDirectory(atPath: home)
     guard case .refuse(let message, let exitCode) = WrapperRunner(runner: runner).plan(.xcodebuild, arguments: ["-scheme", "App"], config: gone, dryRun: true) else {
         Issue.record("expected refuse")
         return
     }
     #expect(exitCode == 69)
     #expect(message.contains("configured external root is not available"))
-    #expect(try FileManager.default.contentsOfDirectory(atPath: home).isEmpty)
+    #expect(try FileManager.default.subpathsOfDirectory(atPath: home) == before)
+}
+
+/// The record of an install whose disk is away. Without one the shims run the real tool.
+private func saveInstall(_ config: StorageConfig) throws {
+    try MountLifecycleFiles.write(
+        configuration: MountConfiguration(rootPath: config.root, volumeUUID: "local:away", components: ["devices", "derived-data", "archives"]),
+        config: config, fileManager: .default)
 }
 
 // MARK: - doctor
@@ -280,6 +289,7 @@ private let diskAway = CommandError("configured external root is not available: 
     let home = "\(base)/home"
     try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
     let wrap = ["--root", "\(base)/no-disk", "--home", home]
+    try saveInstall(StorageConfig(root: "\(base)/no-disk", home: home))
 
     // Passed through although the disk is away: same output and exit code as the real tool.
     let real = try run("/usr/bin/xcrun", ["--find", "no-such-tool-for-macos-offload"])
@@ -306,6 +316,8 @@ private let diskAway = CommandError("configured external root is not available: 
 
     let untouchedHome = "\(base)/home2"
     try FileManager.default.createDirectory(atPath: untouchedHome, withIntermediateDirectories: true)
+    try saveInstall(StorageConfig(root: "\(base)/no-disk", home: untouchedHome))
+    let before = try FileManager.default.subpathsOfDirectory(atPath: untouchedHome)
     let dryRun = try run(
         tool,
         ["wrap-xcodebuild", "--root", "\(base)/no-disk", "--home", untouchedHome, "-scheme", "App"],
@@ -313,7 +325,7 @@ private let diskAway = CommandError("configured external root is not available: 
     )
     #expect(dryRun.exitCode == 69)
     #expect(dryRun.stderr.contains("xcodebuild was not started"))
-    #expect(try FileManager.default.contentsOfDirectory(atPath: untouchedHome).isEmpty, "a dry run writes nothing")
+    #expect(try FileManager.default.subpathsOfDirectory(atPath: untouchedHome) == before, "a dry run writes nothing")
 
     // The bypass runs the real tool whatever the state of the disk.
     let bypass = try run(tool, ["wrap-simctl"] + wrap + ["help"], environment: ["MACOS_OFFLOAD_SHIM_BYPASS": "1"])
@@ -745,4 +757,22 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     let records = try #require(JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [[String:Any]])
     #expect(records.count == Components.all.count)
     #expect(records.allSatisfy { $0["minimumMacOS"] as? Int == 13 && $0["supported"] as? Bool == true })
+}
+
+@Test func brewKeepsWorkingDuringAnUnfinishedOperationOrWithADamagedConfiguration() throws {
+    let (tool,c) = try selectedTool(["homebrew","npm"])
+    func shim(_ id: String) throws -> Output {
+        try run(tool, ["tools","shim",id,"--home",c.home,"--root",c.root,"--","/bin/sh","-c","printf '%s' \"$HOMEBREW_CACHE\""],
+                environment: ["HOMEBREW_CACHE":"local"])
+    }
+    #expect(try shim("homebrew").stdout == c.root + "/Tools/homebrew")
+    try "{}".write(toFile: MountOperation.path(c), atomically: true, encoding: .utf8)
+    let busy = try shim("homebrew")
+    #expect(busy.exitCode == 0 && busy.stdout == "local")
+    #expect(busy.stderr.contains("using normal cache"))
+    #expect(try shim("npm").exitCode == 75)
+    try FileManager.default.removeItem(atPath: MountOperation.path(c))
+    try "broken".write(toFile: c.mountConfigurationPath, atomically: true, encoding: .utf8)
+    #expect(try shim("homebrew").stdout == "local")
+    #expect(try shim("npm").exitCode == 78)
 }

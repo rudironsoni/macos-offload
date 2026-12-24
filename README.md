@@ -119,7 +119,9 @@ macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --unloa
 
 Restore verifies a staged copy on the internal disk and refuses to replace an occupied folder. A full restore removes the user installation. Images and backups stay on the SSD. Restore does not import files saved separately by `--backup-only`.
 
-If a migration or restore fails, the tool tries to undo the changes. An interrupted operation or failed user uninstall can leave a journal at `~/Library/Application Support/macos-offload/mount-operation.json`. Close busy tools, reconnect the same disk and preview recovery with the original home and configured root. Recovery checks the saved UUID even if macOS assigned another mount point.
+Sockets and pipes that a stopped program left behind hold no data. Migration, backup, restore and tool transfers skip them and list the skipped paths.
+
+If a migration or restore fails, the tool tries to undo the changes, including the agent file it replaced. An interrupted operation or failed user uninstall can leave a journal at `~/Library/Application Support/macos-offload/mount-operation.json`. Close busy tools, reconnect the same disk and preview recovery with the original home and configured root. Recovery checks the saved UUID even if macOS assigned another mount point.
 
 ```sh
 macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run
@@ -156,13 +158,17 @@ The agent, status, flush, doctor and shims read the selection from `mounts.json`
 
 If adding components fails, the tool tries to detach the additions and restore the original folders and previous selection. If a mount stays busy, close the tool using it. Follow the recovery instructions when a journal remains.
 
+If a first install fails, the tool detaches what it mounted and forgets the selection. Images it created stay on the SSD. Fix the reported problem and run the same command again. After a failed `--migrate`, inspect the images first, because one that already holds files blocks a new migration. If a mount stays busy, close the tool using it. Run `mounts recover` when a journal remains. Without one, the whole selection stays recorded. Run `mounts repair` to finish or `mounts uninstall --scope user` to remove it.
+
 ### Tool storage
 
 Homebrew, npm and npx keep their usual command names. Selecting `homebrew` installs a launcher at `~/.local/bin/brew`. Selecting `npm` installs `npm` and `npx` there. The launcher finds the next executable on PATH and checks the SSD identity on every invocation. It leaves the Homebrew prefix, `brew.env`, `.npmrc` and shell startup files alone.
 
 - Check `command -v brew`, `brew --cache` and `npm config get cache`. Put `~/.local/bin` before the package managers on PATH if needed. Absolute executable paths and applications with a separate PATH bypass the launchers. Homebrew settings files can override the cache location.
-- With the SSD absent, brew warns and uses its normal cache. The npm and npx launchers stop with exit code 69. A running server started through npx may still need files in that cache. Stop it before ejecting.
+- When its storage is unavailable, brew warns and uses its normal cache. This covers an absent SSD, an unfinished operation and a damaged configuration. The npm and npx launchers stop in all these cases, with exit code 69 when the SSD is absent. A running server started through npx may still need files in that cache. Stop it before ejecting.
 - Installation refuses to overwrite an unrelated launcher. Uninstall removes only unchanged launchers. If the offload binary is missing, the launchers pass through to the underlying programs.
+
+If a tool store or the installer directory is missing, the images still mount. `mounts status` names the missing folder and `mounts repair` checks it again. Repair recreates missing caches, but not folders that you adopted.
 
 Tool stores are ordinary directories under `$MACOS_OFFLOAD_ROOT/Tools`. Select them using the same profile and component flags as mounts. For the other tools, use `tools run` to apply settings to one command and its children. The command stops before starting the child if a selected store is unavailable. Commands launched separately keep their own settings.
 
@@ -269,7 +275,7 @@ For a mounted simulator device set, the agent watches runtime availability. If a
 
 ### What the shims do
 
-Installation checks all three script paths before writing. It preserves unrelated files and edited wrappers. If a conflict is reported, inspect the named path and choose another `--shim-dir` or move your script yourself.
+Installation checks all three script paths before writing. It updates scripts it wrote for this home, also when they name an earlier storage root, and preserves unrelated files and edited wrappers. If a conflict is reported, inspect the named path and choose another `--shim-dir` or move your script yourself.
 
 The shims decide first what a command needs, then run the real tool in place of themselves, so input, signals, live output and exit codes are the tool's own.
 
@@ -278,6 +284,7 @@ The shims decide first what a command needs, then run the real tool in place of 
 - Builds and simulator commands that need a selected folder require the disk. When it is absent, the shim prints the reason and exits with code 69. A build that names its own `-derivedDataPath` on the Mac still runs, unless it uses a simulator. An archive also needs its own `-archivePath`.
 - When the disk is connected but its storage cannot be made ready, the shim says so, points to `macos-offload mounts status`, and exits with the code of that error.
 - Your arguments are never replaced or dropped. For an `xcodebuild` command that loads a project and does not name its own `-clonedSourcePackagesDirPath`, the shim adds one on the disk. It sets `TMPDIR` to the disk, and `NSUnbufferedIO=YES` for `xcodebuild` unless you set that variable yourself.
+- After a full uninstall, shims you left in place run the real tools untouched while the disk is absent. An unfinished operation still blocks them until you run `mounts recover`.
 - `MACOS_OFFLOAD_SHIM_BYPASS=1` runs the real tool untouched. If the `macos-offload` binary is removed, the shims run the real tools with no checks, and `macos-offload doctor --require-shims` reports that as a failure.
 
 ### When the external disk fills up
@@ -305,7 +312,7 @@ Keep the SSD connected. Quit tools using the image and make sure it is detached.
 macos-offload mounts compact --only device-support --root "$MACOS_OFFLOAD_ROOT" --dry-run
 ```
 
-Omit `--dry-run` to reclaim unused bands with `hdiutil compact`. Without `--only`, the command checks every installed writable sparsebundle. It refuses to start if a selected image is attached, missing, linked or on a different volume. It never forces a detach. Free space recovered varies, and a failure on a later image leaves earlier compactions in place.
+Omit `--dry-run` to reclaim unused bands with `hdiutil compact`. Without `--only`, the command checks every installed writable sparsebundle. It refuses to start if a selected image is attached, missing, linked or on a different volume. It never forces a detach. Compaction has no time limit, and a large image can take hours. Free space recovered varies, and a failure on a later image leaves earlier compactions in place.
 
 ### Encrypted volumes
 

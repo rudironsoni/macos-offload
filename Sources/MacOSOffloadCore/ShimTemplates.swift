@@ -26,7 +26,20 @@ public enum ShimTemplates {
             .map { String($0.dropFirst(toolMarker.count)) }
     }
 
+    /// The storage root in a script written by this tool. The caller renders the script again
+    /// with it and compares, so a wrong answer never makes a foreign script look like ours.
+    static func root(in body: String, after prefix: String, before suffix: String) -> String? {
+        guard let start = body.range(of: prefix),
+              let end = body.range(of: suffix, range: start.upperBound..<body.endIndex) else { return nil }
+        let text = String(body[start.upperBound..<end.lowerBound])
+        guard text.count > 1, text.hasPrefix("'"), text.hasSuffix("'") else { return text }
+        return text.dropFirst().dropLast().replacingOccurrences(of: "'\\''", with: "'")
+    }
+
+    /// True for a shim this tool wrote for this home, whatever storage root it names.
     static func matchesInstalled(_ body: String, name: String, toolPath: String, config: StorageConfig) -> Bool {
+        guard let root = root(in: body, after: " --root ", before: " --home \(config.home.shellQuoted) \"$@\"") else { return false }
+        let config = config.replacingRoot(root)
         if let original = self.toolPath(inShim: body) {
             return renderAll(config: config, toolPath: original).contains { $0.name == name && $0.body == body }
         }

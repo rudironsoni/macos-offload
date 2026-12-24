@@ -15,7 +15,7 @@ extension MountActions {
     /// before the first move so later components cannot fail preflight halfway through.
     func installWithData(
         config given: StorageConfig, selection: Selection, policy: LocalDataPolicy,
-        dryRun: Bool, finish: () throws -> [String]
+        agent: String, dryRun: Bool, finish: () throws -> [String]
     ) throws -> [String] {
         let config = dryRun ? given : try resolvedConfig(given)
         let mounts = Components.mounts(ids: selection.ids, config: config)
@@ -60,13 +60,19 @@ extension MountActions {
             return try reconcileLocked(config: given, dryRun: dryRun, createImages: true, selection: selection, finish: finish)
         }
         try requireIdle(config)
-        let bytes = try sources.reduce(Int64(0)) { try $0 + StorageTransfer.bytes($1.mountPoint) }
+        var bytes: Int64 = 0
+        for mount in sources {
+            let size = try StorageTransfer.measure(mount.mountPoint)
+            bytes += size.bytes
+            actions += StorageTransfer.skipNote(size.skipped, in: mount.id)
+        }
         let needed = bytes * (policy == .migrate ? 2 : 1) + Int64(mounts.count) * 64 * 1024 * 1024
         try StorageTransfer.checkSpace(needed: needed, available: SpaceReserve.volumeFreeBytes(at: config.root), path: config.root)
         try StorageTransfer.checkPath(config.mountUserBackupRoot, below: config.root)
         let uuid = try detectVolume(of: config.root).uuid
         let previous = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager)
-        var journal = try MountOperation(kind: .install, config: config, uuid: uuid, previous: previous, mounts: mounts, table: table)
+        var journal = try MountOperation(kind: .install, config: config, uuid: uuid, previous: previous, mounts: mounts, table: table,
+                                         replacementAgent: Data(agent.utf8))
         for mount in sources {
             actions.append("Verify backup of \(mount.id) at \(journal.backup(mount, config: config))")
             if policy == .migrate { actions.append("Verify migration of \(mount.id) into its empty image") }
@@ -110,7 +116,8 @@ extension MountActions {
             }
             try journal.finish(config)
         } catch {
-            try failAndUndo(error, journal, config)
+            try failAndUndo(error, journal, config, advice: policy == .migrate
+                ? "Inspect the images before retrying --migrate. An image that already holds files blocks a new migration." : nil)
         }
         // Only discard the temporary local source after commit, a fresh identity
         // check and a final comparison. Never remove backups or images.
@@ -182,7 +189,9 @@ extension MountActions {
                 try StorageTransfer.checkPath(mount.mountPoint, below: config.home)
                 guard table.nested(under: mount.mountPoint).isEmpty else { throw CommandError("nested mount: \(mount.mountPoint)") }
                 if mount.readOnlyRuntime { plans.append("Detach the read-only runtime and keep its installer on the SSD"); continue }
-                required += try StorageTransfer.bytes(mount.mountPoint, image: true)
+                let size = try StorageTransfer.measure(mount.mountPoint, image: true)
+                required += size.bytes
+                plans += StorageTransfer.skipNote(size.skipped, in: mount.id)
                 plans.append("Verify restored copy of \(mount.id) before replacing the empty local folder at \(mount.mountPoint)")
             }
             try StorageTransfer.checkSpace(needed: required, available: freeBytes(config.home), path: config.home)
@@ -235,7 +244,8 @@ extension MountActions {
         return try dryRun ? work() : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
     }
 
-    private func failAndUndo(_ failure: Error, _ journal: MountOperation, _ config: StorageConfig) throws -> Never {
+    private func failAndUndo(_ failure: Error, _ journal: MountOperation, _ config: StorageConfig,
+                             advice: String? = nil) throws -> Never {
         var message = describe(failure)
         do {
             let actions = try undo(journal, config)
@@ -243,6 +253,7 @@ extension MountActions {
         } catch {
             message += "\nRecovery incomplete: \(describe(error)). Run mounts recover with the same root and home. Journal: \(MountOperation.path(config))"
         }
+        if let advice { message += "\n" + advice }
         throw CommandError(message, exitCode: (failure as? CommandError)?.exitCode ?? 74)
     }
 
@@ -253,12 +264,8 @@ extension MountActions {
             if !journal.completed.isEmpty {
                 plans.append("Recorded completed steps for \(journal.completed.joined(separator: ", "))")
             }
-            let target: StorageConfig
-            if let previous = journal.previous, let root = try relocatedRoot(saved: previous) {
-                target = config.replacingRoot(root)
-            } else {
-                target = config.replacingRoot(journal.root)
-            }
+            let identity = journal.previous ?? MountConfiguration(rootPath: journal.root, volumeUUID: journal.volumeUUID)
+            let target = config.replacingRoot(try relocatedRoot(saved: identity) ?? journal.root)
             guard try detectVolume(of: target.root).uuid.caseInsensitiveCompare(journal.volumeUUID) == .orderedSame else {
                 throw CommandError("recovery volume UUID mismatch", exitCode: 78)
             }
@@ -319,10 +326,13 @@ extension MountActions {
         }
         if let agent = journal.agent {
             let url = URL(fileURLWithPath: config.mountUserLaunchAgentPath)
-            if fileManager.fileExists(atPath: url.path) {
-                guard try Data(contentsOf: url) == agent else { throw CommandError("agent changed during recovery: \(url.path)") }
-            } else {
-                try agent.write(to: url, options: .withoutOverwriting)
+            let current = fileManager.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
+            if current != agent {
+                guard current == nil || current == journal.replacementAgent else {
+                    throw CommandError("agent changed during recovery: \(url.path)")
+                }
+                try agent.write(to: url, options: current == nil ? .withoutOverwriting : .atomic)
+                try fileManager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
                 notes.append("Restored agent file. If previously loaded, run mounts repair --load to restart it.")
             }
         } else if journal.kind == .install, fileManager.fileExists(atPath: config.mountUserLaunchAgentPath) {

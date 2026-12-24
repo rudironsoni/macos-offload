@@ -11,18 +11,22 @@ struct MountOperation: Codable {
     let volumeUUID: String
     let previous: MountConfiguration?
     let agent: Data?
+    /// The agent file this operation writes. Recovery may replace it with `agent`.
+    let replacementAgent: Data?
     let priorMounts: [String]
     let ids: [String]
     var staged: [String: UInt64] = [:]
     var completed: [String] = []
 
     init(kind: Kind, config: StorageConfig, uuid: String, previous: MountConfiguration?,
-         mounts: [ManagedMount], table: [MountEntry], components: [String]? = nil) throws {
+         mounts: [ManagedMount], table: [MountEntry], components: [String]? = nil,
+         replacementAgent: Data? = nil) throws {
         self.kind = kind
         self.token = UUID()
         self.root = config.root
         self.volumeUUID = uuid
         self.previous = previous
+        self.replacementAgent = replacementAgent
         self.ids = components ?? mounts.map(\.id)
         self.priorMounts = mounts.filter { table.entry(at: $0.mountPoint) != nil }.map(\.id)
         try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)

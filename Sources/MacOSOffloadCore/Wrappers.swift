@@ -45,6 +45,14 @@ public struct WrapperRunner {
 
     /// With `dryRun` the disk is only looked at: nothing is mounted, written or locked.
     public func plan(_ kind: WrapperKind, arguments: [String], config: StorageConfig, dryRun: Bool = false) -> WrapperPlan {
+        // Shims can outlive an uninstall. With nothing installed and the disk away there is
+        // no storage to protect, so the real tool runs as if the shim were not there. A journal
+        // means that an install or uninstall stopped halfway, and its folders need protection.
+        if case .success(nil) = Result(catching: { try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) }),
+           !fileManager.fileExists(atPath: config.root),
+           (try? MountOperation.requireClear(config)) != nil {
+            return Self.untouched(kind, arguments: arguments)
+        }
         let selection = Result { try ManagedMounts.installed(config: config, fileManager: fileManager) }
         return Self.plan(
             kind,
@@ -56,6 +64,11 @@ public struct WrapperRunner {
             _ = try selection.get()
             return try dryRun ? lookAtEnvironment(config: config) : prepareEnvironment(config: config)
         }
+    }
+
+    private static func untouched(_ kind: WrapperKind, arguments: [String]) -> WrapperPlan {
+        .exec(executable: kind == .xcodebuild ? "/usr/bin/xcodebuild" : "/usr/bin/xcrun",
+              arguments: kind == .simctl ? ["simctl"] + arguments : arguments, environment: [:], warning: nil)
     }
 
     /// `prepare` makes the disk ready (mounts, temporary folder) and throws when it cannot. It
@@ -71,7 +84,7 @@ public struct WrapperRunner {
     ) -> WrapperPlan {
         let executable = kind == .xcodebuild ? "/usr/bin/xcodebuild" : "/usr/bin/xcrun"
         let toolArguments = kind == .simctl ? ["simctl"] + arguments : arguments
-        let untouched = WrapperPlan.exec(executable: executable, arguments: toolArguments, environment: [:], warning: nil)
+        let untouched = untouched(kind, arguments: arguments)
 
         if environment[bypassVariable] == "1" {
             return untouched

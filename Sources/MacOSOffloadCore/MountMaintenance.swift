@@ -24,7 +24,8 @@ extension MountActions {
                 guard original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
                     throw CommandError("image changed before compaction: \(mount.imagePath)", exitCode: 78)
                 }
-                try runOrThrow(DiskImageTool.compactCommand(imagePath: mount.imagePath))
+                // A large image can take hours. Stopping it halfway frees nothing.
+                try runOrThrow(DiskImageTool.compactCommand(imagePath: mount.imagePath), timeoutSeconds: .infinity)
                 return "compacted \(mount.imagePath)"
             }
         }

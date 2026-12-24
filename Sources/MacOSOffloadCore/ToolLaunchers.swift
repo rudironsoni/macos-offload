@@ -11,7 +11,7 @@ struct ToolLaunchers {
         [("homebrew","brew"),("npm","npm"),("npm","npx")].filter { ids.contains($0.0) }
     }
 
-    private func body(_ id: String, _ name: String, _ binary: String) -> String {
+    private func body(_ id: String, _ name: String, _ binary: String, root: String) -> String {
         """
         #!/bin/zsh -f
         \(ShimTemplates.toolMarker)\(binary)
@@ -19,7 +19,7 @@ struct ToolLaunchers {
           candidate="$dir/\(name)"
           [[ "$dir" == /* && -x "$candidate" && -f "$candidate" && ! "$candidate" -ef "$0" ]] || continue
           if [[ -x \(binary.shellQuoted) && -f \(config.mountConfigurationPath.shellQuoted) && "${MACOS_OFFLOAD_SHIM_BYPASS:-}" != 1 ]]; then
-            exec \(binary.shellQuoted) tools shim \(id) --home \(config.home.shellQuoted) --root \(config.root.shellQuoted) -- "$candidate" "$@"
+            exec \(binary.shellQuoted) tools shim \(id) --home \(config.home.shellQuoted) --root \(root.shellQuoted) -- "$candidate" "$@"
           fi
           exec "$candidate" "$@"
         done
@@ -34,7 +34,10 @@ struct ToolLaunchers {
         guard let node = try StorageTransfer.info(path) else { return nil }
         guard node.st_mode & S_IFMT == S_IFREG, node.st_uid == getuid(), node.st_nlink == 1,
               node.st_size < 65536, let text = try? String(contentsOfFile: path, encoding: .utf8),
-              let binary = ShimTemplates.toolPath(inShim: text), text == body(id, name, binary) else {
+              let binary = ShimTemplates.toolPath(inShim: text),
+              // A launcher for another storage root is still ours.
+              let root = ShimTemplates.root(in: text, after: " --home \(config.home.shellQuoted) --root ", before: " -- \"$candidate\""),
+              text == body(id, name, binary, root: root) else {
             throw CommandError("preserving unrelated or edited launcher at \(path)", exitCode: 78)
         }
         return text
@@ -49,7 +52,7 @@ struct ToolLaunchers {
         let pending = try commands.map { ($0, $1, try existing($0, $1)) }
         for (id, name, old) in pending {
             let path = directory + "/" + name
-            let text = body(id,name,binary)
+            let text = body(id, name, binary, root: config.root)
             plan.append("Use \(path) for \(id) storage")
             if dryRun || old == text { continue }
             try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)

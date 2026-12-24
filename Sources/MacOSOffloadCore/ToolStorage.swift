@@ -229,19 +229,15 @@ extension MountActions {
         guard !command.isEmpty, !ids.isEmpty, tools.count == ids.count else {
             throw CommandError("unknown or repeated tool component", exitCode: 64)
         }
-        let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default)
-        let runner = WrapperRunner()
-        func launch(_ args: [String], _ env: [String:String]) throws -> Never {
-            try runner.exec("/usr/bin/env", arguments: ["--"] + args, environment: env)
-        }
-        guard let saved, Set(ids).isSubset(of: saved.components ?? []) else {
-            if shim { try launch(command, [:]) }
-            throw CommandError("install the requested components first: \(ids.joined(separator: ","))", exitCode: 78)
-        }
-        try MountOperation.requireClear(given)
         var env: [String:String] = [:]
         var args = command
-        do {
+        func prepare() throws {
+            guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default),
+                  Set(ids).isSubset(of: saved.components ?? []) else {
+                if shim { return }
+                throw CommandError("install the requested components first: \(ids.joined(separator: ","))", exitCode: 78)
+            }
+            try MountOperation.requireClear(given)
             let config = try resolvedConfig(given)
             for tool in tools {
                 let path = try tool.directory(config, saved)
@@ -254,17 +250,21 @@ extension MountActions {
                     if try StorageTransfer.info(child) != nil { try tool.verify(child, config) }
                 }
             }
-        } catch let error as CommandError {
-            if shim && ids == ["homebrew"] {
-                FileHandle.standardError.write(Data("macos-offload: Homebrew storage unavailable, using normal cache\n".utf8))
-                try launch(command, [:])
-            }
-            if error.exitCode == 69 {
-                throw CommandError("\(ids.joined(separator: ",")) offline: \(error.message)", exitCode: 69)
-            }
-            throw error
         }
-        try launch(args, env)
+        do {
+            try prepare()
+        } catch {
+            if shim && ids == ["homebrew"] {
+                // brew may be what reinstalls or repairs this tool. Never stop it.
+                FileHandle.standardError.write(Data("macos-offload: Homebrew storage unavailable, using normal cache\n".utf8))
+                (args, env) = (command, [:])
+            } else if let error = error as? CommandError, error.exitCode == 69 {
+                throw CommandError("\(ids.joined(separator: ",")) offline: \(error.message)", exitCode: 69)
+            } else {
+                throw error
+            }
+        }
+        try WrapperRunner().exec("/usr/bin/env", arguments: ["--"] + args, environment: env)
     }
 
     public func transferTool(_ id: String, action: String, path: String, config given: StorageConfig,
@@ -323,9 +323,11 @@ extension MountActions {
                 }
                 let base = ["/tmp", "/var"].first { parent.hasPrefix($0 + "/") } ?? "/"
                 try StorageTransfer.checkPath(parent, below: base)
-                try StorageTransfer.checkSpace(needed: StorageTransfer.bytes(source),
+                let size = try StorageTransfer.measure(source)
+                try StorageTransfer.checkSpace(needed: size.bytes,
                                                available: SpaceReserve.volumeFreeBytes(at: parent), path: parent)
-                plan = "Copy and verify \(source) at \(target), keeping the source"
+                plan = (["Copy and verify \(source) at \(target), keeping the source"]
+                    + StorageTransfer.skipNote(size.skipped, in: id)).joined(separator: "\n")
                 if !dryRun {
                     let stage = parent + "/.offload-" + UUID().uuidString
                     try FileManager.default.createDirectory(atPath: stage, withIntermediateDirectories: false,

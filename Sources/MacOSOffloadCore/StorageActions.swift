@@ -84,7 +84,8 @@ public struct StorageActions {
         return try dryRun ? work() : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
     }
 
-    public func installShims(config: StorageConfig, toolPath: String, dryRun: Bool) throws -> [String] {
+    public func installShims(config given: StorageConfig, toolPath: String, dryRun: Bool) throws -> [String] {
+        let config = try MountActions(runner: runner, fileManager: fileManager).scriptConfig(given)
         let templates = ShimTemplates.renderAll(config: config, toolPath: toolPath)
         var actions = ["mkdir -p \(config.shimDirectory.shellQuoted)"]
 

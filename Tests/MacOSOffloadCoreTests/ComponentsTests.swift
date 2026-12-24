@@ -131,17 +131,17 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
     #expect(attaches.contains { $0.contains("/Xcode/Archives") } && attaches.contains { $0.contains("UserData/Previews") })
 }
 
-@Test func aFailedFirstInstallKeepsWhatWasAskedForSoThatARetryContinues() throws {
+@Test func aFailedFirstInstallIsForgottenAndTheSameCommandWorksAgain() throws {
     let world = try ComponentWorld()
     world.failAttach = ["archives"]
 
     #expect(throws: CommandError.self) {
         _ = try world.install(ComponentRequest(only: ["derived-data", "archives"]))
     }
-    #expect(world.saved()?.components == ["derived-data", "archives"])
+    #expect(world.saved() == nil)
 
     world.failAttach = []
-    _ = try world.install()
+    _ = try world.install(ComponentRequest(only: ["derived-data", "archives"]))
     #expect(world.attached == ["derived-data", "archives"])
 }
 
@@ -398,7 +398,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
 // MARK: - a pretend machine
 
 /// A root, a home, and disk images that attach and eject in memory.
-private final class ComponentWorld: @unchecked Sendable {
+final class ComponentWorld: @unchecked Sendable {
     let config: StorageConfig
     let state = LiveState()
     var failAttach: Set<String> {
@@ -485,7 +485,7 @@ private final class ComponentWorld: @unchecked Sendable {
     }
 }
 
-private final class LiveState: MountStateReading, @unchecked Sendable {
+final class LiveState: MountStateReading, @unchecked Sendable {
     private let lock = NSLock()
     private var mounted: [ManagedMount] = []
 

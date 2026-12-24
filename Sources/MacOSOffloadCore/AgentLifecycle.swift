@@ -68,6 +68,7 @@ final class AgentLifecycle {
             }
             try checkRuntimes(deviceSets, current: current, saved: saved)
         }
+        try actions.requireFolders(config)
     }
 
     /// Local writers and CoreSimulator registrations need not generate a disk

@@ -71,40 +71,79 @@ enum StorageTransfer {
         return image ? names.subtracting(metadata) : names
     }
 
-    static func bytes(_ path: String, image: Bool = false) throws -> Int64 {
+    /// Sockets and pipes connect running programs. They hold no data and cannot be copied.
+    static func holdsNoData(_ path: String) throws -> Bool {
+        guard let type = try info(path).map({ $0.st_mode & S_IFMT }) else { return false }
+        return type == S_IFSOCK || type == S_IFIFO
+    }
+
+    private static func dataEntries(_ path: String, image: Bool) throws -> Set<String> {
+        try entries(path, image: image).filter { try !holdsNoData(path + "/" + $0) }
+    }
+
+    /// The space a copy needs, and the paths below `path` that `copy` leaves out.
+    static func measure(_ path: String, image: Bool = false) throws -> (bytes: Int64, skipped: [String]) {
         var total: Int64 = 4096
+        var skipped: [String] = []
         for name in try entries(path, image: image) {
             let file = path + "/" + name
             guard let node = try info(file) else { throw CommandError("file disappeared: \(file)") }
             switch node.st_mode & S_IFMT {
-            case S_IFDIR: total += try bytes(file)
+            case S_IFDIR:
+                let inner = try measure(file)
+                total += inner.bytes
+                skipped += inner.skipped.map { name + "/" + $0 }
             case S_IFLNK, S_IFREG: total += max(4096, node.st_size)
+            case S_IFSOCK, S_IFIFO: skipped.append(name)
             default: throw CommandError("unsupported special file: \(file)")
             }
         }
-        return total
+        return (total, skipped.sorted())
+    }
+
+    static func skipNote(_ skipped: [String], in name: String) -> [String] {
+        skipped.isEmpty ? [] : ["Skip in \(name) (sockets and pipes hold no data): \(skipped.joined(separator: ", "))"]
+    }
+
+    /// For copies that must be complete, such as an app bundle.
+    static func bytes(_ path: String) throws -> Int64 {
+        let size = try measure(path)
+        if let special = size.skipped.first { throw CommandError("unsupported special file: \(path)/\(special)") }
+        return size.bytes
+    }
+
+    private final class SkipFilesWithoutData: NSObject, FileManagerDelegate {
+        func fileManager(_ fileManager: FileManager, shouldCopyItemAtPath source: String, toPath destination: String) -> Bool {
+            // An unreadable item is not skipped: the copy itself reports the error.
+            (try? holdsNoData(source)) != true
+        }
     }
 
     static func copy(_ source: String, to destination: String, fromImage: Bool = false, intoImage: Bool = false) throws {
-        let names = try entries(source, image: fromImage)
+        let names = try dataEntries(source, image: fromImage)
         guard try entries(destination, image: intoImage).isEmpty,
               !intoImage || names.isDisjoint(with: metadata) else {
             throw CommandError("refusing to merge or overwrite data at \(destination)", exitCode: 78)
         }
         guard let sourceMode = try info(source)?.st_mode else { throw CommandError("missing source: \(source)") }
+        let copier = FileManager()
+        let filter = SkipFilesWithoutData()
+        copier.delegate = filter
+        defer { withExtendedLifetime(filter) {} }
         // The root itself is not copied by copyItem. Restrict access during the copy.
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: destination)
         for name in names {
-            try fm.copyItem(atPath: source + "/" + name, toPath: destination + "/" + name)
+            try copier.copyItem(atPath: source + "/" + name, toPath: destination + "/" + name)
         }
         try fm.setAttributes([.posixPermissions: Int(sourceMode & 0o777)], ofItemAtPath: destination)
         try verify(source, destination, fromImage: fromImage, intoImage: intoImage)
     }
 
     // Compare every filename, type, link target and regular file byte without following links.
+    // Sockets and pipes are left out on both sides, as in `copy`.
     static func verify(_ source: String, _ destination: String, fromImage: Bool = false, intoImage: Bool = false) throws {
-        let names = try entries(source, image: fromImage)
-        guard try entries(destination, image: intoImage) == names,
+        let names = try dataEntries(source, image: fromImage)
+        guard try dataEntries(destination, image: intoImage) == names,
               let a = try info(source), let b = try info(destination), a.st_mode & 0o777 == b.st_mode & 0o777 else {
             throw CommandError("directory verification failed: \(destination)")
         }
