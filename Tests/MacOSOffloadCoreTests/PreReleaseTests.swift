@@ -70,7 +70,7 @@ func preReleaseFormatRequiresExclusiveVerifiedAttachment(_ scenario: String) thr
     let path = try engineTemporaryDirectory() + "/Fresh.sparsebundle"
     let attempted = LockedBox(false)
     let runner = EngineRunner { exe, args in
-        if args.starts(with: ["image", "create"]) {
+        if args.starts(with: ["image", "create", "blank", "--format"]) {
             try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
         }
         if args.starts(with: ["image", "attach"]) {

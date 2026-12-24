@@ -325,7 +325,7 @@ private struct MountStubRunner: CommandRunning {
         arguments: [String],
         environment: [String: String]
     ) throws -> ProcessResult {
-        results[executable] ?? ProcessResult(exitCode: 0, stdout: executable == "/bin/ps" ? "0 1 /sbin/launchd" : "", stderr: "")
+        modernDiskImageHelp(executable, arguments) ?? results[executable] ?? ProcessResult(exitCode: 0, stdout: executable == "/bin/ps" ? "0 1 /sbin/launchd" : "", stderr: "")
     }
 }
 

@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-/// The only place that builds disk image commands. Uses `diskutil image` where the system has
-/// it and falls back to the deprecated `hdiutil` on older systems.
+/// The only place that builds disk image commands. Requires support for unformatted
+/// diskutil images, falling back to hdiutil on older systems.
 public struct DiskImageTool: Sendable {
     public enum Backend: Sendable {
         case diskutil
@@ -18,9 +18,13 @@ public struct DiskImageTool: Sendable {
 
     public var backend: Backend {
         cache.value {
-            // `diskutil image` prints its overview and exits 0 where the verb exists.
-            let result = try? runner.run("/usr/sbin/diskutil", arguments: ["image"], environment: [:], timeoutSeconds: 30)
-            return result?.succeeded == true ? .diskutil : .hdiutil
+            // macOS 15 recognizes "image" but lacks --fs None. Check the option
+            // before creating anything so the plan and all operations use one backend.
+            guard let help = try? runner.run("/usr/sbin/diskutil", arguments: ["image", "create", "blank", "--help"],
+                                             environment: [:], timeoutSeconds: 30),
+                  help.succeeded else { return .hdiutil }
+            let options = (help.stdout + "\n" + help.stderr).split { $0.isWhitespace || $0 == "[" || $0 == "]" }
+            return options.contains("--fs") ? .diskutil : .hdiutil
         }
     }
 

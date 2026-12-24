@@ -80,6 +80,23 @@ import Testing
     #expect(!actions.contains { $0.contains("hdiutil") })
 }
 
+@Test func diskutilImageWithoutFilesystemOptionUsesLegacyBackendBeforeCreatingAnything() throws {
+    let runner = EngineRunner { executable, args in
+        if executable == "/usr/sbin/diskutil", args == ["image", "create", "blank", "--help"] {
+            return legacyDiskImageHelp
+        }
+        return nil
+    }
+    let tool = DiskImageTool(runner: runner)
+    let image = try engineTemporaryDirectory() + "/Test.sparsebundle"
+    let plan = tool.createPlan(imagePath: image, size: "1g", volumeName: "Test")
+    let expected = "/usr/bin/hdiutil create -size 1g -type SPARSEBUNDLE -fs APFS -volname Test " + image.shellQuoted
+    #expect(plan == [expected])
+    #expect(tool.attachCommand(imagePath: image, mountPoint: "/tmp/example").first == "/usr/bin/hdiutil")
+    try tool.create(imagePath: image, size: "1g", volumeName: "Test")
+    #expect(runner.commands == ["/usr/sbin/diskutil image create blank --help", expected])
+}
+
 @Test func installFallsBackToHdiutilWhereDiskutilImageDoesNotExist() throws {
     let root = try engineTemporaryDirectory()
     let home = try engineTemporaryDirectory()
@@ -237,6 +254,16 @@ func engineUnlock(_ config: StorageConfig) throws {
     }
 }
 
+// The macOS 15 runner supports the image verb but rejects --fs None.
+let legacyDiskImageHelp = ProcessResult(exitCode: 0, stdout: """
+    Usage: diskutil image create blank [--encrypt] [--verbose] [--stdinpassphrase] [--plist] [--format <format>] --size <size> [--volumeName <volumeName>] <image-path>
+    """, stderr: "")
+
+func modernDiskImageHelp(_ executable: String, _ arguments: [String]) -> ProcessResult? {
+    guard executable == "/usr/sbin/diskutil", arguments == ["image", "create", "blank", "--help"] else { return nil }
+    return ProcessResult(exitCode: 0, stdout: "USAGE: diskutil image create blank [--fs <fs>] <image-path>", stderr: "")
+}
+
 final class EngineRunner: CommandRunning, @unchecked Sendable {
     typealias Handler = @Sendable (String, [String]) -> ProcessResult?
     private let lock = NSLock()
@@ -253,7 +280,7 @@ final class EngineRunner: CommandRunning, @unchecked Sendable {
 
     func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
         lock.withLock { recorded.append(([executable] + arguments).joined(separator: " ")) }
-        if let result = handler(executable, arguments) { return result }
+        if let result = handler(executable, arguments) ?? modernDiskImageHelp(executable, arguments) { return result }
         if executable == "/bin/ps" {
             return ProcessResult(exitCode: 0, stdout: "\(getuid()) 111 /bin/test\n", stderr: "")
         }

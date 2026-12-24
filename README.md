@@ -295,7 +295,7 @@ macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore
 
 An existing reserve keeps its size. For another size, release it and run `--restore --size-mb N`.
 
-Images are created and attached with `diskutil image` where macOS has it, and with `hdiutil` on older systems. Before formatting a new image, the tool checks its device against the attachment inventory. If cleanup cannot be confirmed after a failure, keep the reported image and inspect it in Disk Utility before retrying.
+The tool uses `diskutil image` when `create blank` supports `--fs`. On systems such as macOS 15 that lack this option, it uses `hdiutil` for image creation and attachment. Before formatting a new image, the tool checks its device against the attachment inventory. If cleanup cannot be confirmed after a failure, keep the reported image and inspect it in Disk Utility before retrying.
 
 ### Compact detached images
 

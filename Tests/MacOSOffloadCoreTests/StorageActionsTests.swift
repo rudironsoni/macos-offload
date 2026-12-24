@@ -111,6 +111,6 @@ private struct StubRunner: CommandRunning {
         arguments: [String],
         environment: [String: String]
     ) throws -> ProcessResult {
-        results[executable] ?? ProcessResult(exitCode: 0, stdout: "", stderr: "")
+        modernDiskImageHelp(executable, arguments) ?? results[executable] ?? ProcessResult(exitCode: 0, stdout: "", stderr: "")
     }
 }

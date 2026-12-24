@@ -291,7 +291,7 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
     let image = try engineTemporaryDirectory() + "/New.sparsebundle"
     let released = LockedBox(false)
     let runner = EngineRunner { executable, arguments in
-        if executable == "/usr/sbin/diskutil", arguments.prefix(2) == ["image", "create"] {
+        if executable == "/usr/sbin/diskutil", arguments.starts(with: ["image", "create", "blank", "--format"]) {
             try? FileManager.default.createDirectory(atPath: image, withIntermediateDirectories: true)
         }
         if executable == "/usr/sbin/diskutil", arguments.prefix(2) == ["image", "attach"] {
@@ -319,7 +319,7 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
 @Test func anImageThatAttachesWithoutAVerifiableDeviceIsRetained() throws {
     let image = try engineTemporaryDirectory() + "/New.sparsebundle"
     let runner = EngineRunner { executable, arguments in
-        if executable == "/usr/sbin/diskutil", arguments.prefix(2) == ["image", "create"] {
+        if executable == "/usr/sbin/diskutil", arguments.starts(with: ["image", "create", "blank", "--format"]) {
             try? FileManager.default.createDirectory(atPath: image, withIntermediateDirectories: true)
         }
         return nil
@@ -608,16 +608,27 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
 
 // MARK: - the production state reader and probe, against a real disposable image
 
+// Only the capability probe is simulated. The fallback runs real hdiutil commands.
+private struct LegacyImageRunner: CommandRunning {
+    func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
+        if executable == "/usr/sbin/diskutil", arguments == ["image", "create", "blank", "--help"] {
+            return legacyDiskImageHelp
+        }
+        return try SystemCommandRunner().run(executable, arguments: arguments, environment: environment)
+    }
+}
+
 /// Opt-in: creates, attaches and ejects a 64 MB image in a temporary folder.
 /// Run with MACOS_OFFLOAD_DISK_TESTS=1. Touches nothing outside that folder.
-@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
-func theRealStateReaderAndProbeAgreeWithARealImage() throws {
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"), arguments: [false, true])
+func theRealStateReaderAndProbeAgreeWithARealImage(_ legacy: Bool) throws {
     let folder = try engineTemporaryDirectory()
     let image = "\(folder)/Probe.sparsebundle"
     let mountPoint = "\(folder)/mount"
     try FileManager.default.createDirectory(atPath: mountPoint, withIntermediateDirectories: true)
-    let runner = SystemCommandRunner()
+    let runner: CommandRunning = legacy ? LegacyImageRunner() : SystemCommandRunner()
     let tool = DiskImageTool(runner: runner)
+    if legacy { try #require(tool.backend == .hdiutil) }
     let state = SystemMountState()
 
     try tool.create(imagePath: image, size: "64m", volumeName: "OffloadProbe")

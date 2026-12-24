@@ -254,7 +254,7 @@ private final class ReliabilityHandlerRunner: CommandRunning, @unchecked Sendabl
         arguments: [String],
         environment: [String: String]
     ) throws -> ProcessResult {
-        try handler(executable, arguments, environment)
+        try modernDiskImageHelp(executable, arguments) ?? handler(executable, arguments, environment)
     }
 }
 
