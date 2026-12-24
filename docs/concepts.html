@@ -68,8 +68,19 @@
             <tr><td><code>~/Library/Developer/CoreSimulator/Devices</code></td><td>User</td><td><code>DeviceSet.sparsebundle</code></td></tr>
             <tr><td><code>~/Library/Developer/Xcode/DerivedData</code></td><td>User</td><td><code>DerivedData.sparsebundle</code></td></tr>
             <tr><td><code>~/Library/Developer/Xcode/Archives</code></td><td>User</td><td><code>Archives.sparsebundle</code></td></tr>
+            <tr><td><code>~/Library/Developer/Xcode/iOS DeviceSupport</code></td><td>User</td><td><code>iOSDeviceSupport.sparsebundle</code></td></tr>
+            <tr><td><code>~/Library/Developer/Xcode/UserData/Previews</code></td><td>User</td><td><code>Previews.sparsebundle</code></td></tr>
+            <tr><td><code>~/Library/Developer/XCTestDevices</code></td><td>User</td><td><code>XCTestDevices.sparsebundle</code></td></tr>
           </tbody>
         </table>
+
+        <h2>Components and profiles</h2>
+        <p>
+          Each managed path is a component: <code>devices</code>, <code>derived-data</code>, <code>archives</code>, <code>device-support</code>, <code>previews</code> and <code>test-devices</code>.
+          The default profile includes six Xcode folders, runtime installer downloads and developer tool caches. The yolo profile adds Xcode applications, writable simulator runtimes, npm, pnpm, toolchains, models and VM storage. An explicit <code>--only runtime-image</code> with yolo selects a read-only DMG instead. Disconnecting active images can crash running tools.
+          The installed list is saved in <code>mounts.json</code>, and the agent, the status check, the doctor and the shims work on that list only.
+          An install from 0.3.3 keeps its three mounts until you ask for more.
+        </p>
 
         <h2>Why APFS sparsebundles</h2>
         <p>
@@ -88,12 +99,12 @@
 
         <h2>xcodes compatibility</h2>
         <p>
-          The <code>xcodes</code> profile keeps installed Xcode apps directly under the external Xcode root. It sets <code>XCODES_DIRECTORY</code> to that directory, then uses <code>xcode-select</code> as usual.
+          The profile sets <code>XCODES_DIRECTORY</code> to the external Xcode folder or the managed app image. A running agent restores it at login. Use <code>xcodes run Xcode.app -- COMMAND</code> to choose Xcode for a single command and keep the system selection intact.
         </p>
 
         <h2>Shims are optional</h2>
         <p>
-          Shims help with explicit argument routing, build products, archives, and <code>TMPDIR</code>. When APFS mount mode is active, default Apple tools can use the mounted paths without shims.
+          Shims check the external disk before a command runs, keep <code>TMPDIR</code> and package checkouts on the disk, and explain why a build cannot start while the disk is away. They do not change where build products go. When APFS mount mode is active, default Apple tools can use the mounted paths without shims.
         </p>
       </section>
     </main>

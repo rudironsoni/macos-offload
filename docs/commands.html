@@ -55,15 +55,15 @@
         </p>
 
         <h2>Health checks</h2>
-        <pre><code>macos-offload doctor [--root PATH] [--require-shims] [--skip-simctl] [--strict] [--json]</code></pre>
+        <pre><code>macos-offload doctor [--root PATH] [--home PATH] [--require-shims] [--skip-simctl] [--strict] [--json]</code></pre>
         <p>
-          <code>doctor</code> checks directories, sparsebundles, mounts, launchd jobs, and optional shims. <code>--strict</code> also checks APFS state, backend provenance, plist validity, and launchd exit status.
+          With a saved selection, <code>doctor</code> checks the installed stores, mounted images, APFS state and backing paths. A mount-only install does not require the auxiliary folders created by <code>init</code>. Use <code>--strict</code> for launchd checks or <code>--skip-simctl</code> to skip simulator queries.
         </p>
 
         <h2>Repair</h2>
-        <pre><code>macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--install-shims] [--load] [--dry-run] [--verbose]</code></pre>
+        <pre><code>macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]</code></pre>
         <p>
-          <code>repair</code> creates the storage root if needed, mounts the device and cache stores, installs launchd jobs, and can install shims.
+          <code>repair</code> mounts the selected stores, installs the user LaunchAgent, and can install shims.
         </p>
 
         <h2>Initialize storage</h2>
@@ -76,13 +76,20 @@
         <pre><code>macos-offload mount devices [--root PATH] [--dry-run] [--verbose]
 macos-offload unmount devices [--root PATH] [--dry-run] [--verbose]</code></pre>
         <p>
-          These compatibility commands manage the user-owned device sparsebundle. System cache mounts are retired.
+          These compatibility commands check the saved selection, volume identity and image backing the device mount. They refuse a different backend. System cache mounts are retired.
         </p>
 
         <h2>Install shims</h2>
         <pre><code>macos-offload install-shims [--root PATH] [--shim-dir PATH] [--dry-run] [--verbose]</code></pre>
         <p>
-          Shims wrap <code>xcrun</code>, <code>simctl</code>, and <code>xcodebuild</code> for explicit flag routing. They are optional when APFS mount mode is active.
+          Shims wrap <code>xcrun</code>, <code>simctl</code>, and <code>xcodebuild</code>. They are optional when APFS mount mode is active. Installation stops before writing if a script is unrelated or edited.
+          A shim decides first what the command needs. Commands that never touch the managed folders, such as <code>xcodebuild -version</code> or <code>simctl help</code>, run exactly as typed.
+          So does every tool that is run through <code>xcrun</code>, such as <code>xcrun clang</code>.
+          Queries and exports such as <code>xcodebuild -list</code> run without the external disk after one warning line. Builds and simulator commands are not started without the disk: the shim prints the reason and exits with code 69.
+          When the disk is connected but its storage cannot be made ready, the shim points to <code>macos-offload mounts status</code> and exits with the code of that error.
+          The shim never replaces or drops your arguments. For an <code>xcodebuild</code> command that loads a project and does not name its own <code>-clonedSourcePackagesDirPath</code>, it adds one on the disk. It sets <code>TMPDIR</code> to the disk.
+          If the <code>macos-offload</code> binary is removed, the shims run the real tools with no checks, and <code>doctor --require-shims</code> reports that as a failure.
+          Set <code>MACOS_OFFLOAD_SHIM_BYPASS=1</code> to run the real tool untouched.
         </p>
 
         <h2>Launchd</h2>
@@ -93,18 +100,58 @@ macos-offload uninstall-launchd [--root PATH] [--home PATH] [--scope user|system
         </p>
 
         <h2>APFS mount manager</h2>
-        <pre><code>macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--unload] [--on-reboot] [--dry-run] [--verbose]
+        <pre><code>macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
 macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
-macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]</code></pre>
+macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
+macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
+macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
+macos-offload eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
+macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
+macos-offload mounts compact [--only LIST] [--root PATH] [--home PATH] [--dry-run]
+macos-offload mounts flush [--root PATH] [--home PATH]
+macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
+macos-offload components [--home PATH] [--json]</code></pre>
+        <p>
+          <code>eject --sleep</code> requests sleep only after verified disk ejection. Use <code>--dry-run</code> to preview it. <code>mounts status</code> includes the last sleep and wake results.
+          <code>components</code> lists what can be moved, what is installed, and what happens to each component while the disk is unplugged.
+          Install and repair require a choice when local data exists. Use <code>--migrate</code> to copy files into empty images or <code>--backup-only</code> to keep them only in the backup. Both verify and retain the backup. See <a href="operations.html">restore, recovery and eject</a>.
+        </p>
+        <p>
+          A first <code>mounts install</code> selects the default profile. <code>--only</code> and <code>--except</code> take component names separated by commas. On an existing install, <code>mounts install</code> and <code>mounts repair</code> add what you name and never remove anything.
+          On an existing install, <code>--except</code> alone adds nothing. Use <code>--profile default --except LIST</code> to add the rest of the profile.
+          <code>mounts uninstall --only LIST</code> removes the named components. <code>mounts uninstall --except LIST</code> keeps those components and removes the others. Both leave the data in the images.
+          Use <code>mounts uninstall --scope user --unload</code> to remove the whole user install and its saved list.
+        </p>
+        <p>
+          <code>mounts compact</code> reclaims space in detached, writable sparsebundles. Use <code>--only</code> to select installed images and <code>--dry-run</code> to check them without making changes. No image is ejected.
+          <code>mounts flush</code> writes pending data in every mounted image to the external disk now. The agent does the same every 5 seconds.
+          <code>mounts reserve</code> shows the free space of the external disk. <code>--release</code> deletes the reserve file to get room back on a full disk, and <code>--restore</code> creates it again.
+        </p>
+
+        <h2>Tool storage</h2>
+        <pre><code>macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]</code></pre>
+        <p>Use <code>components</code> to list the IDs and macOS requirements. The JSON fields <code>minimumMacOS</code> and <code>supported</code> describe the OS version check. Select <code>homebrew</code> or <code>npm</code> to install launchers for brew or npm and npx in <code>~/.local/bin</code>. This directory must precede the tools on PATH. With the disk absent, brew falls back to its normal cache. npm and npx stop. The launchers leave user configuration files alone.</p>
+        <p>For other commands, use <code>tools run</code> to set storage for the child process. For example, <code>macos-offload tools run go -- go env GOCACHE</code> prints the chosen build cache. A missing store blocks the command. Use <code>adopt</code> for an existing directory under the root. Import and export verify copies and preserve originals. Export first if you need a local copy before uninstall.</p>
+        <p>Use each VM product to move its own disks. Stop virtual machines before adopting their directories or ejecting. A managed Docker Desktop or OrbStack launch checks the configured path and disk file. Direct GUI launches bypass these checks.</p>
 
         <h2>xcodes compatibility</h2>
-        <pre><code>macos-offload xcodes install-profile [--root PATH] [--home PATH] [--load] [--dry-run] [--verbose]
+        <pre><code>macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
+macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]
+macos-offload xcodes run Xcode.app [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+macos-offload xcodes runtime-download VERSION [--root PATH] [--home PATH] [--dry-run]
+macos-offload xcodes runtime-import PATH [--root PATH] [--home PATH] [--dry-run]
+macos-offload xcodes uninstall-profile [--root PATH] [--home PATH] [--dry-run]
+macos-offload xcodes install-profile [--shell] [--app] [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
 macos-offload xcodes doctor [--root PATH] [--home PATH] [--require-xcodes] [--strict] [--json]
 macos-offload xcodes env install [--root PATH] [--home PATH] [--directory PATH] [--dry-run] [--verbose]</code></pre>
         <p>
-          <code>xcodes install-profile</code> prepares APFS-backed Apple paths for xcodes and standard Xcode tools. It does not require command shims.
+          <code>xcodes install-profile</code> prepares APFS-backed Apple paths for xcodes and standard Xcode tools. The agent refreshes the install directory at login. Use <code>--shell</code> for a removable .zshrc block or <code>--app</code> for Xcodes.app preferences while the app is closed. Use <code>xcodes uninstall-profile</code> to restore previous settings. Adoption keeps the original unless you explicitly confirm moving it to Trash.
+        </p>
+        <p>
+          A plain repeat install keeps the saved components. An explicit <code>--profile yolo</code> adds missing components including <code>xcode-apps</code> and <code>runtimes</code>. Import a trusted unpacked .simruntime into the writable mount. To use one read-only Apple DMG instead, import the DMG first and request <code>--profile yolo --only runtime-image</code>. The simulator commands and shims supply the custom profiles path. The system runtime folder stays internal. Repeating yolo keeps the chosen runtime variant.
         </p>
 
         <h2>Simulator helpers</h2>
@@ -115,8 +162,8 @@ macos-offload sim reset --name NAME --device-type TYPE --runtime RUNTIME [--boot
 macos-offload sim verify (--name NAME | --udid UDID) [--boot-timeout SECONDS] [--screenshot PATH]
 macos-offload sim open (--name NAME | --udid UDID) [--boot-timeout SECONDS]</code></pre>
         <p>
-          <code>sim recreate</code> deletes an existing simulator with the same name, creates a fresh one, and can boot it. First boot can be slow on recent iOS runtimes, so the boot timeout is intentionally long.
-          <code>sim reset --verify</code> recreates a named simulator, boots it, waits for bootstatus, runs a command inside it, and writes a screenshot.
+          <code>sim recreate</code> and <code>sim reset</code> reject ambiguous names. They create a replacement and finish any requested checks before deleting the original by UDID.
+          <code>sim reset --verify</code> boots the replacement, waits for bootstatus, runs a command inside it and captures a screenshot. If a check fails, inspect both devices with <code>sim devices --all</code>.
           <code>sim verify</code> performs the same usability proof for an existing simulator by name or UDID.
           <code>sim open</code> is idempotent: a simulator that is already booted is treated as ready, then Simulator is opened for that device.
         </p>

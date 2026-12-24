@@ -1,0 +1,612 @@
+import Foundation
+import Testing
+@testable import MacOSOffloadCore
+
+// MARK: - a failed mount check is an error, never "not mounted"
+
+@Test func installStopsWhenTheMountTableCannotBeRead() throws {
+    let (config, _) = try engineFixture()
+    let runner = EngineRunner { executable, _ in
+        executable == "/sbin/mount" ? ProcessResult(exitCode: 1, stdout: "", stderr: "mount: boom") : nil
+    }
+
+    let error = #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner).install(
+            config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false
+        )
+    }
+    try? engineUnlock(config)
+    #expect(error?.message.contains("mount table") == true)
+    #expect(!runner.commands.contains { $0.contains("attach") })
+    #expect(!FileManager.default.fileExists(atPath: config.mountUserLaunchAgentPath))
+}
+
+@Test func installStopsWhenAttachedImagesCannotBeListed() throws {
+    let (config, _) = try engineFixture()
+    let runner = EngineRunner { executable, arguments in
+        executable == "/usr/bin/hdiutil" && arguments == ["info"]
+            ? ProcessResult(exitCode: 1, stdout: "", stderr: "hdiutil: boom") : nil
+    }
+
+    let error = #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner).install(
+            config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: true
+        )
+    }
+    #expect(error?.message.contains("attached disk images") == true)
+}
+
+@Test func uninstallStopsInsteadOfReportingNotMountedWhenTheMountTableCannotBeRead() throws {
+    let (config, _) = try engineFixture()
+    let runner = EngineRunner { executable, _ in
+        executable == "/sbin/mount" ? ProcessResult(exitCode: 1, stdout: "", stderr: "mount: boom") : nil
+    }
+
+    #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner).uninstall(config: config, scope: .user, unload: false, dryRun: true)
+    }
+}
+
+@Test func statusReportsAnUnreadableMountTableAsAFailureWithItsReason() throws {
+    let (config, _) = try engineFixture()
+    let runner = EngineRunner { executable, _ in
+        executable == "/sbin/mount" ? ProcessResult(exitCode: 1, stdout: "", stderr: "mount: boom") : nil
+    }
+
+    let report = MountActions(runner: runner).status(config: config, scope: .user)
+
+    #expect(!report.passed)
+    #expect(report.checks.contains { $0.status == .fail && ($0.detail?.contains("mount table") ?? false) })
+}
+
+// MARK: - diskutil image replaces hdiutil
+
+@Test func installCreatesAndAttachesWithDiskutilImage() throws {
+    let root = try engineTemporaryDirectory()
+    let home = try engineTemporaryDirectory()
+    let config = StorageConfig(root: root, home: home)
+
+    let actions = try MountActions(runner: EngineRunner()).install(
+        config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: true
+    )
+
+    #expect(actions.contains {
+        $0 == "/usr/sbin/diskutil image attach --mountPoint \(config.deviceMount) --nobrowse --mountOptions owners \(config.deviceStoreImage)"
+    })
+    #expect(actions.contains {
+        $0.hasPrefix("/usr/sbin/diskutil image create blank --format UDSB --size 900g --fs None") && $0.hasSuffix(config.deviceStoreImage)
+    })
+    #expect(actions.contains { $0.contains("newfs_apfs") && $0.contains("-v XcodeSimulatorDevices") })
+    #expect(!actions.contains { $0.contains("hdiutil") })
+}
+
+@Test func diskutilImageWithoutFilesystemOptionUsesLegacyBackendBeforeCreatingAnything() throws {
+    let runner = EngineRunner { executable, args in
+        if executable == "/usr/sbin/diskutil", args == ["image", "create", "blank", "--help"] {
+            return legacyDiskImageHelp
+        }
+        return nil
+    }
+    let tool = DiskImageTool(runner: runner)
+    let image = try engineTemporaryDirectory() + "/Test.sparsebundle"
+    let plan = tool.createPlan(imagePath: image, size: "1g", volumeName: "Test")
+    let expected = "/usr/bin/hdiutil create -size 1g -type SPARSEBUNDLE -fs APFS -volname Test " + image.shellQuoted
+    #expect(plan == [expected])
+    #expect(tool.attachCommand(imagePath: image, mountPoint: "/tmp/example").first == "/usr/bin/hdiutil")
+    try tool.create(imagePath: image, size: "1g", volumeName: "Test")
+    #expect(runner.commands == ["/usr/sbin/diskutil image create blank --help", expected])
+}
+
+@Test func installFallsBackToHdiutilWhereDiskutilImageDoesNotExist() throws {
+    let root = try engineTemporaryDirectory()
+    let home = try engineTemporaryDirectory()
+    let config = StorageConfig(root: root, home: home)
+    let runner = EngineRunner { executable, arguments in
+        executable == "/usr/sbin/diskutil" && arguments.first == "image"
+            ? ProcessResult(exitCode: 1, stdout: "", stderr: "did not recognize verb") : nil
+    }
+
+    let actions = try MountActions(runner: runner).install(
+        config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: true
+    )
+
+    #expect(actions.contains { $0.hasPrefix("/usr/bin/hdiutil create") && $0.contains("-type SPARSEBUNDLE") })
+    #expect(actions.contains { $0.hasPrefix("/usr/bin/hdiutil attach \(config.deviceStoreImage) -mountpoint \(config.deviceMount)") })
+}
+
+// MARK: - stale attachments
+
+@Test func staleAttachmentOfAnExistingImageIsEjectedWithoutForceBeforeAttach() throws {
+    // Not mounted is no proof of a leftover: someone may be repairing the image. No force.
+    let (config, _) = try engineFixture()
+    let info = """
+    image-path      : \(config.deviceStoreImage)
+    /dev/disk12\tGUID_partition_scheme\t
+    /dev/disk13s1\t41504653-0000-11AA-AA11-00306543ECAC\t
+    """
+    let runner = EngineRunner { executable, arguments in
+        executable == "/usr/bin/hdiutil" && arguments == ["info"] ? ProcessResult(exitCode: 0, stdout: info, stderr: "") : nil
+    }
+
+    let actions = try MountActions(runner: runner).repair(
+        config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: true
+    )
+
+    let eject = try #require(actions.firstIndex(of: "/usr/sbin/diskutil eject /dev/disk12"))
+    let attach = try #require(actions.firstIndex { $0.contains("image attach") && $0.contains(config.deviceStoreImage) })
+    #expect(eject < attach)
+    #expect(!actions.contains { $0.contains("eject force") })
+}
+
+@Test func attachmentMountedSomewhereElseIsEjectedWithoutForce() throws {
+    let (config, _) = try engineFixture()
+    let info = """
+    image-path      : \(config.deviceStoreImage)
+    /dev/disk12\tGUID_partition_scheme\t
+    /dev/disk13s1\t41504653-0000-11AA-AA11-00306543ECAC\t/Volumes/XcodeSimulatorDevices
+    """
+    let runner = EngineRunner { executable, arguments in
+        executable == "/usr/bin/hdiutil" && arguments == ["info"] ? ProcessResult(exitCode: 0, stdout: info, stderr: "") : nil
+    }
+
+    let actions = try MountActions(runner: runner).repair(
+        config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: true
+    )
+
+    #expect(actions.contains("/usr/sbin/diskutil eject /dev/disk12"))
+    #expect(!actions.contains("/usr/sbin/diskutil eject force /dev/disk12"))
+}
+
+// MARK: - locked bare mount folders
+
+@Test func bareMountFolderIsLockedBeforeTheImageIsAttached() throws {
+    let (config, _) = try engineFixture()
+
+    // The fake runner never really mounts, so reconcile fails at verification. The folder
+    // must already be read-only by then: that is the state an unplugged disk leaves behind.
+    let modesAtAttach = LockedBox<[Int]>([])
+    let runner = EngineRunner { executable, arguments in
+        if executable == "/usr/sbin/diskutil", arguments.prefix(2) == ["image", "attach"], let index = arguments.firstIndex(of: "--mountPoint") {
+            modesAtAttach.update { $0.append((try? enginePermissions(arguments[index + 1])) ?? -1) }
+        }
+        return nil
+    }
+    #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner).reconcile(config: config, dryRun: false)
+    }
+
+    #expect(modesAtAttach.value == [0o555, 0o555, 0o555])
+    for mount in ManagedMounts.classic(config: config) {
+        #expect(try enginePermissions(mount.mountPoint) == 0o555, "\(mount.id)")
+        #expect(!FileManager.default.createFile(atPath: "\(mount.mountPoint)/stray", contents: Data()), "\(mount.id)")
+    }
+    try engineUnlock(config)
+}
+
+@Test func uninstallMakesTheBareMountFoldersWritableAgain() throws {
+    let (config, _) = try engineFixture()
+    #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: EngineRunner()).reconcile(config: config, dryRun: false)
+    }
+
+    _ = try MountActions(runner: EngineRunner()).uninstall(config: config, scope: .user, unload: false, dryRun: false)
+
+    for mount in ManagedMounts.classic(config: config) {
+        #expect(try enginePermissions(mount.mountPoint) == 0o755, "\(mount.id)")
+    }
+}
+
+// MARK: - volume identity
+
+@Test func rootInASubfolderTakesItsUUIDFromTheVolumeThatHoldsIt() throws {
+    let (config, _) = try engineFixture()
+    let runner = EngineRunner { executable, arguments in
+        guard executable == "/usr/sbin/diskutil", arguments.first == "info", let target = arguments.last else {
+            return nil
+        }
+        // Like the real tool: a plain folder is not a disk, a device node or mount point is.
+        return target == config.root
+            ? ProcessResult(exitCode: 1, stdout: "", stderr: "Could not find disk: \(target)")
+            : ProcessResult(exitCode: 0, stdout: "   Volume UUID:               REAL-UUID\n", stderr: "")
+    }
+
+    #expect(throws: CommandError.self) {   // still fails later: nothing really mounts
+        _ = try MountActions(runner: runner).reconcile(config: config, dryRun: false)
+    }
+    try engineUnlock(config)
+
+    let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default)
+    #expect(saved?.volumeUUID == "REAL-UUID")
+    #expect(saved?.rootPath == config.root)
+}
+
+// MARK: - helpers
+
+func engineFixture() throws -> (StorageConfig, String) {
+    let root = try engineTemporaryDirectory()
+    let home = try engineTemporaryDirectory()
+    let config = StorageConfig(root: root, home: home)
+    for mount in ManagedMounts.user(config: config) {
+        try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: mount.mountPoint, withIntermediateDirectories: true)
+    }
+    return (config, home)
+}
+
+func engineTemporaryDirectory() throws -> String {
+    let path = "\(NSTemporaryDirectory())macos-offload-engine-\(UUID().uuidString)"
+    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    return URL(fileURLWithPath: path).standardizedFileURL.path
+}
+
+func enginePermissions(_ path: String) throws -> Int {
+    let attributes = try FileManager.default.attributesOfItem(atPath: path)
+    return (attributes[.posixPermissions] as? NSNumber)?.intValue ?? -1
+}
+
+/// Tests leave temporary folders behind; make them deletable again.
+func engineUnlock(_ config: StorageConfig) throws {
+    for mount in ManagedMounts.classic(config: config) {
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mount.mountPoint)
+    }
+    for mount in ManagedMounts.catalogue(config: config) {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mount.mountPoint)
+    }
+}
+
+// The macOS 15 runner supports the image verb but rejects --fs None.
+let legacyDiskImageHelp = ProcessResult(exitCode: 0, stdout: """
+    Usage: diskutil image create blank [--encrypt] [--verbose] [--stdinpassphrase] [--plist] [--format <format>] --size <size> [--volumeName <volumeName>] <image-path>
+    """, stderr: "")
+
+func modernDiskImageHelp(_ executable: String, _ arguments: [String]) -> ProcessResult? {
+    guard executable == "/usr/sbin/diskutil", arguments == ["image", "create", "blank", "--help"] else { return nil }
+    return ProcessResult(exitCode: 0, stdout: "USAGE: diskutil image create blank [--fs <fs>] <image-path>", stderr: "")
+}
+
+final class EngineRunner: CommandRunning, @unchecked Sendable {
+    typealias Handler = @Sendable (String, [String]) -> ProcessResult?
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    private let handler: Handler
+
+    init(handler: @escaping Handler = { _, _ in nil }) {
+        self.handler = handler
+    }
+
+    var commands: [String] {
+        lock.withLock { recorded }
+    }
+
+    func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
+        lock.withLock { recorded.append(([executable] + arguments).joined(separator: " ")) }
+        if let result = handler(executable, arguments) ?? modernDiskImageHelp(executable, arguments) { return result }
+        if executable == "/bin/ps" {
+            return ProcessResult(exitCode: 0, stdout: "\(getuid()) 111 /bin/test\n", stderr: "")
+        }
+        let missingAgent = executable == "/bin/launchctl" && arguments.first == "print"
+        return ProcessResult(exitCode: missingAgent ? 113 : 0, stdout: "", stderr: "")
+    }
+}
+
+// MARK: - the disk is gone
+
+@Test func attachmentsAreForceEjectedWhenTheDiskIsGone() throws {
+    let home = try engineTemporaryDirectory()
+    let config = StorageConfig(root: "/Volumes/macos-offload-test-gone-\(UUID().uuidString)", home: home)
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk13s1", mountPoint: config.deviceMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: config.deviceStoreImage, devices: ["/dev/disk12", "/dev/disk13s1"], mountPoints: [config.deviceMount])]
+    )
+    let runner = EngineRunner()
+    let actions = MountActions(runner: runner, state: state, probe: StaticMountProbe(dead: [config.deviceMount]))
+
+    let error = #expect(throws: CommandError.self) {
+        _ = try actions.reconcile(config: config, dryRun: false)
+    }
+
+    #expect(error?.message.contains("not available") == true)
+    #expect(runner.commands.contains("/usr/sbin/diskutil eject force /dev/disk12"))
+    #expect(actions.status(config: config, scope: .user).lifecycle?.state == .waitingForVolume)
+}
+
+@Test func deadAttachmentFromAnotherPathIsReleasedWhenTheDiskIsGone() throws {
+    // The volume was mounted under another name when it was pulled, so the dead attachment
+    // carries a path this configuration has never seen.
+    let home = try engineTemporaryDirectory()
+    let config = StorageConfig(root: "/Volumes/macos-offload-test-gone-\(UUID().uuidString)", home: home)
+    let elsewhere = "/Volumes/macos-offload-test-other-\(UUID().uuidString)/Xcode/XcodeDefaults/DerivedData.sparsebundle"
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk21s1", mountPoint: config.mountDerivedDataMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [
+            DiskImageAttachment(imagePath: elsewhere, devices: ["/dev/disk20", "/dev/disk21s1"], mountPoints: [config.mountDerivedDataMount]),
+            DiskImageAttachment(imagePath: "/Volumes/unrelated-\(UUID().uuidString)/Photos.sparsebundle", devices: ["/dev/disk30"], mountPoints: [])
+        ]
+    )
+    let runner = EngineRunner()
+
+    #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner, state: state, probe: StaticMountProbe(dead: [config.mountDerivedDataMount]))
+            .reconcile(config: config, dryRun: false)
+    }
+
+    #expect(runner.commands.contains("/usr/sbin/diskutil eject force /dev/disk20"))
+    #expect(!runner.commands.contains { $0.contains("/dev/disk30") })
+}
+
+@Test func deadMountOnAManagedFolderIsReleasedBeforeAttachInsteadOfBlockingForever() throws {
+    let (config, _) = try engineFixture()
+    let dead = "/Volumes/macos-offload-test-other-\(UUID().uuidString)/Xcode/CoreSimulator/DeviceSet.sparsebundle"
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk21s1", mountPoint: config.deviceMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: dead, devices: ["/dev/disk20", "/dev/disk21s1"], mountPoints: [config.deviceMount])]
+    )
+
+    let runner = EngineRunner()
+
+    #expect(throws: CommandError.self) {   // the fake runner mounts nothing, so verification fails
+        _ = try MountActions(runner: runner, state: state, probe: StaticMountProbe(dead: [config.deviceMount]))
+            .reconcile(config: config, dryRun: false)
+    }
+    try engineUnlock(config)
+
+    let eject = try #require(runner.commands.firstIndex(of: "/usr/sbin/diskutil eject force /dev/disk20"))
+    let attach = try #require(runner.commands.firstIndex { $0.contains("image attach") && $0.contains(config.deviceStoreImage) })
+    #expect(eject < attach)
+}
+
+@Test func liveMountFromAnotherBackendStillBlocksAndIsNeverEjected() throws {
+    let (config, _) = try engineFixture()
+    let other = try engineTemporaryDirectory() + "/Other.sparsebundle"
+    try FileManager.default.createDirectory(atPath: other, withIntermediateDirectories: true)
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk21s1", mountPoint: config.deviceMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: other, devices: ["/dev/disk20", "/dev/disk21s1"], mountPoints: [config.deviceMount])]
+    )
+    let runner = EngineRunner()
+
+    let error = #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner, state: state).reconcile(config: config, dryRun: false)
+    }
+
+    #expect(error?.message.contains("different backend") == true)
+    #expect(!runner.commands.contains { $0.contains("eject") })
+    try engineUnlock(config)
+}
+
+struct FakeMountState: MountStateReading {
+    let mountEntries: [MountEntry]
+    let imageAttachments: [DiskImageAttachment]
+
+    init(mounts: [MountEntry] = [], attachments: [DiskImageAttachment] = []) {
+        mountEntries = mounts
+        imageAttachments = attachments
+    }
+
+    func mounts() throws -> [MountEntry] { mountEntries }
+    func attachments() throws -> [DiskImageAttachment] { imageAttachments }
+}
+
+final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+
+    init(_ value: Value) {
+        stored = value
+    }
+
+    var value: Value { lock.withLock { stored } }
+
+    func update(_ change: (inout Value) -> Void) {
+        lock.withLock { change(&stored) }
+    }
+}
+
+// MARK: - a missing image file is not proof that a mount is dead
+
+@Test func aLiveMountWhoseImagePathIsGoneIsNeverEjected() throws {
+    // The volume was renamed while its images were mounted: the recorded path is gone, the
+    // mount is alive and in use.
+    let (config, _) = try engineFixture()
+    let renamed = "/Volumes/macos-offload-test-old-\(UUID().uuidString)/Xcode/CoreSimulator/DeviceSet.sparsebundle"
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk21s1", mountPoint: config.deviceMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: renamed, devices: ["/dev/disk20", "/dev/disk21s1"], mountPoints: [config.deviceMount])]
+    )
+    let runner = EngineRunner()
+
+    let error = #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner, state: state, probe: StaticMountProbe()).reconcile(config: config, dryRun: false)
+    }
+    try? engineUnlock(config)
+
+    #expect(error?.exitCode == 78)
+    #expect(error?.message.contains("different backend") == true)
+    #expect(error?.message.contains("renamed") == true)
+    #expect(!runner.commands.contains { $0.contains("eject") })
+}
+
+@Test func aLiveMountSurvivesWhenTheRootCannotBeFound() throws {
+    let home = try engineTemporaryDirectory()
+    let config = StorageConfig(root: "/Volumes/macos-offload-test-gone-\(UUID().uuidString)", home: home)
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk13s1", mountPoint: config.deviceMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: config.deviceStoreImage, devices: ["/dev/disk12", "/dev/disk13s1"], mountPoints: [config.deviceMount])]
+    )
+    let runner = EngineRunner()
+
+    #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner, state: state, probe: StaticMountProbe()).reconcile(config: config, dryRun: false)
+    }
+
+    #expect(!runner.commands.contains { $0.contains("eject") })
+}
+
+@Test func whenTheDiskIsGoneOnlyThisInstallsLeftoversAreTouched() throws {
+    let home = try engineTemporaryDirectory()
+    let config = StorageConfig(root: "/Volumes/macos-offload-test-gone-\(UUID().uuidString)", home: home)
+    let foreignSameSuffix = "/Volumes/macos-offload-test-other-\(UUID().uuidString)/Xcode/XcodeDefaults/DerivedData.sparsebundle"
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk41s1", mountPoint: "/Volumes/SomewhereElse", fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [
+            // Same path ending, mounted somewhere unrelated: not ours to touch.
+            DiskImageAttachment(imagePath: foreignSameSuffix, devices: ["/dev/disk40", "/dev/disk41s1"], mountPoints: ["/Volumes/SomewhereElse"]),
+            // Our image, attached but not mounted: a leftover. Plain eject, never force.
+            DiskImageAttachment(imagePath: config.mountArchivesImage, devices: ["/dev/disk50"], mountPoints: [])
+        ]
+    )
+    let runner = EngineRunner()
+
+    #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner, state: state, probe: StaticMountProbe(dead: ["/Volumes/SomewhereElse"]))
+            .reconcile(config: config, dryRun: false)
+    }
+
+    #expect(runner.commands.contains("/usr/sbin/diskutil eject /dev/disk50"))
+    #expect(!runner.commands.contains { $0.contains("/dev/disk40") })
+    #expect(!runner.commands.contains { $0.contains("eject force") })
+}
+
+@Test func aDeadMountOfTheConfiguredImageIsReplacedAfterAQuickReplug() throws {
+    // Pulled and back at the same path before the agent noticed: the old attachment is listed
+    // with the right image path, but it is dead.
+    let (config, _) = try engineFixture()
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk13s1", mountPoint: config.deviceMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: config.deviceStoreImage, devices: ["/dev/disk12", "/dev/disk13s1"], mountPoints: [config.deviceMount])]
+    )
+    let runner = EngineRunner()
+
+    _ = try? MountActions(runner: runner, state: state, probe: StaticMountProbe(dead: [config.deviceMount]))
+        .reconcile(config: config, dryRun: false)
+    try? engineUnlock(config)
+
+    let eject = try #require(runner.commands.firstIndex(of: "/usr/sbin/diskutil eject force /dev/disk12"))
+    let attach = try #require(runner.commands.firstIndex { $0.contains("image attach") && $0.contains(config.deviceStoreImage) })
+    #expect(eject < attach)
+}
+
+@Test func aDryRunNeverProbesOrEjects() throws {
+    let (config, _) = try engineFixture()
+    let gone = "/Volumes/macos-offload-test-old-\(UUID().uuidString)/Xcode/CoreSimulator/DeviceSet.sparsebundle"
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk21s1", mountPoint: config.deviceMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: gone, devices: ["/dev/disk20", "/dev/disk21s1"], mountPoints: [config.deviceMount])]
+    )
+    struct ExplodingProbe: MountProbing {
+        func isDead(mountPoint: String) -> Bool {
+            Issue.record("a dry run must not probe \(mountPoint)")
+            return true
+        }
+    }
+    let runner = EngineRunner()
+
+    #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner, state: state, probe: ExplodingProbe()).repair(
+            config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: true
+        )
+    }
+    #expect(!runner.commands.contains { $0.contains("eject") })
+}
+
+@Test func theProbeCallsALiveFolderAliveAndOnlyDeviceErrorsDead() throws {
+    let folder = try engineTemporaryDirectory()
+    #expect(!SystemMountProbe().isDead(mountPoint: folder))
+    #expect(!SystemMountProbe().isDead(mountPoint: "\(folder)/missing"))   // unknown is alive
+    #expect(SystemMountProbe.meansDead(ENXIO) && SystemMountProbe.meansDead(EIO) && SystemMountProbe.meansDead(ENODEV))
+    #expect(!SystemMountProbe.meansDead(ENOENT) && !SystemMountProbe.meansDead(EACCES) && !SystemMountProbe.meansDead(EPERM))
+}
+
+// MARK: - folders locked when the disk goes away, unlocked by uninstall
+
+@Test func emptyBareFoldersAreLockedWhenTheDiskIsFoundGone() throws {
+    // An install made by 0.3.3 has writable folders under its mounts.
+    let home = try engineTemporaryDirectory()
+    let config = StorageConfig(root: "/Volumes/macos-offload-test-gone-\(UUID().uuidString)", home: home)
+    for mount in ManagedMounts.classic(config: config) {
+        try FileManager.default.createDirectory(atPath: mount.mountPoint, withIntermediateDirectories: true)
+    }
+    try "mine".write(toFile: "\(config.mountArchivesMount)/keep.txt", atomically: true, encoding: .utf8)
+
+    #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: EngineRunner(), state: FakeMountState()).reconcile(config: config, dryRun: false)
+    }
+
+    #expect(try enginePermissions(config.deviceMount) == 0o555)
+    #expect(try enginePermissions(config.mountDerivedDataMount) == 0o555)
+    // A folder with data in it is left exactly as it is.
+    #expect(try enginePermissions(config.mountArchivesMount) == 0o755)
+    #expect(FileManager.default.fileExists(atPath: "\(config.mountArchivesMount)/keep.txt"))
+    try engineUnlock(config)
+}
+
+@Test func uninstallGoesOnAfterOneFailedUnmountAndUnlocksTheRest() throws {
+    let (config, _) = try engineFixture()
+    for mount in ManagedMounts.classic(config: config) {
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: mount.mountPoint)
+    }
+    // Devices is mounted and its eject fails (busy). The other two are bare and locked.
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk13s1", mountPoint: config.deviceMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: config.deviceStoreImage, devices: ["/dev/disk12", "/dev/disk13s1"], mountPoints: [config.deviceMount])]
+    )
+    let runner = EngineRunner { executable, arguments in
+        executable == "/usr/sbin/diskutil" && arguments.first == "eject"
+            ? ProcessResult(exitCode: 1, stdout: "", stderr: "Volume failed to eject: in use") : nil
+    }
+
+    let error = #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner, state: state).uninstall(config: config, scope: .user, unload: false, dryRun: false)
+    }
+
+    #expect(error?.message.contains("in use") == true)
+    #expect(try enginePermissions(config.mountDerivedDataMount) == 0o755)
+    #expect(try enginePermissions(config.mountArchivesMount) == 0o755)
+    try engineUnlock(config)
+}
+
+// MARK: - the reserve never blocks an install
+
+@Test func aFailingReserveIsANoteNotAFailedInstall() throws {
+    let (config, _) = try engineFixture()
+    let state = FakeMountState(
+        mounts: ManagedMounts.user(config: config).map {
+            MountEntry(device: "/dev/disk9s1", mountPoint: $0.mountPoint, fileSystem: "apfs", ownersIgnored: false)
+        },
+        attachments: ManagedMounts.user(config: config).map {
+            DiskImageAttachment(imagePath: $0.imagePath, devices: ["/dev/disk9"], mountPoints: [$0.mountPoint])
+        }
+    )
+    let reserve = SpaceReserve(freeBytes: { _ in throw CommandError("cannot read free space: boom", exitCode: 74) })
+    let actions = MountActions(runner: EngineRunner(), state: state, reserve: reserve)
+
+    let result = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false)
+
+    #expect(result.contains { $0.hasPrefix("skipped the free-space reserve") && $0.contains("boom") })
+    #expect(FileManager.default.fileExists(atPath: config.mountUserLaunchAgentPath))
+    #expect(actions.status(config: config, scope: .user).lifecycle?.state == .ready)
+}
+
+@Test func phaseSixStopsZombieInProvenDeadSetBeforeReleasingIt() throws {
+    let (config, _) = try engineFixture()
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk13s1", mountPoint: config.deviceMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: config.deviceStoreImage, devices: ["/dev/disk12", "/dev/disk13s1"], mountPoints: [config.deviceMount])]
+    )
+    let shutdown = LockedBox(false)
+    let runner = EngineRunner { exe, args in
+        if exe == "/usr/bin/xcrun" {
+            if args.contains("shutdown") { shutdown.update { $0 = true } }
+            let state = shutdown.value ? "Shutdown" : "Booted"
+            return ProcessResult(exitCode: 0, stdout: #"{"devices":{"ios":[{"udid":"A","state":"\#(state)"}]}}"#, stderr: "")
+        }
+        return nil
+    }
+    let actions = MountActions(runner: runner, state: state, probe: StaticMountProbe(dead: [config.deviceMount]))
+    _ = try? actions.reconcile(config: config, dryRun: false)
+    let stop = try #require(runner.commands.firstIndex(of: "/usr/bin/xcrun simctl --set \(config.deviceMount) shutdown A"))
+    let eject = try #require(runner.commands.firstIndex(of: "/usr/sbin/diskutil eject force /dev/disk12"))
+    #expect(stop < eject)
+    #expect(runner.commands[(stop + 1)..<eject].contains("/usr/bin/xcrun simctl --set \(config.deviceMount) list devices -j"))
+    #expect(!runner.commands.contains { $0.contains("delete") || $0.contains("shutdown all") })
+}

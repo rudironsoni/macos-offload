@@ -32,6 +32,10 @@ jobs:
         timeout-minutes: 5
         run: swift test
 
+      - name: Verify user mounts on a disposable APFS image
+        timeout-minutes: 10
+        run: bash scripts/verify-user-image.sh
+
       - name: Guard against machine-specific defaults
         run: make check-no-machine-defaults
 

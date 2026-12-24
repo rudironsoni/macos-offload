@@ -56,25 +56,66 @@
           <li>Run <code>doctor --strict</code>.</li>
         </ol>
         <pre><code>export MACOS_OFFLOAD_ROOT="/Volumes/YourExternalVolume"
-macos-offload repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --install-shims --dry-run
-macos-offload repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --install-shims --load
+macos-offload repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --migrate --install-shims --dry-run
+macos-offload repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --migrate --install-shims --load
 sudo macos-offload mounts uninstall --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope system --unload --on-reboot
 macos-offload doctor --root "$MACOS_OFFLOAD_ROOT" --require-shims --strict</code></pre>
 
         <h2>Enable APFS mount mode</h2>
-        <pre><code>macos-offload mounts install --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --dry-run
-macos-offload mounts install --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --load
+        <pre><code>macos-offload mounts install --migrate --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --dry-run
+macos-offload mounts install --migrate --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --load
 macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope all</code></pre>
         <p>
           Normal output is intentionally short. Add <code>--verbose</code> to install, repair, uninstall, or status commands when you need the raw command list or every individual mount check.
         </p>
+
+        <h2>Unplug the external disk</h2>
+        <p>
+          Use <code>macos-offload eject</code> before unplugging. The tool is also built for a disk that disappears without warning.
+        </p>
+        <ul>
+          <li>While no image is mounted, each empty managed folder is read-only. A build that runs without the disk fails with a permission error and writes nothing to the internal disk.</li>
+          <li>The agent writes pending data in every mounted image to the disk every 5 seconds. Writes from the last seconds before an unplug can be lost.</li>
+          <li>When the disk goes away, the agent releases the image attachments it left behind. It uses force only on a mount that is proven dead. When the disk returns, it mounts the images again.</li>
+          <li>The disk is found by its volume UUID, so it may return under another name.</li>
+        </ul>
+        <pre><code>macos-offload mounts flush --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"</code></pre>
+
+        <h2>Sleep and wake</h2>
+        <p>The agent allows up to ten seconds for sleep preparation. It flushes managed images and the SSD, tries ordinary detaches for idle images, checks the attachments and flushes the SSD again. Busy images may remain attached. A stalled sync may outlast the deadline. Sleep alone never means the disk is safe to unplug.</p>
+        <p>On completed wake the agent waits half a second, finds the saved volume UUID, checks surviving images and reattaches missing ones. It verifies APFS, ownership, backing images and responsiveness before reporting ready. A delayed volume gets retries after 1, 2, 4, 8, 15 and 30 seconds. Reconnect or unlock the SSD in macOS. Disk events trigger another check. Apps and simulators stay closed if you stopped them.</p>
+        <p>Check <code>mounts status</code> for current readiness and the last sleep and wake. An incomplete result means the agent could not confirm a step before a timeout or interruption. A different disk at the configured path blocks recovery.</p>
+        <p>If a runtime disappears and returns, the agent waits for the managed simulator set to become idle and remounts its image. A failed runtime query does not count as a disappearance. The agent checks disk events and polls every 30 seconds.</p>
+
+        <h2>Recover from a full external disk</h2>
+        <p>
+          When the disk has no room left, macOS ejects the image that is being written. <code>mounts status</code> warns below 5 GB free and fails below 1 GB.
+          The install keeps a 2 GB reserve file on the disk for this case.
+        </p>
+        <pre><code>macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --release
+macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user
+macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore</code></pre>
+        <p>
+          Delete what you do not need between the repair and the restore.
+        </p>
+
+        <h2>Maintain storage</h2>
+        <p>Unlock an encrypted SSD in Finder or Disk Utility. The agent waits for the configured volume UUID and never needs your password.</p>
+        <p>For a detached image, keep the SSD connected and preview compaction. Omit <code>--dry-run</code> to reclaim unused space. If the agent has remounted the image the command stops. It never detaches a busy image.</p>
+        <pre><code>macos-offload mounts compact --only device-support --dry-run</code></pre>
+        <p>New Homebrew, Go, pip, uv, SwiftPM and Bun caches request backup exclusion and use a <code>.noindex</code> suffix to discourage Spotlight indexing. Existing and adopted directories keep their settings. Check your backup plan for Archives, devices, models, VM disks and UserBackups. No volume-wide settings change.</p>
 
         <h2>Verify in a scratch root</h2>
         <pre><code>macos-offload mounts verify \
   --scratch-root "/Volumes/YourExternalVolume/macos-offload-verify" \
   --mode user</code></pre>
         <p>
-          The command creates disposable sparsebundles, mounts them, checks status, unmounts them, and removes the scratch run directory.
+          The command creates disposable sparsebundles, mounts them, checks status, runs <code>doctor --skip-simctl</code>, unmounts them, and removes the scratch run directory.
+          It keeps that directory, prints its path, and exits non-zero when uninstall fails, when <code>Xcode/UserBackups</code> exists, when the directory changes identity or when a mount or attachment remains.
+        </p>
+        <p>
+          <code>--mode e2e</code> is not disposable. It installs into your real home and uninstalls again, so run it only on a machine with no install, such as a CI runner.
+          It refuses to start when a managed folder in your home contains data, when an install already exists, or when a managed folder is a mount point.
         </p>
 
         <h2>Run Apple tools without shims</h2>
@@ -103,6 +144,31 @@ macos-offload sim reset \
         <p>
           The verification step waits for bootstatus, runs <code>/bin/echo responsive</code> inside the simulator, and captures a screenshot. A listed device is not enough proof by itself.
         </p>
+
+        <h2>Add or remove a component</h2>
+        <pre><code>macos-offload components
+macos-offload mounts install --migrate --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --only device-support
+macos-offload mounts uninstall --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --only device-support</code></pre>
+        <p>
+          Adding keeps everything that is installed. If an addition fails, the tool tries to detach the new mounts, put the original folders back and restore the previous selection. It keeps the backups.
+          A busy mount stays listed. Close the tool using it and check for a recovery journal. Removing a component leaves its data in its image on the disk and unlocks the empty local folder.
+        </p>
+
+        <h2>Return files to the Mac</h2>
+        <p>Shut down simulators and close Xcode and Simulator. Keep the images mounted. Restore checks free space, copies the current image contents to the Mac and verifies them before detaching. It refuses to overwrite a local folder containing data. It leaves the image and all backups on the external disk. Files saved with <code>--backup-only</code> remain separate.</p>
+        <pre><code>macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --only archives --dry-run
+macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --unload --dry-run</code></pre>
+        <p>Choose one preview and remove <code>--dry-run</code> to proceed. A full restore also removes the user installation.</p>
+
+        <h2>Undo an interrupted operation</h2>
+        <p>If automatic rollback fails or an uninstall stops partway through, keep the journal in <code>~/Library/Application Support/macos-offload/mount-operation.json</code>. Close busy tools and reconnect the same volume. Preview the steps below, then repeat without <code>--dry-run</code>. Inspect any retained staging directories and images before retrying.</p>
+        <pre><code>macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>
+
+        <h2>Eject the disk</h2>
+        <p>Save your work. Eject waits for managed simulators to shut down and sends SIGTERM to your tools running from anywhere on this volume. It flushes and detaches the images, then ejects the disk. Leave the disk connected on failure.</p>
+        <p>To request sleep after eject, close Xcode and preview the command below. Remove <code>--dry-run</code> to proceed. Active sessions, builds, tests or device operations can block the request. Sleep is requested only after the external APFS volume and its backing devices have disappeared. If the operation stops, check the disk before retrying. Tools may already have stopped.</p>
+        <pre><code>macos-offload eject --sleep --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>
+        <pre><code>macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>
 
         <h2>Back out user mount mode</h2>
         <pre><code>macos-offload mounts uninstall --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --unload</code></pre>

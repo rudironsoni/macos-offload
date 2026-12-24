@@ -49,29 +49,33 @@ jobs:
       - name: Verify mounts
         env:
           MACOS_OFFLOAD_VERIFY_KEEP_ARTIFACTS: ${{ inputs.keep_artifacts }}
+          VERIFY_MODE: ${{ inputs.mode }}
+          VERIFY_SCRATCH_ROOT: ${{ inputs.scratch_root }}
+          VERIFY_RUNTIME: ${{ inputs.runtime }}
+          VERIFY_DEVICE_TYPE: ${{ inputs.device_type }}
         run: |
           args=(
             ".build/debug/macos-offload"
             "mounts"
             "verify"
             "--scratch-root"
-            "${{ inputs.scratch_root }}"
+            "$VERIFY_SCRATCH_ROOT"
             "--mode"
-            "${{ inputs.mode }}"
+            "$VERIFY_MODE"
           )
-          if [ -n "${{ inputs.runtime }}" ]; then
-            args+=("--runtime" "${{ inputs.runtime }}")
+          if [ -n "$VERIFY_RUNTIME" ]; then
+            args+=("--runtime" "$VERIFY_RUNTIME")
           fi
-          if [ -n "${{ inputs.device_type }}" ]; then
-            args+=("--device-type" "${{ inputs.device_type }}")
+          if [ -n "$VERIFY_DEVICE_TYPE" ]; then
+            args+=("--device-type" "$VERIFY_DEVICE_TYPE")
           fi
-          if [ "${{ inputs.keep_artifacts }}" = "true" ]; then
+          if [ "$MACOS_OFFLOAD_VERIFY_KEEP_ARTIFACTS" = "true" ]; then
             args+=("--keep-artifacts")
           fi
-          if [ "${{ inputs.mode }}" = "system" ]; then
+          if [ "$VERIFY_MODE" = "system" ]; then
             args+=("--allow-system")
           fi
-          if [ "${{ inputs.mode }}" = "e2e" ]; then
+          if [ "$VERIFY_MODE" = "e2e" ]; then
             args+=("--allow-sim-delete")
           fi
           "${args[@]}"

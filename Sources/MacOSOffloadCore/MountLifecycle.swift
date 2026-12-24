@@ -3,6 +3,7 @@ import Foundation
 
 public enum MountLifecycleState: String, Codable, Sendable {
     case waitingForVolume
+    case sleeping
     case reconciling
     case ready
     case blockedWrongVolume
@@ -11,15 +12,65 @@ public enum MountLifecycleState: String, Codable, Sendable {
 }
 
 public struct MountConfiguration: Codable, Equatable, Sendable {
+    /// 1: written by 0.3.3 and earlier, and by later versions until a list of components is
+    /// saved. 2: has `components`. An older tool refuses a file it does not understand.
     public let schemaVersion: Int
     public let rootPath: String
     public let volumeUUID: String
+    /// Where the root sits inside its volume ("" for the volume itself). With the UUID this
+    /// finds the root again when the volume comes back under another name. Nil when the root
+    /// is not below its volume's mount point, and in files written by 0.3.3 and earlier.
+    public let volumeRelativePath: String?
+    /// The installed components. Nil means the three that 0.3.3 always installed.
+    public let components: [String]?
+    /// The profile that was asked for last, for display only.
+    public let profile: String?
+    /// Non-default tool directories, relative to the verified root.
+    var toolDirectories: [String: String]?
 
-    public init(schemaVersion: Int = 1, rootPath: String, volumeUUID: String) {
-        self.schemaVersion = schemaVersion
+    public static let supportedSchemaVersions = 1...2
+
+    public init(
+        schemaVersion: Int? = nil,
+        rootPath: String,
+        volumeUUID: String,
+        volumeRelativePath: String? = nil,
+        components: [String]? = nil,
+        profile: String? = nil,
+        toolDirectories: [String: String]? = nil
+    ) {
+        self.schemaVersion = schemaVersion ?? (components == nil ? 1 : 2)
         self.rootPath = rootPath
         self.volumeUUID = volumeUUID
+        self.volumeRelativePath = volumeRelativePath
+        self.components = components
+        self.profile = profile
+        self.toolDirectories = toolDirectories
     }
+
+    func with(volumeRelativePath: String?) -> MountConfiguration {
+        MountConfiguration(
+            rootPath: rootPath, volumeUUID: volumeUUID, volumeRelativePath: volumeRelativePath,
+            components: components, profile: profile, toolDirectories: toolDirectories
+        )
+    }
+
+    func with(components: [String], profile: String?) -> MountConfiguration {
+        MountConfiguration(
+            rootPath: rootPath, volumeUUID: volumeUUID, volumeRelativePath: volumeRelativePath,
+            components: components, profile: profile ?? self.profile,
+            toolDirectories: toolDirectories?.filter { components.contains($0.key) }
+        )
+    }
+}
+
+public struct SleepReport: Codable, Equatable, Sendable {
+    public let volumeUUID: String
+    public let startedAt: Date
+    public internal(set) var components: [String: String] = [:]
+    public internal(set) var summary = "preparation incomplete, detach unconfirmed"
+    public internal(set) var wake: String?
+    public internal(set) var recoveredAt: Date?
 }
 
 public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
@@ -30,6 +81,8 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     public let mountedIDs: [String]
     public let lastTransitionAt: Date
     public let lastError: String?
+    public internal(set) var lastSleep: SleepReport?
+    public internal(set) var verifiedEjectionAt: Date?
 
     public init(
         schemaVersion: Int = 1,
@@ -55,13 +108,24 @@ enum MountLifecycleFiles {
         config: StorageConfig,
         fileManager: FileManager
     ) throws -> MountConfiguration? {
-        guard fileManager.fileExists(atPath: config.mountConfigurationPath) else {
-            return nil
+        try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
+        let path = config.mountConfigurationPath
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw CommandError("cannot inspect mount configuration: \(path)", exitCode: 78)
         }
-        return try decoder.decode(
-            MountConfiguration.self,
-            from: Data(contentsOf: URL(fileURLWithPath: config.mountConfigurationPath))
-        )
+        guard info.st_mode & S_IFMT == S_IFREG else {
+            throw CommandError("expected a regular mount configuration file: \(path)", exitCode: 78)
+        }
+        let saved: MountConfiguration
+        do {
+            saved = try decoder.decode(MountConfiguration.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        } catch {
+            throw CommandError("cannot read \(path): \(error.localizedDescription)", exitCode: 78)
+        }
+        _ = try Components.installedIDs(saved: saved)
+        return saved
     }
 
     static func write(
@@ -69,6 +133,7 @@ enum MountLifecycleFiles {
         config: StorageConfig,
         fileManager: FileManager
     ) throws {
+        try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
         try fileManager.createDirectory(
             atPath: config.applicationSupportDirectory,
             withIntermediateDirectories: true
@@ -97,6 +162,7 @@ enum MountLifecycleFiles {
         config: StorageConfig,
         fileManager: FileManager
     ) throws {
+        try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
         try fileManager.createDirectory(
             atPath: config.applicationSupportDirectory,
             withIntermediateDirectories: true
@@ -113,11 +179,12 @@ enum MountLifecycleFiles {
         timeoutSeconds: TimeInterval = 60,
         operation: () throws -> T
     ) throws -> T {
+        try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
         try fileManager.createDirectory(
             atPath: config.applicationSupportDirectory,
             withIntermediateDirectories: true
         )
-        let descriptor = open(config.mountLockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        let descriptor = open(config.mountLockPath, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else {
             throw CommandError("cannot open mount lifecycle lock: \(config.mountLockPath)", exitCode: 74)
         }
@@ -127,6 +194,7 @@ enum MountLifecycleFiles {
         }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            try PowerWindow.check()
             guard errno == EWOULDBLOCK, Date() < deadline else {
                 throw CommandError(
                     "timed out waiting for mount lifecycle lock: \(config.mountLockPath)",
@@ -135,6 +203,7 @@ enum MountLifecycleFiles {
             }
             Thread.sleep(forTimeInterval: 0.05)
         }
+        try PowerWindow.check()
         return try operation()
     }
 

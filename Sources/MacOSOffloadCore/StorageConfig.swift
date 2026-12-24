@@ -60,6 +60,16 @@ public struct StorageConfig: Codable, Equatable, Sendable {
         self.mountSystemLaunchDaemonPath = "/Library/LaunchDaemons/io.github.rudironsoni.macos-offload.mounts-system.plist"
     }
 
+    /// The same configuration with the storage root somewhere else.
+    public func replacingRoot(_ newRoot: String) -> StorageConfig {
+        StorageConfig(root: newRoot, home: home, shimDirectory: shimDirectory, apfsDeviceVolumeName: apfsDeviceVolumeName)
+    }
+
+    /// A preallocated file on the external volume. Deleting it frees room when the volume is full.
+    public var spaceReservePath: String {
+        "\(xcodeRoot)/.macos-offload-reserve"
+    }
+
     public var xcrunShim: String {
         "\(shimDirectory)/xcrun"
     }
@@ -194,5 +204,33 @@ public enum RootResolver {
         }
 
         throw CommandError("missing storage root. Pass --root PATH or set MACOS_OFFLOAD_ROOT.", exitCode: 78)
+    }
+}
+
+extension StorageConfig {
+    var appMount: String { home + "/Library/Developer/Offload/Xcodes" }
+    var runtimeInstallers: String { xcodeRoot + "/RuntimeInstallers" }
+    var userProfiles: String { home + "/Library/Developer/CoreSimulator/Profiles" }
+    var runtimeImageMount: String { home + "/Library/Developer/Offload/RuntimeImage" }
+    var imageProfiles: String { runtimeImageMount + "/Library/Developer/CoreSimulator/Profiles" }
+
+    public func appsDirectory() throws -> String {
+        let saved = try MountLifecycleFiles.loadConfiguration(config: self, fileManager: .default)
+        return try Components.installedIDs(saved: saved).contains("xcode-apps") ? appMount : xcodeRoot
+    }
+}
+
+extension ManagedMount {
+    var readOnlyRuntime: Bool { id == "runtime-image" }
+    var isRuntime: Bool { readOnlyRuntime || id == "runtimes" }
+}
+
+extension Array where Element == ManagedMount {
+    // Consumers detach before providers. Preserve the order of independent stores.
+    var detachOrder: [ManagedMount] {
+        filter { !$0.isRuntime && $0.id != "xcode-apps" } + filter(\.isRuntime) + filter { $0.id == "xcode-apps" }
+    }
+    func profileArguments(_ config: StorageConfig) -> [String] {
+        contains(where: \.readOnlyRuntime) ? ["--profiles", config.imageProfiles] : []
     }
 }

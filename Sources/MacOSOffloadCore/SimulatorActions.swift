@@ -2,6 +2,21 @@ import Foundation
 
 public struct SimulatorActions {
     private let runner: CommandRunning
+    private var simctl = ["simctl"]
+
+    public static func installed(home: String) throws -> SimulatorActions {
+        var actions = SimulatorActions()
+        let lookup = StorageConfig(root: "/", home: home)
+        guard let saved = try MountLifecycleFiles.loadConfiguration(config: lookup, fileManager: .default),
+              try Components.installedIDs(saved: saved).contains("runtime-image") else { return actions }
+        let config = StorageConfig(root: saved.rootPath, home: home)
+        let mounts = MountActions()
+        let current = try mounts.resolvedConfig(config)
+        let runtime = Components.mounts(ids: ["runtime-image"], config: current)
+        _ = try mounts.verifiedMountedIDs(mounts: runtime)
+        actions.simctl += runtime.profileArguments(current)
+        return actions
+    }
 
     public init(runner: CommandRunning = SystemCommandRunner()) {
         self.runner = runner
@@ -26,40 +41,8 @@ public struct SimulatorActions {
         boot: Bool,
         bootTimeoutSeconds: Int
     ) throws -> [String] {
-        var actions: [String] = []
-
-        _ = try? runner.run(
-            "/usr/bin/xcrun",
-            arguments: ["simctl", "shutdown", name],
-            environment: [:],
-            timeoutSeconds: 60
-        )
-        _ = try? runner.run(
-            "/usr/bin/xcrun",
-            arguments: ["simctl", "delete", name],
-            environment: [:],
-            timeoutSeconds: 60
-        )
-        actions.append("xcrun simctl delete \(name.shellQuoted)")
-
-        let createResult = try runner.run(
-            "/usr/bin/xcrun",
-            arguments: ["simctl", "create", name, deviceType, runtime],
-            environment: [:],
-            timeoutSeconds: 60
-        )
-        guard createResult.succeeded else {
-            throw CommandError(nonEmptyOutput(from: createResult), exitCode: createResult.exitCode)
-        }
-
-        let udid = createResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        actions.append("xcrun simctl create \(name.shellQuoted) \(deviceType.shellQuoted) \(runtime.shellQuoted)")
-
-        if boot {
-            actions.append(contentsOf: try bootAndWait(udid: udid, bootTimeoutSeconds: bootTimeoutSeconds))
-        }
-
-        return actions
+        try reset(name: name, deviceType: deviceType, runtime: runtime, boot: boot, verify: false,
+                  bootTimeoutSeconds: bootTimeoutSeconds, screenshotPath: nil)
     }
 
     public func reset(
@@ -71,24 +54,51 @@ public struct SimulatorActions {
         bootTimeoutSeconds: Int,
         screenshotPath: String?
     ) throws -> [String] {
-        var actions = try recreate(
-            name: name,
-            deviceType: deviceType,
-            runtime: runtime,
-            boot: boot || verify,
-            bootTimeoutSeconds: bootTimeoutSeconds
-        )
-
-        if verify {
-            actions.append(
-                contentsOf: try verifyResponsiveAndScreenshot(
-                    udid: bootedUDID(from: actions),
-                    screenshotPath: screenshotPath,
-                    timeoutSeconds: bootTimeoutSeconds
-                )
-            )
+        struct Inventory: Decodable {
+            struct Entry: Decodable { let name: String; let udid: UUID; let state: String }
+            let devices: [String: [Entry]]
         }
-
+        guard !name.isEmpty, !name.hasPrefix("-"), bootTimeoutSeconds > 0 else {
+            throw CommandError("expected a simulator name and a positive boot timeout", exitCode: 64)
+        }
+        let output = try runSimctl(["list","devices","-j"])
+        let inventory = try JSONDecoder().decode(Inventory.self, from: Data(output.utf8))
+        let devices = inventory.devices.values.flatMap { $0 }
+        let matches = devices.filter { $0.name == name }
+        guard matches.count <= 1 else {
+            throw CommandError("multiple simulators named \(name.shellQuoted). Rename one before replacing.", exitCode: 65)
+        }
+        // simctl permits duplicate names. Only the original UDID is eligible for removal.
+        let created = try runSimctl(["create", name, deviceType, runtime], timeout: 60)
+        guard let id = UUID(uuidString: created.trimmingCharacters(in: .whitespacesAndNewlines)),
+              !devices.contains(where: { $0.udid == id }) else {
+            throw CommandError("simctl did not return a new device UUID. Inspect sim devices --all.", exitCode: 65)
+        }
+        let udid = id.uuidString
+        var actions = ["xcrun simctl create \(name.shellQuoted) \(deviceType.shellQuoted) \(runtime.shellQuoted)"]
+        do {
+            if boot || verify {
+                actions += try bootAndWait(udid: udid, bootTimeoutSeconds: bootTimeoutSeconds)
+            }
+            if verify {
+                actions += try verifyResponsiveAndScreenshot(udid: udid, screenshotPath: screenshotPath,
+                                                             timeoutSeconds: bootTimeoutSeconds)
+            }
+            if let original = matches.first {
+                let old = original.udid.uuidString
+                if original.state != "Shutdown" {
+                    _ = try runSimctl(["shutdown", old], timeout: 60)
+                    actions.append("xcrun simctl shutdown \(old)")
+                }
+                _ = try runSimctl(["delete", old], timeout: 60)
+                actions.append("xcrun simctl delete \(old)")
+            }
+        } catch {
+            let failure = error as? CommandError
+            let previous = matches.first.map { ", original \($0.udid.uuidString)" } ?? ""
+            throw CommandError("\(failure?.message ?? error.localizedDescription). Inspect new device \(udid)\(previous) with sim devices --all.",
+                               exitCode: failure?.exitCode ?? 70)
+        }
         return actions
     }
 
@@ -120,7 +130,7 @@ public struct SimulatorActions {
 
         let spawnResult = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "spawn", udid, "/bin/echo", "responsive"],
+            arguments: simctl + ["spawn", udid, "/bin/echo", "responsive"],
             environment: [:],
             timeoutSeconds: TimeInterval(timeoutSeconds)
         )
@@ -136,7 +146,7 @@ public struct SimulatorActions {
         let screenshot = screenshotPath ?? "\(NSTemporaryDirectory())macos-offload-\(udid)-screenshot.png"
         let screenshotResult = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "io", udid, "screenshot", screenshot],
+            arguments: simctl + ["io", udid, "screenshot", screenshot],
             environment: [:],
             timeoutSeconds: TimeInterval(timeoutSeconds)
         )
@@ -173,7 +183,7 @@ public struct SimulatorActions {
         if isKnownBooted {
             let bootStatus = try runner.run(
                 "/usr/bin/xcrun",
-                arguments: ["simctl", "bootstatus", device.udid, "-b"],
+                arguments: simctl + ["bootstatus", device.udid, "-b"],
                 environment: ["SIMCTL_CHILD_BOOTSTATUS_TIMEOUT": "\(bootTimeoutSeconds)"],
                 timeoutSeconds: TimeInterval(bootTimeoutSeconds)
             )
@@ -212,7 +222,7 @@ public struct SimulatorActions {
         var actions: [String] = []
         let bootResult = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "boot", udid],
+            arguments: simctl + ["boot", udid],
             environment: [:],
             timeoutSeconds: TimeInterval(bootTimeoutSeconds)
         )
@@ -223,7 +233,7 @@ public struct SimulatorActions {
 
         let bootStatus = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "bootstatus", udid, "-b"],
+            arguments: simctl + ["bootstatus", udid, "-b"],
             environment: ["SIMCTL_CHILD_BOOTSTATUS_TIMEOUT": "\(bootTimeoutSeconds)"],
             timeoutSeconds: TimeInterval(bootTimeoutSeconds)
         )
@@ -234,24 +244,12 @@ public struct SimulatorActions {
         return actions
     }
 
-    private func bootedUDID(from actions: [String]) throws -> String {
-        guard let udid = actions
-            .first(where: { $0.hasPrefix("xcrun simctl boot ") })?
-            .split(separator: " ")
-            .last
-            .map(String.init),
-            !udid.isEmpty else {
-            throw CommandError("simulator reset could not resolve created UDID", exitCode: 65)
-        }
-        return udid
-    }
-
-    private func runSimctl(_ arguments: [String]) throws -> String {
+    private func runSimctl(_ arguments: [String], timeout: TimeInterval = 30) throws -> String {
         let result = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl"] + arguments,
+            arguments: simctl + arguments,
             environment: [:],
-            timeoutSeconds: 30
+            timeoutSeconds: timeout
         )
         guard result.succeeded else {
             throw CommandError(nonEmptyOutput(from: result), exitCode: result.exitCode)

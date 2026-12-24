@@ -1,7 +1,17 @@
 import Darwin
 import Foundation
 
+/// What a wrapper does for one command. Decided first, as plain data, then carried out.
+public enum WrapperPlan: Equatable, Sendable {
+    /// Replace this process with the real tool. `environment` is added to the current one.
+    case exec(executable: String, arguments: [String], environment: [String: String], warning: String?)
+    /// Do not start the tool: print the message to stderr and exit with the code.
+    case refuse(message: String, exitCode: Int32)
+}
+
 public struct WrapperRunner {
+    public static let bypassVariable = "MACOS_OFFLOAD_SHIM_BYPASS"
+
     private let runner: CommandRunning
     private let fileManager: FileManager
 
@@ -11,66 +21,208 @@ public struct WrapperRunner {
     }
 
     public func runXcrun(arguments: [String], config: StorageConfig) throws -> Never {
-        try prepareEnvironment(config: config)
-        try exec(
-            "/usr/bin/xcrun",
-            arguments: arguments,
-            environment: wrapperEnvironment(config: config)
-        )
+        try perform(plan(.xcrun, arguments: arguments, config: config))
     }
 
+    /// Runs the real simctl in place of this process, like xcrun: its input, signals, live
+    /// output and exit code are its own. Nothing is buffered and there is no time limit.
     public func runSimctl(arguments: [String], config: StorageConfig) throws -> Never {
-        try prepareEnvironment(config: config)
-
-        let result = try runner.run(
-            "/usr/bin/xcrun",
-            arguments: ["simctl"] + arguments,
-            environment: wrapperEnvironment(config: config),
-            timeoutSeconds: 60
-        )
-
-        if result.succeeded {
-            FileHandle.standardOutput.write(Data(result.stdout.utf8))
-            throw ExitRequested(code: 0)
-        }
-
-        FileHandle.standardError.write(Data(result.stderr.utf8))
-        FileHandle.standardOutput.write(Data(result.stdout.utf8))
-        throw ExitRequested(code: result.exitCode)
+        try perform(plan(.simctl, arguments: arguments, config: config))
     }
 
     public func runXcodebuild(arguments: [String], config: StorageConfig, dryRun: Bool) throws -> Never {
-        try prepareEnvironment(config: config)
-
-        let rewritten = XcodebuildArguments.rewrite(arguments: arguments, config: config)
-        if dryRun {
-            print((["/usr/bin/xcodebuild"] + rewritten).map(\.shellQuoted).joined(separator: " "))
+        let plan = plan(.xcodebuild, arguments: arguments, config: config, dryRun: dryRun)
+        if dryRun, case .exec(let executable, let arguments, let environment, let warning) = plan {
+            if let warning {
+                FileHandle.standardError.write(Data("\(warning)\n".utf8))
+            }
+            let settings = environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value.shellQuoted)" }
+            print((settings + ([executable] + arguments).map(\.shellQuoted)).joined(separator: " "))
             throw ExitRequested(code: 0)
         }
-
-        try exec(
-            "/usr/bin/xcodebuild",
-            arguments: rewritten,
-            environment: wrapperEnvironment(config: config)
-        )
+        try perform(plan)
     }
 
-    private func prepareEnvironment(config: StorageConfig) throws {
-        _ = try MountActions(runner: runner, fileManager: fileManager).reconcile(
+    /// With `dryRun` the disk is only looked at: nothing is mounted, written or locked.
+    public func plan(_ kind: WrapperKind, arguments: [String], config: StorageConfig, dryRun: Bool = false) -> WrapperPlan {
+        let selection = Result { try ManagedMounts.installed(config: config, fileManager: fileManager) }
+        return Self.plan(
+            kind,
+            arguments: arguments,
             config: config,
-            dryRun: false
-        )
-        try fileManager.createDirectory(atPath: config.tmp, withIntermediateDirectories: true)
+            environment: ProcessInfo.processInfo.environment,
+            mounts: (try? selection.get()) ?? ManagedMounts.catalogue(config: config)
+        ) {
+            _ = try selection.get()
+            return try dryRun ? lookAtEnvironment(config: config) : prepareEnvironment(config: config)
+        }
     }
 
-    private func wrapperEnvironment(config: StorageConfig) -> [String: String] {
-        [
-            "TMPDIR": config.tmp.hasSuffix("/") ? config.tmp : "\(config.tmp)/",
-            "NSUnbufferedIO": "YES"
-        ]
+    /// `prepare` makes the disk ready (mounts, temporary folder) and throws when it cannot. It
+    /// returns the configuration with the root where the volume is mounted right now.
+    /// It is called only for commands that use the disk.
+    public static func plan(
+        _ kind: WrapperKind,
+        arguments: [String],
+        config: StorageConfig,
+        environment: [String: String],
+        mounts: [ManagedMount]? = nil,
+        prepare: () throws -> StorageConfig
+    ) -> WrapperPlan {
+        let executable = kind == .xcodebuild ? "/usr/bin/xcodebuild" : "/usr/bin/xcrun"
+        let toolArguments = kind == .simctl ? ["simctl"] + arguments : arguments
+        let untouched = WrapperPlan.exec(executable: executable, arguments: toolArguments, environment: [:], warning: nil)
+
+        if environment[bypassVariable] == "1" {
+            return untouched
+        }
+
+        var need: ShimNeed
+        switch kind {
+        case .xcrun:
+            need = ShimPolicy.xcrun(arguments, config: config, mounts: mounts)
+        case .simctl:
+            need = ShimPolicy.simctl(arguments, config: config, mounts: mounts)
+        case .xcodebuild:
+            need = ShimPolicy.xcodebuild(arguments, config: config, mounts: mounts)
+        }
+        let managed = mounts ?? []
+        let tool = ShimPolicy.toolName(kind, arguments: arguments)
+        let simctlIndex = kind == .simctl ? 0 : (ShimPolicy.xcrunToolIndex(arguments) ?? 0)
+        if tool == "xcodebuild", need != .passThrough, managed.contains(where: { $0.id == "xcode-apps" }) {
+            need = .requiresStorage
+        }
+        guard need != .passThrough else {
+            return untouched
+        }
+
+        // Where the arguments of xcodebuild begin: at the start, or after "xcrun ... xcodebuild".
+        let xcodebuildStart: Int? = tool != "xcodebuild" ? nil
+            : kind == .xcodebuild ? 0 : ShimPolicy.xcrunToolIndex(arguments).map { $0 + 1 }
+        let xcodebuildArguments = xcodebuildStart.map { Array(arguments[$0...]) }
+
+        // xcodebuild holds its output back when it is piped. Keep it live, as before, unless
+        // the user decided otherwise.
+        var added: [String: String] = [:]
+        if xcodebuildArguments != nil, environment["NSUnbufferedIO"] == nil {
+            added["NSUnbufferedIO"] = "YES"
+        }
+
+        let ready: StorageConfig
+        do {
+            ready = try prepare()
+        } catch {
+            let message = (error as? CommandError)?.message ?? error.localizedDescription
+            let reason = message.split(separator: "\n").first.map(String.init) ?? "unknown"
+            if need == .prefersStorage {
+                return .exec(
+                    executable: executable,
+                    arguments: toolArguments,
+                    environment: added,
+                    warning: "macos-offload: warning: the external disk is not ready (\(reason)); running \(tool) without it"
+                )
+            }
+            // Only a missing disk is a missing disk. A lock that is held, a damaged
+            // configuration or a full volume keep their own exit code and get other advice.
+            let diskIsAway = message.hasPrefix(MountActions.rootUnavailable)
+            return .refuse(
+                message: refusal(
+                    tool: tool,
+                    reason: reason,
+                    diskIsAway: diskIsAway,
+                    blocker: xcodebuildArguments.flatMap { ShimPolicy.xcodebuildBlocker($0, config: config, mounts: mounts) }
+                ),
+                exitCode: diskIsAway ? 69 : (error as? CommandError)?.exitCode ?? 70
+            )
+        }
+
+        var finalArguments = toolArguments
+        if tool == "simctl", managed.contains(where: \.readOnlyRuntime),
+           ShimPolicy.simctlOptions(Array(toolArguments.dropFirst(simctlIndex + 1))).profiles == nil {
+            finalArguments.insert(contentsOf: managed.profileArguments(ready), at: simctlIndex + 1)
+        }
+        if let xcodebuildStart, let xcodebuildArguments, ShimPolicy.xcodebuildLoadsProject(xcodebuildArguments) {
+            finalArguments = Array(arguments[..<xcodebuildStart])
+                + XcodebuildArguments.withSharedPackageCache(xcodebuildArguments, config: ready)
+        }
+        added["TMPDIR"] = ready.tmp.hasSuffix("/") ? ready.tmp : "\(ready.tmp)/"
+        return .exec(executable: executable, arguments: finalArguments, environment: added, warning: nil)
     }
 
-    private func exec(_ executable: String, arguments: [String], environment: [String: String]) throws -> Never {
+    /// Says what Xcode would have said less clearly.
+    static func refusal(tool: String, reason: String, diskIsAway: Bool = true, blocker: XcodebuildBlocker? = nil) -> String {
+        let explanation: String
+        if !diskIsAway {
+            explanation = """
+            The storage on the external disk could not be made ready, so \(tool) would fail or write to the wrong place.
+            To see what is wrong: macos-offload mounts status
+            To fix it: macos-offload mounts repair
+            """
+        } else if tool == "simctl" {
+            explanation = """
+            The simulators are stored on the external disk. Without it simctl prints an empty list, \
+            or fails with errors such as "Invalid device" or "Unable to boot device".
+            Connect the disk and run the command again.
+            """
+        } else if blocker == .simulator {
+            explanation = """
+            This command uses a simulator, and the simulators are stored on the external disk. \
+            Without it Xcode finds no simulator to run on.
+            Connect the disk and run the command again.
+            """
+        } else {
+            let archive = blocker == .archive
+                ? "\nAn archive also needs its own place: add -archivePath /path/on/this/Mac/App.xcarchive"
+                : ""
+            explanation = """
+            This build keeps DerivedData and archives on the external disk. Without it Xcode fails with \
+            errors such as "Permission denied", "unable to create directory" or "Could not write to build database".
+            Connect the disk and run the command again, or keep this build on the Mac with:
+              xcodebuild -derivedDataPath /path/on/this/Mac ...\(archive)
+            """
+        }
+        return """
+        macos-offload: \(tool) was not started.
+        Reason: \(reason)
+        \(explanation)
+        To run the real tool anyway: \(bypassVariable)=1 \(tool) ...
+        """
+    }
+
+    private func perform(_ plan: WrapperPlan) throws -> Never {
+        switch plan {
+        case .refuse(let message, let exitCode):
+            FileHandle.standardError.write(Data("\(message)\n".utf8))
+            throw ExitRequested(code: exitCode)
+        case .exec(let executable, let arguments, let environment, let warning):
+            if let warning {
+                FileHandle.standardError.write(Data("\(warning)\n".utf8))
+            }
+            try exec(executable, arguments: arguments, environment: environment)
+        }
+    }
+
+    private func prepareEnvironment(config: StorageConfig) throws -> StorageConfig {
+        let actions = MountActions(runner: runner, fileManager: fileManager)
+        try actions.reconcileInstalled(config: config)
+        let ready = actions.effectiveConfig(config)
+        guard fileManager.fileExists(atPath: ready.root) else {
+            throw CommandError("\(MountActions.rootUnavailable): \(config.root)", exitCode: 69)
+        }
+        try fileManager.createDirectory(atPath: ready.tmp, withIntermediateDirectories: true)
+        return ready
+    }
+
+    /// What `prepareEnvironment` would find, without doing anything: for a dry run.
+    private func lookAtEnvironment(config: StorageConfig) throws -> StorageConfig {
+        let ready = MountActions(runner: runner, fileManager: fileManager).effectiveConfig(config)
+        guard fileManager.fileExists(atPath: ready.root) else {
+            throw CommandError("\(MountActions.rootUnavailable): \(ready.root)", exitCode: 69)
+        }
+        return ready
+    }
+
+    func exec(_ executable: String, arguments: [String], environment: [String: String]) throws -> Never {
         var env = ProcessInfo.processInfo.environment
         for (key, value) in environment {
             env[key] = value
@@ -99,43 +251,15 @@ public struct ExitRequested: Error, Equatable {
 }
 
 public enum XcodebuildArguments {
-    private static let queryOnlyArguments = [
-        "-list",
-        "-version",
-        "-showsdks",
-        "-showdestinations",
-        "-help",
-        "-usage"
-    ]
-
-    public static func rewrite(arguments: [String], config: StorageConfig) -> [String] {
-        if arguments.contains(where: { queryOnlyArguments.contains($0) }) {
+    /// The only thing the wrapper still adds: one package checkout folder on the disk, shared
+    /// by all projects, for every command that loads a project, and only when the command
+    /// does not name its own.
+    /// Everything the user typed is kept, in order. Nothing else is forced: no
+    /// -derivedDataPath, no SYMROOT or OBJROOT, no module cache paths.
+    public static func withSharedPackageCache(_ arguments: [String], config: StorageConfig) -> [String] {
+        guard !arguments.contains("-clonedSourcePackagesDirPath") else {
             return arguments
         }
-
-        var filtered: [String] = []
-        var index = 0
-        while index < arguments.count {
-            let argument = arguments[index]
-            if argument == "-derivedDataPath" || argument == "-clonedSourcePackagesDirPath" {
-                index += 2
-                continue
-            }
-
-            filtered.append(argument)
-            index += 1
-        }
-
-        return [
-            "-derivedDataPath",
-            config.mountDerivedDataMount,
-            "-clonedSourcePackagesDirPath",
-            config.packageCache,
-            "SYMROOT=\(config.mountDerivedDataMount)/Build/Products",
-            "OBJROOT=\(config.mountDerivedDataMount)/Build/Intermediates.noindex",
-            "SHARED_PRECOMPS_DIR=\(config.mountDerivedDataMount)/Build/Intermediates.noindex/PrecompiledHeaders",
-            "CLANG_MODULE_CACHE_PATH=\(config.mountDerivedDataMount)/ModuleCache.noindex",
-            "SWIFT_MODULE_CACHE_PATH=\(config.mountDerivedDataMount)/ModuleCache.noindex"
-        ] + filtered
+        return ["-clonedSourcePackagesDirPath", config.packageCache] + arguments
     }
 }

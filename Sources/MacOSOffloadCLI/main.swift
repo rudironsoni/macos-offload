@@ -48,8 +48,14 @@ struct CLI {
             try daemon(arguments: &arguments)
         case "launchd":
             try launchd(arguments: &arguments)
+        case "eject":
+            try storageOperation("eject", arguments: &arguments)
         case "mounts":
             try mounts(arguments: &arguments)
+        case "components":
+            try components(arguments: &arguments)
+        case "tools":
+            try tools(arguments: &arguments)
         case "xcodes":
             try xcodes(arguments: &arguments)
         case "sim":
@@ -101,27 +107,24 @@ struct CLI {
         let explicitShimDir = arguments.popOption("--shim-dir")
         let scope = try launchdScope(arguments.popOption("--scope") ?? "all")
         let dryRun = arguments.popFlag("--dry-run")
+        let policy = try dataPolicy(&arguments)
         let load = arguments.popFlag("--load")
         let installShims = arguments.popFlag("--install-shims")
         let verbose = arguments.popFlag("--verbose")
+        let request = try componentRequest(arguments: &arguments)
         let config = try makeConfig(arguments: &arguments, explicitShimDir: explicitShimDir)
         try arguments.rejectUnknown()
 
-        var plan = try MountActions().install(
+        let plan = try MountActions().install(
             config: config,
             toolPath: toolPath,
             scope: scope,
             load: load,
-            dryRun: dryRun
-        )
-        if installShims {
-            plan.append(
-                contentsOf: try StorageActions().installShims(
-                    config: config,
-                    toolPath: toolPath,
-                    dryRun: dryRun
-                )
-            )
+            dryRun: dryRun,
+            components: request, localData: policy
+        ) {
+            guard installShims else { return [] }
+            return try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: dryRun)
         }
 
         printActions(plan, verbose: verbose)
@@ -248,10 +251,22 @@ struct CLI {
             try mountsUninstall(arguments: &arguments)
         case "status":
             try mountsStatus(arguments: &arguments)
+        case "restore", "recover", "eject":
+            try storageOperation(subcommand, arguments: &arguments)
         case "agent":
             try mountsAgent(arguments: &arguments)
         case "verify":
             try mountsVerify(arguments: &arguments)
+        case "compact":
+            let only = try ComponentRequest.parse(profile: nil, only: arguments.popOption("--only"), except: nil).only
+            let dryRun = arguments.popFlag("--dry-run")
+            let config = try makeConfig(arguments: &arguments)
+            try arguments.rejectUnknown()
+            for line in try MountActions().compact(config: config, only: only, dryRun: dryRun) { print(line) }
+        case "flush":
+            try mountsFlush(arguments: &arguments)
+        case "reserve":
+            try mountsReserve(arguments: &arguments)
         case "help", "-h", "--help":
             printMountsHelp()
         default:
@@ -259,16 +274,46 @@ struct CLI {
         }
     }
 
+    private func dataPolicy(_ arguments: inout Arguments) throws -> LocalDataPolicy {
+        let migrate = arguments.popFlag("--migrate")
+        let backup = arguments.popFlag("--backup-only")
+        guard !(migrate && backup) else { throw CommandError("choose --migrate or --backup-only", exitCode: 64) }
+        return migrate ? .migrate : backup ? .backupOnly : .requireChoice
+    }
+
+    private func storageOperation(_ name: String, arguments: inout Arguments) throws {
+        let dryRun = arguments.popFlag("--dry-run")
+        let verbose = arguments.popFlag("--verbose")
+        let sleep = name == "eject" && arguments.popFlag("--sleep")
+        let unload = name == "restore" && arguments.popFlag("--unload")
+        let only = name == "restore" ? arguments.popOption("--only") : nil
+        let request = try ComponentRequest.parse(profile: nil, only: only, except: nil)
+        let config = try makeConfig(arguments: &arguments)
+        try arguments.rejectUnknown()
+        let actions = MountActions()
+        let plan: [String]
+        switch name {
+        case "restore": plan = try actions.restore(config: config, only: request.only, unload: unload, dryRun: dryRun)
+        case "recover": plan = try actions.recover(config: config, dryRun: dryRun)
+        default: plan = try actions.eject(config: config, dryRun: dryRun, sleep: sleep)
+        }
+        printActions(plan, verbose: verbose)
+    }
+
     private func mountsInstall(arguments: inout Arguments) throws {
         let toolPath = arguments.popOption("--tool-path") ?? defaultToolPath()
         let scope = try launchdScope(arguments.popOption("--scope") ?? "all")
         let dryRun = arguments.popFlag("--dry-run")
+        let policy = try dataPolicy(&arguments)
         let load = arguments.popFlag("--load")
         let verbose = arguments.popFlag("--verbose")
+        let request = try componentRequest(arguments: &arguments)
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
-        let actions = try MountActions().install(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
+        let actions = try MountActions().install(
+            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
+        )
         printActions(actions, verbose: verbose)
     }
 
@@ -276,23 +321,38 @@ struct CLI {
         let toolPath = arguments.popOption("--tool-path") ?? defaultToolPath()
         let scope = try launchdScope(arguments.popOption("--scope") ?? "all")
         let dryRun = arguments.popFlag("--dry-run")
+        let policy = try dataPolicy(&arguments)
         let load = arguments.popFlag("--load")
         let verbose = arguments.popFlag("--verbose")
+        let request = try componentRequest(arguments: &arguments)
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
-        let actions = try MountActions().repair(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
+        let actions = try MountActions().repair(
+            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
+        )
         printActions(actions, verbose: verbose)
     }
 
     private func mountsUninstall(arguments: inout Arguments) throws {
-        let scope = try launchdScope(arguments.popOption("--scope") ?? "all")
+        let scopeValue = arguments.popOption("--scope")
+        let scope = try launchdScope(scopeValue ?? "all")
         let dryRun = arguments.popFlag("--dry-run")
         let unload = arguments.popFlag("--unload")
         let onReboot = arguments.popFlag("--on-reboot")
         let verbose = arguments.popFlag("--verbose")
+        let request = try componentRequest(arguments: &arguments)
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
+
+        if !request.isEmpty {
+            // Single components: the agent and everything else stay as they are.
+            guard !unload, !onReboot, scopeValue == nil || scope == .user else {
+                throw CommandError("--only and --except remove single components; they do not go with --unload, --on-reboot or a system scope", exitCode: 64)
+            }
+            printActions(try MountActions().uninstall(components: request, config: config, dryRun: dryRun), verbose: verbose)
+            return
+        }
 
         let actions = try MountActions().uninstall(
             config: config,
@@ -302,6 +362,101 @@ struct CLI {
             dryRun: dryRun
         )
         printActions(actions, verbose: verbose)
+    }
+
+    /// Lists what can be moved to the disk, and what this install has.
+    private func components(arguments: inout Arguments) throws {
+        let json = arguments.popFlag("--json")
+        let explicitHome = arguments.popOption("--home")
+        _ = arguments.popOption("--root")
+        try arguments.rejectUnknown()
+        // The list does not depend on the root: no disk is needed to print it.
+        let config = StorageConfig(root: "/Volumes/ExternalDisk", home: explicitHome ?? NSHomeDirectory())
+        let statuses = try MountActions().componentStatuses(config: config)
+        if json {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            FileHandle.standardOutput.write(try encoder.encode(statuses))
+            print()
+            return
+        }
+        for status in statuses {
+            print("\(status.id)  [\(status.tier.rawValue)]  \(status.installed ? "installed" : "not installed")")
+            print("    \(status.title): \(status.mountPoints.joined(separator: ", "))")
+            print("    Requires macOS \(status.minimumMacOS) or later\(status.supported ? "" : " (unsupported)")")
+            print("    Disk unplugged: \(status.whenUnplugged)")
+        }
+    }
+
+    private func componentRequest(arguments: inout Arguments) throws -> ComponentRequest {
+        try ComponentRequest.parse(
+            profile: arguments.popOption("--profile"),
+            only: arguments.popOption("--only"),
+            except: arguments.popOption("--except")
+        )
+    }
+
+    private func mountsFlush(arguments: inout Arguments) throws {
+        let config = try makeConfig(arguments: &arguments)
+        try arguments.rejectUnknown()
+
+        let outcomes = try MountFlusher().flush(config: MountActions().effectiveConfig(config))
+        if outcomes.isEmpty {
+            print("nothing to flush: no managed image is mounted")
+            return
+        }
+        var failed = false
+        for outcome in outcomes {
+            if let error = outcome.error {
+                failed = true
+                FileHandle.standardError.write(Data("FAIL \(outcome.path): \(error)\n".utf8))
+            } else {
+                print("flushed \(outcome.path)")
+            }
+        }
+        if failed {
+            throw ExitRequested(code: 74)
+        }
+    }
+
+    private func mountsReserve(arguments: inout Arguments) throws {
+        let release = arguments.popFlag("--release")
+        let restore = arguments.popFlag("--restore")
+        let dryRun = arguments.popFlag("--dry-run")
+        let sizeValue = arguments.popOption("--size-mb")
+        let given = try makeConfig(arguments: &arguments)
+        try arguments.rejectUnknown()
+        // Creating or deleting a file needs the same identity checks as a mount. Only showing
+        // the free space does not.
+        let config = (release || restore) && !dryRun
+            ? try MountActions().resolvedConfig(given)
+            : MountActions().effectiveConfig(given)
+        guard !(release && restore) else {
+            throw CommandError("use --release or --restore, not both", exitCode: 64)
+        }
+        let bytes = try SpaceReserve.bytes(fromMegabytes: sizeValue)
+        guard sizeValue == nil || restore else {
+            throw CommandError("--size-mb only applies to --restore", exitCode: 64)
+        }
+
+        let reserve = SpaceReserve()
+        if release {
+            try reserve.release(config: config, dryRun: dryRun).forEach { print($0) }
+        } else if restore {
+            guard FileManager.default.fileExists(atPath: config.root) else {
+                throw CommandError("configured external root is not available: \(config.root)", exitCode: 69)
+            }
+            let actions = try reserve.ensure(config: config, bytes: bytes, dryRun: dryRun)
+            let inPlace = sizeValue == nil
+                ? "the free-space reserve is already in place"
+                : "the free-space reserve is already in place and keeps its size. To change it: mounts reserve --release, then --restore --size-mb N"
+            (actions.isEmpty ? [inPlace] : actions).forEach { print($0) }
+        }
+        let check = reserve.check(config: config)
+        print(check.humanLine)
+        if check.status == .fail {
+            throw ExitRequested(code: 1)
+        }
     }
 
     private func mountsStatus(arguments: inout Arguments) throws {
@@ -386,10 +541,71 @@ struct CLI {
         }
     }
 
+    private func tools(arguments: inout Arguments) throws {
+        guard let action = arguments.popCommand(), let id = arguments.popCommand() else {
+            throw CommandError("expected tools run ID[,ID] -- COMMAND or tools adopt|import|export ID PATH", exitCode: 64)
+        }
+        let storage = MountActions()
+        if action == "run" || action == "shim" {
+            let rest = arguments.remaining
+            guard let index = rest.firstIndex(of: "--"), index + 1 < rest.count else {
+                throw CommandError("expected -- COMMAND", exitCode: 64)
+            }
+            var options = Arguments(Array(rest[..<index]))
+            let config = try makeConfig(arguments: &options)
+            try options.rejectUnknown()
+            try storage.runTools(id.components(separatedBy: ","), command: Array(rest.dropFirst(index + 1)),
+                                 config: config, shim: action == "shim")
+        }
+        guard ["adopt","import","export"].contains(action), let path = arguments.popCommand(), !path.hasPrefix("-") else {
+            throw CommandError("expected tools adopt|import|export ID PATH", exitCode: 64)
+        }
+        let dryRun = arguments.popFlag("--dry-run")
+        let config = try makeConfig(arguments: &arguments)
+        try arguments.rejectUnknown()
+        print(try storage.transferTool(id, action: action, path: path, config: config, dryRun: dryRun))
+    }
+
     private func xcodes(arguments: inout Arguments) throws {
         let subcommand = arguments.popCommand() ?? "help"
 
         switch subcommand {
+        case "install", "runtime-download", "runtime-import", "adopt", "run":
+            guard let value = arguments.popCommand(), !value.hasPrefix("-") else {
+                throw CommandError("xcodes \(subcommand) requires a version or path", exitCode: 64)
+            }
+            let tool = XcodesCompatibilityActions()
+            if subcommand == "run" {
+                let rest = arguments.remaining
+                guard let separator = rest.firstIndex(of: "--"), separator + 1 < rest.count else {
+                    throw CommandError("expected -- COMMAND", exitCode: 64)
+                }
+                var options = Arguments(Array(rest[..<separator]))
+                let config = try makeConfig(arguments: &options)
+                try options.rejectUnknown()
+                try tool.run(value, command: Array(rest.dropFirst(separator + 1)), config: config)
+                return
+            }
+            let dry = arguments.popFlag("--dry-run")
+            let config = try makeConfig(arguments: &arguments)
+            try arguments.rejectUnknown()
+            if subcommand == "runtime-import" {
+                printActions(try tool.importRuntime(value, config: config, dryRun: dry), verbose: false)
+            } else if subcommand == "adopt" {
+                let plan = try tool.adopt(value, config: config, dryRun: dry) { path in
+                    guard isatty(STDIN_FILENO) == 1 else { return false }
+                    print("Verified the copy. Move \(path) to Trash? Type YES to confirm.")
+                    return readLine() == "YES"
+                }
+                printActions(plan, verbose: false)
+            } else {
+                printActions(try tool.download(value, config: config, runtime: subcommand == "runtime-download", dryRun: dry), verbose: false)
+            }
+        case "uninstall-profile":
+            let dry = arguments.popFlag("--dry-run")
+            let config = try makeConfig(arguments: &arguments)
+            try arguments.rejectUnknown()
+            printActions(try XcodesCompatibilityActions().removeSettings(config: config, dryRun: dry), verbose: false)
         case "install-profile":
             try xcodesInstallProfile(arguments: &arguments)
         case "doctor":
@@ -406,8 +622,11 @@ struct CLI {
     private func xcodesInstallProfile(arguments: inout Arguments) throws {
         let toolPath = arguments.popOption("--tool-path") ?? defaultToolPath()
         let dryRun = arguments.popFlag("--dry-run")
+        let policy = try dataPolicy(&arguments)
         let load = arguments.popFlag("--load")
         let verbose = arguments.popFlag("--verbose")
+        let shell = arguments.popFlag("--shell")
+        let app = arguments.popFlag("--app")
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
@@ -415,7 +634,8 @@ struct CLI {
             config: config,
             toolPath: toolPath,
             load: load,
-            dryRun: dryRun
+            dryRun: dryRun,
+            localData: policy, shell: shell, app: app
         )
         printActions(actions, verbose: verbose)
     }
@@ -469,7 +689,7 @@ struct CLI {
             } else {
                 let config = try makeConfig(arguments: &arguments)
                 try arguments.rejectUnknown()
-                resolvedDirectory = config.mountXcodeAppsMount
+                resolvedDirectory = try config.appsDirectory()
             }
 
             let actions = try XcodesCompatibilityActions().installEnvironment(
@@ -504,16 +724,16 @@ struct CLI {
 
     private func sim(arguments: inout Arguments) throws {
         let subcommand = arguments.popCommand() ?? "help"
-        let simulator = SimulatorActions()
+        func simulator() throws -> SimulatorActions { try SimulatorActions.installed(home: NSHomeDirectory()) }
 
         switch subcommand {
         case "runtimes":
             try arguments.rejectUnknown()
-            print(try simulator.listRuntimes(), terminator: "")
+            print(try simulator().listRuntimes(), terminator: "")
         case "devices":
             let availableOnly = !arguments.popFlag("--all")
             try arguments.rejectUnknown()
-            print(try simulator.listDevices(availableOnly: availableOnly), terminator: "")
+            print(try simulator().listDevices(availableOnly: availableOnly), terminator: "")
         case "recreate":
             let name = try arguments.requireOption("--name")
             let deviceType = try arguments.requireOption("--device-type")
@@ -522,7 +742,7 @@ struct CLI {
             let timeout = Int(arguments.popOption("--boot-timeout") ?? "1800") ?? 1800
             try arguments.rejectUnknown()
 
-            let actions = try simulator.recreate(
+            let actions = try simulator().recreate(
                 name: name,
                 deviceType: deviceType,
                 runtime: runtime,
@@ -540,7 +760,7 @@ struct CLI {
             let screenshot = arguments.popOption("--screenshot")
             try arguments.rejectUnknown()
 
-            let actions = try simulator.reset(
+            let actions = try simulator().reset(
                 name: name,
                 deviceType: deviceType,
                 runtime: runtime,
@@ -557,7 +777,7 @@ struct CLI {
             let screenshot = arguments.popOption("--screenshot")
             try arguments.rejectUnknown()
 
-            let actions = try simulator.verify(
+            let actions = try simulator().verify(
                 name: name,
                 udid: udid,
                 bootTimeoutSeconds: timeout,
@@ -570,7 +790,7 @@ struct CLI {
             let timeout = Int(arguments.popOption("--boot-timeout") ?? "1800") ?? 1800
             try arguments.rejectUnknown()
 
-            let actions = try simulator.open(
+            let actions = try simulator().open(
                 name: name,
                 udid: udid,
                 bootTimeoutSeconds: timeout
@@ -585,18 +805,20 @@ struct CLI {
     }
 
     private func wrapper(arguments: [String], kind: WrapperKind) throws {
-        var mutable = Arguments(arguments)
-        let config = try makeConfig(arguments: &mutable)
+        // Only the options the shim put in front are ours. The rest is the user's command.
+        let invocation = WrapperInvocation.split(arguments)
+        let root = try RootResolver.resolveRoot(explicitRoot: invocation.root)
+        let config = StorageConfig(root: root, home: invocation.home ?? NSHomeDirectory())
         let dryRun = ProcessInfo.processInfo.environment["XCODE_SHIM_DRY_RUN"] == "1"
         let runner = WrapperRunner()
 
         switch kind {
         case .xcrun:
-            try runner.runXcrun(arguments: mutable.remaining, config: config)
+            try runner.runXcrun(arguments: invocation.toolArguments, config: config)
         case .simctl:
-            try runner.runSimctl(arguments: mutable.remaining, config: config)
+            try runner.runSimctl(arguments: invocation.toolArguments, config: config)
         case .xcodebuild:
-            try runner.runXcodebuild(arguments: mutable.remaining, config: config, dryRun: dryRun)
+            try runner.runXcodebuild(arguments: invocation.toolArguments, config: config, dryRun: dryRun)
         }
     }
 
@@ -676,20 +898,36 @@ struct CLI {
             macos-offload manages external Xcode and CoreSimulator storage.
 
             Usage:
-              macos-offload doctor [--root PATH] [--require-shims] [--skip-simctl] [--strict] [--json]
-              macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--install-shims] [--load] [--dry-run] [--verbose]
+              macos-offload doctor [--root PATH] [--home PATH] [--require-shims] [--skip-simctl] [--strict] [--json]
+              macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]
               macos-offload init [--root PATH] [--dry-run] [--no-create-images] [--verbose]
               macos-offload mount devices [--root PATH] [--dry-run] [--verbose]
               macos-offload unmount devices [--root PATH] [--dry-run] [--verbose]
               macos-offload install-shims [--root PATH] [--shim-dir PATH] [--dry-run] [--verbose]
               macos-offload daemon install [--root PATH] [--home PATH] [--no-load] [--dry-run] [--verbose]
               macos-offload launchd install [--root PATH] [--home PATH] [--no-load] [--dry-run] [--verbose]
-              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-              macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--unload] [--on-reboot] [--dry-run] [--verbose]
+              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
+              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
+              macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
+              macos-offload eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
+              macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
-              macos-offload xcodes install-profile [--root PATH] [--home PATH] [--load] [--dry-run] [--verbose]
+              macos-offload mounts compact [--only ID,...] [--root PATH] [--home PATH] [--dry-run]
+              macos-offload mounts flush [--root PATH] [--home PATH]
+              macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
+              macos-offload components [--home PATH] [--json]
+              macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+              macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes run Xcode.app [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+              macos-offload xcodes runtime-download VERSION [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes runtime-import PATH [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes uninstall-profile [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes install-profile [--shell] [--app] [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
               macos-offload xcodes doctor [--root PATH] [--home PATH] [--require-xcodes] [--strict] [--json]
               macos-offload xcodes env install [--root PATH] [--home PATH] [--directory PATH] [--dry-run] [--verbose]
               macos-offload install-launchd [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
@@ -732,13 +970,40 @@ struct CLI {
             macos-offload mounts manages APFS sparsebundle mountpoints at Apple paths.
 
             Usage:
-              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
-              macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--unload] [--on-reboot] [--dry-run] [--verbose]
+              macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
+              macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
+              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
+              macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
+              macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
+              macos-offload mounts compact [--only ID,...] [--root PATH] [--home PATH] [--dry-run]
+              macos-offload mounts flush [--root PATH] [--home PATH]
+              macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
 
-            Only user-owned Devices, DerivedData, and Archives paths are mounted.
+            Compact reclaims unused space in detached, writable sparsebundles only.
+            It never ejects an image. Use --dry-run to check the selection first.
+            Unlock encrypted volumes in Finder or Disk Utility before mounting.
+            New disposable tool caches use .noindex and request backup exclusion.
+
+            Existing local data requires --migrate (verify a copy inside an empty image)
+            or --backup-only (keep the verified backup without importing it).
+            Restore copies mounted data back to empty internal folders. Recover reverses
+            an interrupted operation. Eject stops tools and ejects the external disk.
+            Add --sleep to request sleep only after confirming ejection. Active builds
+            block this request. The agent checks the SSD again on wake. If local files block
+            a mount, review the notified repair command with --dry-run first.
+
+            The default includes runtime installer downloads. The yolo profile adds
+            xcode-apps and writable runtimes. Choose --profile yolo --only runtime-image
+            for the read-only alternative. An unplug can crash running tools.
+            A first install moves every component of the default profile. Later installs keep
+            what is installed and add what --profile or --only names. LIST is separated by commas.
+            On an existing install, --except alone adds nothing. Uninstall --only LIST removes
+            the named components. Uninstall --except LIST keeps those and removes the rest.
+            To remove the entire user install, run macos-offload mounts uninstall --scope user --unload.
+            Run macos-offload components for macOS requirements. Only user-owned paths are mounted.
             CoreSimulator system paths remain on the internal volume.
             """
         )
@@ -748,6 +1013,9 @@ struct CLI {
         print(
             """
             macos-offload sim manages CoreSimulator devices through standard simctl.
+            Reset and recreate delete the original by UDID after creation and any requested
+            checks succeed. Duplicate names stop replacement. Use reset --verify to test
+            the new device before removing the old one.
 
             Usage:
               macos-offload sim runtimes
@@ -766,21 +1034,25 @@ struct CLI {
             macos-offload xcodes configures transparent storage for xcodes and Apple tools.
 
             Usage:
-              macos-offload xcodes install-profile [--root PATH] [--home PATH] [--load] [--dry-run] [--verbose]
+              macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes run Xcode.app [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+              macos-offload xcodes runtime-download VERSION [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes runtime-import PATH [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes uninstall-profile [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes install-profile [--shell] [--app] [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
               macos-offload xcodes doctor [--root PATH] [--home PATH] [--require-xcodes] [--strict] [--json]
               macos-offload xcodes env install [--root PATH] [--home PATH] [--directory PATH] [--dry-run] [--verbose]
 
-            The profile mounts user-owned APFS sparsebundles and sets XCODES_DIRECTORY to the external Xcode root.
+            The profile refreshes XCODES_DIRECTORY at login. --shell manages a .zshrc block.
+            --app sets installPath and localPath while Xcodes.app is closed. uninstall-profile
+            restores previous settings. Use run to set DEVELOPER_DIR for just one command.
+            runtime-import accepts a .simruntime for the writable runtimes mount or a DMG
+            for the explicit runtime-image mount. Save work before disconnecting the SSD.
             It does not install xcrun, simctl, or xcodebuild shims.
             """
         )
     }
-}
-
-enum WrapperKind {
-    case xcrun
-    case simctl
-    case xcodebuild
 }
 
 struct Arguments {
@@ -811,10 +1083,10 @@ struct Arguments {
 
     mutating func popOption(_ name: String) -> String? {
         if let index = values.firstIndex(of: name) {
+            // Leave an incomplete option for rejectUnknown(). Consuming it as nil
+            // could turn a scoped operation into the default, wider one.
+            guard index + 1 < values.count, !values[index + 1].hasPrefix("--") else { return nil }
             values.remove(at: index)
-            guard index < values.count else {
-                return nil
-            }
             return values.remove(at: index)
         }
 

@@ -8,6 +8,8 @@ Docs: https://rudironsoni.github.io/macos-offload/
 
 ## Install
 
+The CLI requires macOS 13 or later. Run `macos-offload components --json` to see each component's `minimumMacOS` and whether this Mac meets it (`supported`). Xcode and individual tools can have additional requirements.
+
 ```sh
 brew install rudironsoni/tap/macos-offload
 ```
@@ -24,8 +26,12 @@ brew install macos-offload
 - `~/Library/Developer/CoreSimulator/Devices`
 - `~/Library/Developer/Xcode/DerivedData`
 - `~/Library/Developer/Xcode/Archives`
-- Xcode applications stored directly under the external Xcode root
-- optional `xcrun`, `simctl`, and `xcodebuild` shims for explicit flag routing
+- `~/Library/Developer/Xcode/iOS DeviceSupport`
+- `~/Library/Developer/Xcode/UserData/Previews`
+- `~/Library/Developer/XCTestDevices`
+- Xcode applications in the external Xcode folder or a user-owned app image
+- Runtime installer downloads and optional external simulator runtimes
+- optional `xcrun`, `simctl`, and `xcodebuild` shims that check the external disk before a command runs
 
 The storage root is your choice:
 
@@ -43,14 +49,14 @@ Install `macos-offload`, then set the external storage root:
 export MACOS_OFFLOAD_ROOT="/Volumes/YourExternalVolume"
 ```
 
-Preview the user-level plan:
+The examples below use `--migrate` to copy local files to empty images and retain a backup. Read [Existing local files](#existing-local-files) before choosing. Preview the user-level plan with the external disk connected.
 
 ```sh
 macos-offload repair \
   --root "$MACOS_OFFLOAD_ROOT" \
   --home "$HOME" \
   --scope user \
-  --install-shims \
+  --migrate --install-shims \
   --dry-run
 ```
 
@@ -61,7 +67,7 @@ macos-offload repair \
   --root "$MACOS_OFFLOAD_ROOT" \
   --home "$HOME" \
   --scope user \
-  --install-shims \
+  --migrate --install-shims \
   --load
 ```
 
@@ -79,7 +85,7 @@ macos-offload doctor \
 Use `mounts` when you want Apple tools to see their normal paths backed by APFS sparsebundles:
 
 ```sh
-macos-offload mounts install \
+macos-offload mounts install --migrate \
   --root "$MACOS_OFFLOAD_ROOT" \
   --home "$HOME" \
   --scope user \
@@ -93,17 +99,223 @@ macos-offload mounts status \
 
 Default command output is concise. It shows the human-readable steps and status that matter during normal use. Add `--verbose` when you need raw commands or the full mount-check list.
 
-`mounts install` rejects symlinked Apple paths. It also refuses to detach a mount that belongs to another backend. If a managed directory already contains data, the tool moves that data under:
+### Existing local files
 
-```text
-$MACOS_OFFLOAD_ROOT/Xcode/UserBackups/mounts/<timestamp>/
+Close Xcode and Simulator, shut down all simulators and stop builds before moving data. Use an APFS volume. If any selected local folder contains files, install and repair require an explicit choice, including in unattended scripts and dry runs.
+
+- `--migrate` makes a verified backup and copies its contents into an empty image. Allow room for both copies and extra space for image creation. An occupied image causes migration to stop without merging.
+- `--backup-only` makes the same backup and mounts the image without adding the local files to it. Your old local files will only be in the backup.
+
+Both choices retain the backup under `$MACOS_OFFLOAD_ROOT/Xcode/UserBackups/mounts/<operation-uuid>/<component>`. Verification checks names, file types, permissions, symlink targets and file contents. The tool rejects symlinked mount paths and refuses to detach another backend. Keep an independent backup as well. The images and these backups share a disk.
+
+### Restore, recover and eject
+
+To bring back the current **mounted image contents**, preview a restore. Check the space estimate, then repeat without `--dry-run`. Use `--only archives` for one component. Omit `--unload` for a partial restore.
+
+```sh
+macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --only archives --dry-run
+macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --unload --dry-run
 ```
 
-It never deletes backups for you.
+Restore verifies a staged copy on the internal disk and refuses to replace an occupied folder. A full restore removes the user installation. Images and backups stay on the SSD. Restore does not import files saved separately by `--backup-only`.
+
+If a migration or restore fails, the tool tries to undo the changes. An interrupted operation or failed user uninstall can leave a journal at `~/Library/Application Support/macos-offload/mount-operation.json`. Close busy tools, reconnect the same disk and preview recovery with the original home and configured root. Recovery checks the saved UUID even if macOS assigned another mount point.
+
+```sh
+macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run
+```
+
+Repeat without `--dry-run` to undo the unfinished operation. Keep the journal and any `.offload-<uuid>` folders until recovery finishes. Inspect retained staging copies before removing them yourself. If a copy failed, inspect the image before retrying migration. A partially populated image will block a new migration.
+
+Save your work before running `macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"`. Preview with `--dry-run`. Eject shuts down simulators in managed device sets, waits for shutdown, then sends SIGTERM to your processes whose executables are on the external volume, including tools outside the storage root. It flushes and detaches the images before ejecting the disk. If eject fails, leave the disk connected.
+
+### Components and profiles
+
+Each managed folder is a component. `macos-offload components` lists them, says which are installed, and says what happens to each while the disk is unplugged.
+
+| Component | Folder |
+| --- | --- |
+| `devices` | `~/Library/Developer/CoreSimulator/Devices` |
+| `derived-data` | `~/Library/Developer/Xcode/DerivedData` |
+| `archives` | `~/Library/Developer/Xcode/Archives` |
+| `device-support` | `~/Library/Developer/Xcode/iOS DeviceSupport` |
+| `previews` | `~/Library/Developer/Xcode/UserData/Previews` |
+| `test-devices` | `~/Library/Developer/XCTestDevices` |
+| `runtime-installers` | `$MACOS_OFFLOAD_ROOT/Xcode/RuntimeInstallers` (plain files) |
+| `xcode-apps` (yolo) | `~/Library/Developer/Offload/Xcodes` |
+| `runtimes` (yolo) | `~/Library/Developer/CoreSimulator/Profiles/Runtimes` |
+| `runtime-image` (explicit yolo choice) | `~/Library/Developer/Offload/RuntimeImage` |
+
+A first `mounts install` selects the six standard mounts, the installer directory and the default tool stores. To start with fewer folders, use `--only devices,derived-data` or exclude folders with `--except archives`. The `yolo` profile also allows components that can break running tools when unplugged. An explicit `mounts install --profile yolo` adds any missing standard components, the Xcode image, the writable runtime image and YOLO tool stores. If you already chose the read-only runtime it keeps that variant. A plain repeat install keeps the saved selection. Existing local data still requires a migration choice.
+
+The agent, status, flush, doctor and shims read the selection from `mounts.json`. An install from 0.3.3 keeps its three mounts (`devices`, `derived-data`, `archives`). Install or repair upgrades the file to schema version 2, which 0.3.3 refuses to read.
+
+- **Add folders** with `mounts install --only previews` or select a profile with `mounts repair --profile default --except previews`. Both commands keep existing components. On an existing install, `--except` alone adds nothing.
+- **Remove folders** with `mounts uninstall --only archives`. To keep just the named components and remove the rest, use `mounts uninstall --except devices,archives`. The data stays in the images. Removal unlocks the empty folders on the Mac. Removing or restoring `xcode-apps` also restores the Xcodes settings managed by this tool, even if other components remain installed.
+- **Remove the whole user install** with `mounts uninstall --scope user --unload`. This removes the agent and saved selection after all the mounts detach. Specify the same root and home you installed with.
+
+If adding components fails, the tool tries to detach the additions and restore the original folders and previous selection. If a mount stays busy, close the tool using it. Follow the recovery instructions when a journal remains.
+
+### Tool storage
+
+Homebrew, npm and npx keep their usual command names. Selecting `homebrew` installs a launcher at `~/.local/bin/brew`. Selecting `npm` installs `npm` and `npx` there. The launcher finds the next executable on PATH and checks the SSD identity on every invocation. It leaves the Homebrew prefix, `brew.env`, `.npmrc` and shell startup files alone.
+
+- Check `command -v brew`, `brew --cache` and `npm config get cache`. Put `~/.local/bin` before the package managers on PATH if needed. Absolute executable paths and applications with a separate PATH bypass the launchers. Homebrew settings files can override the cache location.
+- With the SSD absent, brew warns and uses its normal cache. The npm and npx launchers stop with exit code 69. A running server started through npx may still need files in that cache. Stop it before ejecting.
+- Installation refuses to overwrite an unrelated launcher. Uninstall removes only unchanged launchers. If the offload binary is missing, the launchers pass through to the underlying programs.
+
+Tool stores are ordinary directories under `$MACOS_OFFLOAD_ROOT/Tools`. Select them using the same profile and component flags as mounts. For the other tools, use `tools run` to apply settings to one command and its children. The command stops before starting the child if a selected store is unavailable. Commands launched separately keep their own settings.
+
+New Homebrew, Go, pip, uv, SwiftPM and Bun cache folders use `ID.noindex` as a Spotlight hint. The tool asks macOS to exclude these folders from backups and warns if it cannot verify the flag. Existing and adopted folders keep their names and settings. The tool leaves Spotlight privacy settings, the volume itself, Archives, devices, models, VM disks and `UserBackups` alone. Check your backup coverage separately before trusting the SSD with irreplaceable files.
+
+| Tier | IDs | Scope |
+| --- | --- | --- |
+| Default | `homebrew`, `uv`, `pip`, `bun`, `go` | Downloads, package caches, Go build and module caches |
+| Default | `cargo`, `gradle` | Cargo home including its registry, Gradle user home |
+| Default | `swiftpm` | Shared SwiftPM cache for build, test, run and package commands |
+| YOLO | `npm`, `pnpm` | npm and npx cache, pnpm store |
+| YOLO | `rustup`, `uv-python`, `mise`, `nvm` | Toolchain homes, with automatic downloads disabled where supported |
+| YOLO | `android-sdk`, `android-avd`, `playwright` | SDK, virtual devices and browser binaries |
+| YOLO | `ollama`, `huggingface` | Models for the Ollama server and Hugging Face caches |
+| YOLO | `orbstack`, `docker`, `colima` | Product-owned virtual disks and Colima home |
+| YOLO | `jetbrains` | IDE system directory per executable name |
+
+```sh
+macos-offload mounts install --profile yolo --only homebrew,npm,go,gradle,android-sdk,android-avd --dry-run
+macos-offload tools run go -- go env GOCACHE GOMODCACHE
+macos-offload tools adopt gradle "$MACOS_OFFLOAD_ROOT/ExistingGradle" --dry-run
+macos-offload tools run gradle,android-sdk,android-avd -- ./gradlew tasks
+macos-offload tools import go /path/to/cache-tree --dry-run
+macos-offload tools export go "$HOME/RecoveredGoCaches" --dry-run
+```
+
+Set `MACOS_OFFLOAD_ROOT` or pass `--root PATH` before the command separator. Apply a previewed install before using its stores. Close the affected tools before transferring data. `tools adopt` records an existing directory under the storage root by relative path. `tools import` copies into a fresh directory, verifies the copy and saves its location. Neither replaces a populated store. `tools export` copies to an unused path whose parent exists. The original stays in place. Export before removing a tool selection if you want a local copy. Restore and uninstall stop redirection and leave these directories on the SSD.
+
+Review whole tool homes before copying. Cargo and Gradle homes may contain credentials, settings and executable scripts. Use only a trusted disk. Keep the same pnpm store for a project, since changing it can cause pnpm to recreate dependencies. Run `tools run nvm -- nvm exec VERSION COMMAND` with an adopted nvm installation. Use `tools run ollama -- ollama serve` for the server. Pass the IDE executable directly for JetBrains and quit existing instances first.
+
+Use the product's storage controls to relocate virtual disks. Stop the product before adopting its existing directory. Docker Desktop and OrbStack require their configured directory and a nonempty `Docker.raw` or `data.img.raw` there before a managed command starts. Colima uses `COLIMA_HOME`. Use the Android device manager to move AVDs with absolute paths. VM stores support adoption only. The eject command checks for running VM processes and asks you to stop them. Launching a GUI directly bypasses the command checks.
+
+### When the external disk is unplugged
+
+The tool is built for a disk that can disappear at any time:
+
+- While no image is mounted, each empty managed folder is read-only (mode 0555). A build or simulator that runs without the disk fails with "Permission denied" instead of quietly writing to the internal disk. `mounts uninstall` makes the folders writable again. A folder containing local data stays untouched until you choose a data policy.
+- The agent writes pending data in every mounted image to the disk every 5 seconds. Data written less than about 5 seconds before an unplug can still be lost. `macos-offload mounts flush` does one flush now.
+- A quick reconnect can leave a dead attachment listed at the correct path. The agent, `mounts status` and `doctor --strict` check whether the mounted image still responds. The probe sets the root directory's existing timestamps and requests a full sync. The mount engine only forces a detach after confirming a device error on a managed image.
+- Before releasing a dead simulator image, the tool tries to shut down lingering devices in that set and waits for shutdown. If CoreSimulator cannot read the set, the agent logs the failure and continues recovery. It never requests a global shutdown or deletes a device.
+- The disk is found by its volume UUID, so it may come back under another name or mount path. The saved root does not change.
+- If the mount table or the list of attached images cannot be read, commands stop with an error. They never treat "unknown" as "not mounted".
+
+Use `macos-offload eject` before disconnecting. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
+
+### Xcodes and Xcode applications
+
+Xcodes owns installation, listing, selection and removal. To keep applications in a sparsebundle, install `xcode-apps` before setting up the profile. Otherwise Xcodes uses the external Xcode folder directly. Unplugging a running Xcode image can hang a compiler or crash a build. Close Xcode and eject first.
+
+```sh
+macos-offload mounts install --profile yolo --only xcode-apps --dry-run
+macos-offload xcodes install-profile --shell --app --dry-run
+macos-offload xcodes doctor
+macos-offload xcodes install 27.0 --dry-run
+macos-offload xcodes adopt "/Applications/Xcode.app" --dry-run
+macos-offload xcodes run Xcode.app -- xcodebuild -version
+```
+
+Remove `--dry-run` to apply a previewed command. The profile installs the user mount agent and sets `XCODES_DIRECTORY`. A running agent refreshes it at login. The optional `--shell` flag manages a marked block in a regular, user-owned `~/.zshrc`. The optional `--app` flag sets Xcodes.app's `installPath` and `localPath` preferences. Quit Xcodes.app first. Use `xcodes uninstall-profile` to restore prior settings independently of mounts. Full user uninstall does this too. If you change application storage or the SSD mount path, remove and reapply the settings to update fixed shell and app paths.
+
+The install command runs `xcodes download` followed by `xcodes install --path`. It sets the child process home to `Xcode/XcodesCLI` on the SSD so Xcodes can stage its archive and configuration there. It also sets a temporary directory on the SSD for extraction. Xcodes may prompt for sign-in again. Leave at least 40 GiB free for Xcode or 16 GiB for a runtime download. These are preflight estimates. Actual requirements vary.
+
+Adoption copies an existing Xcode, verifies the Apple signature and version and refuses to overwrite a destination. It keeps the original unless you confirm moving it to Trash in a terminal. It keeps the selected Xcode in place. Use the actual installed app name with `xcodes run` to set `DEVELOPER_DIR` for one command. If the selected external Xcode disappears, reconnect the disk or switch back to installed Command Line Tools yourself with `sudo xcode-select -s /Library/Developer/CommandLineTools`. The agent never runs that command.
+
+### External simulator runtimes
+
+Apple's system runtimes and `/Library/Developer/CoreSimulator` stay internal. Use `macos-offload xcodes runtime-download "iOS 27.0"` to download an installer using Xcodes. This alone does not install a runtime. Use trusted Apple files. Choose one of these two modes.
+
+**Writable runtimes** use an APFS sparsebundle. Existing user runtime folders require an explicit migration choice. To import an additional unpacked bundle, point to the actual `.simruntime` folder, for example on a mounted installer.
+
+```sh
+macos-offload mounts install --profile yolo --only runtimes --dry-run
+macos-offload xcodes runtime-import "/path/to/iOS.simruntime" --dry-run
+```
+
+**Read-only runtime** uses one Apple DMG containing `Library/Developer/CoreSimulator/Profiles/Runtimes`. Import it first, then attach it. The import copies the file to `Xcode/RuntimeInstallers/Runtime.dmg` and verifies the copy. Existing files are never replaced.
+
+```sh
+macos-offload xcodes runtime-import "/path/to/Runtime.dmg" --dry-run
+macos-offload mounts install --profile yolo --only runtime-image --dry-run
+```
+
+Apply each step before previewing the next. The simulator commands and managed simctl shims supply the image's `--profiles` path. Explicit profiles take precedence. Other applications, including Xcode's GUI, may not see this custom profile. To change variants, shut down simulators and uninstall the current runtime component first. The images and downloads stay on the SSD. Restore detaches a read-only image and leaves the installer on the SSD.
+
+### Sleep, wake and recovery notifications
+
+For ordinary sleep the agent has a ten-second preparation budget. It flushes managed images and the SSD, tries to detach idle images without force, checks that their attachments disappeared and flushes the SSD again. The agent flushes the SSD even when only tool stores or installer downloads are selected. Active sessions and busy images can stay mounted. If a sync stalls, the Mac can sleep before it completes. **Sleep alone never means the SSD is safe to unplug.**
+
+When you intend to disconnect, save your work and close Xcode. Preview with `macos-offload eject --sleep --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run`. Remove `--dry-run` to perform the eject and request sleep. This uses the simulator shutdown and tool termination behavior described above. Detected active Xcode sessions, builds, tests and device operations block the request. The tool requests sleep only after checking that the external APFS volume and backing devices have disappeared. If a step fails, check `mounts status` before retrying. Some tools may already have stopped or the disk may already be ejected.
+
+After macOS signals that wake is complete, the agent waits half a second and looks up the SSD by its saved UUID. It checks surviving mounts, reattaches missing images and verifies the APFS mounts and their backing images before reporting ready. For a delayed SSD it retries after 1, 2, 4, 8, 15 and 30 seconds. Disk events can restart recovery. Reconnect an ejected SSD or unlock an encrypted one in macOS. The agent does not unlock disks or relaunch apps or simulators. A different volume at the same path blocks recovery.
+
+Run `macos-offload mounts status` for current readiness and the last sleep and wake results. An incomplete result means the agent could not confirm a step before the deadline or an interruption. The JSON report includes `lifecycle.lastSleep`.
+
+The agent checks for local files when reconciliation fails and every 30 seconds while a mount is absent. If a folder contains files, the agent leaves them alone and sends a macOS notification with a repair command. Reconnect the SSD, close Xcode and Simulator, shut down simulators and review the plan first.
+
+```sh
+macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --backup-only --dry-run
+```
+
+Remove `--dry-run` to preserve the local files in a separate verified backup and reconnect the existing image. Nothing is merged. If a notification is hidden, the same command is in the agent log.
+
+For a mounted simulator device set, the agent watches runtime availability. If a previously available runtime disappears and returns, the agent attempts a normal remount of the device image once the set is idle. It skips busy sets and retries later. The agent attaches runtime storage before device sets, and preserves it when a dependent simulator is busy.
+
+### What the shims do
+
+Installation checks all three script paths before writing. It preserves unrelated files and edited wrappers. If a conflict is reported, inspect the named path and choose another `--shim-dir` or move your script yourself.
+
+The shims decide first what a command needs, then run the real tool in place of themselves, so input, signals, live output and exit codes are the tool's own.
+
+- Commands that never touch the managed folders run exactly as typed and never look at the disk: `xcodebuild -version`, `-license`, `-runFirstLaunch`, `-downloadPlatform`, `-create-xcframework`, `xcrun --find`, `simctl help`, `simctl list runtimes`, and others. The optional runtime images require the SSD for runtime queries through the shims. Unrelated tools pass through `xcrun`, such as `xcrun clang` or `xcrun swift`.
+- Queries and exports such as `xcodebuild -list`, `-showBuildSettings` or `-exportArchive` use the disk when it is there. Without it they still run, after one warning line on stderr.
+- Builds and simulator commands that need a selected folder require the disk. When it is absent, the shim prints the reason and exits with code 69. A build that names its own `-derivedDataPath` on the Mac still runs, unless it uses a simulator. An archive also needs its own `-archivePath`.
+- When the disk is connected but its storage cannot be made ready, the shim says so, points to `macos-offload mounts status`, and exits with the code of that error.
+- Your arguments are never replaced or dropped. For an `xcodebuild` command that loads a project and does not name its own `-clonedSourcePackagesDirPath`, the shim adds one on the disk. It sets `TMPDIR` to the disk, and `NSUnbufferedIO=YES` for `xcodebuild` unless you set that variable yourself.
+- `MACOS_OFFLOAD_SHIM_BYPASS=1` runs the real tool untouched. If the `macos-offload` binary is removed, the shims run the real tools with no checks, and `macos-offload doctor --require-shims` reports that as a failure.
+
+### When the external disk fills up
+
+When the disk has no room left, macOS ejects the image that is being written and unflushed data is lost. The agent mounts the image again when it can.
+
+`mounts install` puts a 2 GB reserve file at `$MACOS_OFFLOAD_ROOT/Xcode/.macos-offload-reserve` when the disk has at least 4 GB free. `mounts status` warns below 5 GB free and fails below 1 GB. To recover from a full disk:
+
+```sh
+macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --release
+macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user
+# delete what you do not need, then put the reserve back
+macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore
+```
+
+An existing reserve keeps its size. For another size, release it and run `--restore --size-mb N`.
+
+The tool uses `diskutil image` when `create blank` supports `--fs`. On systems such as macOS 15 that lack this option, it uses `hdiutil` for image creation and attachment. Before formatting a new image, the tool checks its device against the attachment inventory. If cleanup cannot be confirmed after a failure, keep the reported image and inspect it in Disk Utility before retrying.
+
+### Compact detached images
+
+Keep the SSD connected. Quit tools using the image and make sure it is detached. An active agent can remount it. Preview the selected images first.
+
+```sh
+macos-offload mounts compact --only device-support --root "$MACOS_OFFLOAD_ROOT" --dry-run
+```
+
+Omit `--dry-run` to reclaim unused bands with `hdiutil compact`. Without `--only`, the command checks every installed writable sparsebundle. It refuses to start if a selected image is attached, missing, linked or on a different volume. It never forces a detach. Free space recovered varies, and a failure on a later image leaves earlier compactions in place.
+
+### Encrypted volumes
+
+If the saved SSD is locked, unlock it in Finder or Disk Utility. The agent waits for the volume and checks its UUID again. The CLI never requests or stores a passphrase.
 
 ## Verification
 
-`mounts verify` runs the mount flow in a disposable scratch root:
+For a saved installation, `doctor` checks the selected storage even if you never ran `init`. Add `--strict` to check launchd and legacy system jobs. CI runs user verification on a disposable APFS image, including `doctor --skip-simctl`, then verifies cleanup and detaches the image.
+
+`mounts verify --mode user` runs the mount flow inside a scratch folder, with its own temporary home. It does not touch your real home:
 
 ```sh
 macos-offload mounts verify \
@@ -111,7 +323,14 @@ macos-offload mounts verify \
   --mode user
 ```
 
-`--mode e2e` can also recreate a disposable simulator, but only when `--allow-sim-delete` is set.
+`--mode e2e` is different. It is not disposable: it installs into your real home, loads the LaunchAgent, and uninstalls again. Only the disk images live in the scratch folder. Run it only on a machine with no install, such as a CI runner. It needs `--allow-sim-delete`, and it refuses to start, without changing anything, when:
+
+- a folder of any component in your home contains anything, or is a symbolic link
+- a `macos-offload` LaunchAgent is installed or loaded, or `mounts.json` or `mount-state.json` already exists
+- a managed path is mounted or linked, the mount table is unreadable, or launchd cannot confirm that both agents are absent
+- an operation journal, saved Xcodes settings or an existing `~/.local/bin/brew` launcher is present
+
+In both modes the scratch folder is kept, its path is printed, and the command exits non-zero when uninstall fails, when `Xcode/UserBackups` exists (even if empty), when the scratch directory changes identity, or when a mount or attachment remains. In `e2e` mode the same happens when the LaunchAgent is still loaded after uninstall. Remove it yourself after you have looked inside.
 
 ## Retire Legacy System Mounts
 
@@ -155,7 +374,7 @@ macos-offload sim reset \
   --screenshot /tmp/orlix-verify.png
 ```
 
-`sim reset --verify` deletes the simulator with that name, creates a fresh one, boots it, waits for bootstatus, runs a command inside the simulator, and captures a screenshot. That is the proof that the simulator is usable, not just listed.
+Both `sim recreate` and `sim reset` replace a simulator by exact name. Multiple matches stop the command. The new device gets a fresh UDID before the original is removed. With `sim reset --verify`, the replacement must boot, return a response and complete a screenshot command first. If a check fails, the original stays and the replacement can remain too. Inspect both UDIDs with `sim devices --all` before retrying. A successful reset deletes the original device and its data.
 
 ## Command Groups
 
@@ -166,8 +385,8 @@ macos-offload init
 macos-offload mount devices
 macos-offload unmount devices
 macos-offload install-shims
-macos-offload mounts install|repair|status|verify|uninstall
-macos-offload xcodes install-profile|doctor|env
+macos-offload mounts install|repair|status|verify|uninstall|restore|recover|eject|compact|flush|reserve
+macos-offload xcodes install-profile|uninstall-profile|doctor|env|install|adopt|run|runtime-download|runtime-import
 macos-offload sim runtimes|devices|recreate|reset|verify|open
 ```
 

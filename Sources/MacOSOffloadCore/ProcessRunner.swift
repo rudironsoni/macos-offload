@@ -81,12 +81,14 @@ public struct SystemCommandRunner: CommandRunning {
         environment: [String: String],
         timeoutSeconds: TimeInterval?
     ) throws -> ProcessResult {
+        let timeoutSeconds = try PowerWindow.limit(timeoutSeconds)
         var mergedEnvironment = ProcessInfo.processInfo.environment
         for (key, value) in environment {
             mergedEnvironment[key] = value
         }
 
         let spawned = try Self.spawnLock.withLock {
+            try PowerWindow.check()
             let stdoutPipe = Pipe()
             let stderrPipe = Pipe()
             try markCloseOnExec(stdoutPipe)
@@ -113,7 +115,8 @@ public struct SystemCommandRunner: CommandRunning {
         var timedOut = false
         if let timeoutSeconds {
             let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
-            while waitpid(processID, &status, WNOHANG) == 0, Date() < deadline {
+            while waitpid(processID, &status, WNOHANG) == 0, Date() < deadline,
+                  PowerWindow.current?.valid() != false {
                 Thread.sleep(forTimeInterval: 0.01)
             }
 
@@ -181,7 +184,15 @@ public struct SystemCommandRunner: CommandRunning {
         posix_spawn_file_actions_addclose(&fileActions, stdoutWrite)
         posix_spawn_file_actions_addclose(&fileActions, stderrWrite)
 
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP))
+        // A probe spawned while another task has a store open must not pin that
+        // volume or inherit its lifecycle lock. Retain stdin and the two dup2s.
+        if fcntl(STDIN_FILENO, F_GETFD) != -1 {
+            posix_spawn_file_actions_addinherit_np(&fileActions, STDIN_FILENO)
+        }
+        let flags = Int16(POSIX_SPAWN_SETPGROUP) | Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)
+        guard posix_spawnattr_setflags(&attributes, flags) == 0 else {
+            throw CommandError("cannot isolate child file descriptors", exitCode: 71)
+        }
         posix_spawnattr_setpgroup(&attributes, 0)
 
         let argv = ([executable] + arguments).map { strdup($0) }
@@ -250,8 +261,10 @@ private final class ProcessOutputCapture: @unchecked Sendable {
     }
 
     func start() {
+        // Synchronous callers can occupy every cooperative worker while waiting
+        // for finish(). Pipe readers must be able to run independently.
         group.enter()
-        DispatchQueue.global(qos: .utility).async { [self] in
+        Thread.detachNewThread { [self] in
             drain(
                 descriptor: stdout.fileHandleForReading.fileDescriptor,
                 append: { self.stdoutData.append($0) }
@@ -260,7 +273,7 @@ private final class ProcessOutputCapture: @unchecked Sendable {
         }
 
         group.enter()
-        DispatchQueue.global(qos: .utility).async { [self] in
+        Thread.detachNewThread { [self] in
             drain(
                 descriptor: stderr.fileHandleForReading.fileDescriptor,
                 append: { self.stderrData.append($0) }

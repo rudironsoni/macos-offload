@@ -2,13 +2,21 @@ import Foundation
 
 public enum MountStatusFormatter {
     public static func messages(for report: MountStatusReport) -> [String] {
+        var history: [String] = []
+        if let sleep = report.lifecycle?.lastSleep {
+            history.append("Last sleep \(sleep.startedAt.ISO8601Format()) - \(sleep.summary)")
+            for (id, result) in sleep.components.sorted(by: { $0.key < $1.key }) {
+                history.append("  \(id) - \(result)")
+            }
+            if let wake = sleep.wake { history.append("Last wake - \(wake)") }
+        }
         if let lifecycle = report.lifecycle, lifecycle.state != .ready {
             let detail = lifecycle.lastError.map { ": \($0)" } ?? ""
-            return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"]
+            return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"] + history
         }
         let problemChecks = report.checks.filter { $0.status != .pass }
         if !problemChecks.isEmpty {
-            return problemChecks.map(\.humanLine)
+            return problemChecks.map(\.humanLine) + history
         }
 
         var messages: [String] = []
@@ -22,9 +30,26 @@ public enum MountStatusFormatter {
         }
 
         if messages.isEmpty, report.passed {
-            return ["OK all configured mount checks passed"]
+            messages = ["OK all configured mount checks passed"]
         }
-        return messages
+        return messages + history + availableMessages(for: report)
+    }
+
+    /// One line about what this version could also move, when the install is healthy.
+    private static func availableMessages(for report: MountStatusReport) -> [String] {
+        guard let components = report.components, components.contains(where: \.installed) else {
+            return []
+        }
+        func line(_ tier: ComponentTier, _ label: String, _ extra: String) -> String? {
+            let hasRuntime = components.contains { $0.installed && $0.id == "runtime-image" }
+            let ids = components.filter { !$0.installed && $0.supported && $0.tier == tier && $0.id != "runtime-image" && !(hasRuntime && $0.id == "runtimes") }.map(\.id)
+            return ids.isEmpty ? nil
+                : "\(label): \(ids.joined(separator: ", ")). To add: macos-offload mounts install\(extra) --only \(ids.joined(separator: ","))"
+        }
+        return [
+            line(.standard, "NOTE not installed", ""),
+            line(.yolo, "NOTE not installed, risky when unplugged", " --profile yolo")
+        ].compactMap { $0 }
     }
 
     private static func message(for check: DoctorCheck) -> String? {
@@ -70,7 +95,7 @@ public enum MountStatusFormatter {
         case "xcode-apps":
             return "Xcode applications"
         default:
-            return id
+            return Components.component(id)?.title ?? id
         }
     }
 }

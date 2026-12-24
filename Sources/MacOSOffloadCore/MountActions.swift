@@ -1,9 +1,12 @@
 import Darwin
 import Foundation
+import OSLog
 
 public struct MountStatusReport: Codable, Equatable, Sendable {
     public let checks: [DoctorCheck]
     public let lifecycle: MountLifecycleSnapshot?
+    /// Every component of this version, with whether this install has it.
+    public let components: [ComponentStatus]?
 
     public var passed: Bool {
         checks.allSatisfy { $0.status != .fail }
@@ -15,43 +18,138 @@ public struct MountStatusReport: Codable, Equatable, Sendable {
             + (lifecycle.map { $0.state == .ready ? 0 : 1 } ?? 0)
     }
 
-    public init(checks: [DoctorCheck], lifecycle: MountLifecycleSnapshot? = nil) {
+    public init(checks: [DoctorCheck], lifecycle: MountLifecycleSnapshot? = nil, components: [ComponentStatus]? = nil) {
         self.checks = checks
         self.lifecycle = lifecycle
+        self.components = components
     }
 }
 
 public struct MountActions {
-    private let runner: CommandRunning
-    private let fileManager: FileManager
+    /// Mode of a mount folder while nothing is mounted on it. Read-only, so that tools fail
+    /// cleanly when the disk is unplugged, not fill the internal disk with stray data.
+    static let lockedMode = 0o555
 
-    public init(runner: CommandRunning = SystemCommandRunner(), fileManager: FileManager = .default) {
+    let runner: CommandRunning
+    let fileManager: FileManager
+    let state: MountStateReading
+    private let images: DiskImageTool
+    private let reserve: SpaceReserve
+    private let probe: MountProbing
+
+    public init(
+        runner: CommandRunning = SystemCommandRunner(),
+        fileManager: FileManager = .default,
+        state: MountStateReading? = nil,
+        reserve: SpaceReserve = SpaceReserve(),
+        probe: MountProbing? = nil
+    ) {
+        self.probe = probe ?? MountProbeFactory.matching(runner)
         self.runner = runner
         self.fileManager = fileManager
+        self.state = state ?? MountStateFactory.matching(runner)
+        self.images = DiskImageTool(runner: runner)
+        self.reserve = reserve
     }
 
-    public func install(config: StorageConfig, toolPath: String, scope: LaunchdScope, load: Bool, dryRun: Bool) throws -> [String] {
+    public func install(
+        config: StorageConfig,
+        toolPath: String,
+        scope: LaunchdScope,
+        load: Bool,
+        dryRun: Bool,
+        components request: ComponentRequest = .none,
+        localData: LocalDataPolicy = .requireChoice,
+        beforeCommit: @escaping () throws -> [String] = { [] },
+        rollbackSetup: (() throws -> Void)? = nil
+    ) throws -> [String] {
         if scope == .system {
             throw CommandError(
                 "system mounts are retired because CoreSimulator system paths must remain on the internal volume",
                 exitCode: 78
             )
         }
-        if scope == .all, legacySystemIsActive(config: config) {
+        if scope == .all, try legacySystemIsActive(config: config) {
             throw CommandError(
                 "legacy system mounts are still active; retire them with mounts uninstall --scope system --unload --on-reboot, then restart",
                 exitCode: 78
             )
         }
-        try preflight(scope: scope, dryRun: dryRun)
-        var actions: [String] = []
-        actions.append(contentsOf: try reconcile(config: config, dryRun: dryRun, createImages: true))
-        actions.append(contentsOf: try installLaunchd(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun))
-        return actions
+        let work = {
+            try MountOperation.requireClear(config)
+            try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
+            let plan = try componentPlan(request, config: config)
+            try Components.requireSupported(plan.target)
+            let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
+            let launchers = ToolLaunchers(config: config, ids: plan.target)
+            var undo: [() throws -> Void] = []
+            do {
+                _ = try launchers.install(toolPath, dryRun: true, undo: &undo)
+                return try plan.notes + installWithData(config: config, selection: selection, policy: localData, dryRun: dryRun) {
+                    let setup = try beforeCommit()
+                    let scripts = try launchers.install(toolPath, dryRun: dryRun, undo: &undo)
+                    return try setup + scripts + installLaunchd(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
+                }
+            } catch {
+                let failure = error
+                for revert in undo.reversed() { try? revert() }
+                do { try rollbackSetup?() }
+                catch { throw CommandError("\(describe(failure)). Settings rollback failed: \(describe(error)). Run xcodes uninstall-profile.") }
+                throw failure
+            }
+        }
+        // Plan and publish under the same lock as agent reconciliation and removal.
+        return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
     }
 
-    public func repair(config: StorageConfig, toolPath: String, scope: LaunchdScope, load: Bool, dryRun: Bool) throws -> [String] {
-        try install(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
+    public func repair(
+        config: StorageConfig,
+        toolPath: String,
+        scope: LaunchdScope,
+        load: Bool,
+        dryRun: Bool,
+        components request: ComponentRequest = .none,
+        localData: LocalDataPolicy = .requireChoice
+    ) throws -> [String] {
+        try install(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: localData)
+    }
+
+    /// The components an install or repair works on, and what to tell the user about it.
+    ///
+    /// - First install: what was asked for, or the default profile.
+    /// - Existing install, nothing asked for: what is installed. An upgrade never adds a mount
+    ///   by itself.
+    /// - Existing install, something asked for: what is installed plus what was asked for.
+    ///   Install never removes a component; that is `mounts uninstall --only`.
+    public func componentPlan(_ request: ComponentRequest, config: StorageConfig) throws -> (target: [String], notes: [String]) {
+        guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) else {
+            return (try Components.select(request), [])
+        }
+        let current = try Components.installedIDs(saved: saved)
+        guard !request.isEmpty else {
+            return (current, [])
+        }
+        var requested = try Components.select(request)
+        // Both runtime variants fill the same profile slot.
+        if current.contains("runtime-image"), request.only == nil {
+            requested.removeAll { $0 == "runtimes" }
+        }
+        if request.profile == nil, request.only == nil {
+            return (current, ["--except alone leaves an existing install unchanged. Use --profile default to add components."])
+        }
+        let target = Components.all.map(\.id).filter { current.contains($0) || requested.contains($0) }
+        try Components.validateVariants(target)
+        let kept = current.filter { !requested.contains($0) }
+        let notes = kept.isEmpty ? [] : [
+            "\(kept.joined(separator: ", ")) stays installed. To remove it: macos-offload mounts uninstall --only \(kept.joined(separator: ","))"
+        ]
+        return (target, notes)
+    }
+
+    /// The components of one reconcile, and the profile name to save with them.
+    struct Selection {
+        let ids: [String]
+        let profile: String?
     }
 
     public func reconcile(
@@ -59,67 +157,389 @@ public struct MountActions {
         dryRun: Bool,
         createImages: Bool = false
     ) throws -> [String] {
+        let work = {
+            try MountOperation.requireClear(config)
+            return try reconcileLocked(config: config, dryRun: dryRun, createImages: createImages, selection: nil)
+        }
+        return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
+    }
+
+    /// The agent and shims can outlive an uninstall. Check under the same lock so a
+    /// queued wakeup cannot recreate a configuration or mount old images.
+    func reconcileInstalled(config: StorageConfig) throws {
+        try MountLifecycleFiles.withLock(config: config, fileManager: fileManager) {
+            try MountOperation.requireClear(config)
+            guard try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) != nil else {
+                return
+            }
+            _ = try reconcileLocked(config: config, dryRun: false, createImages: false, selection: nil)
+        }
+    }
+
+    func reconcileLocked(
+        config: StorageConfig,
+        dryRun: Bool,
+        createImages: Bool,
+        selection: Selection?,
+        finish: () throws -> [String] = { [] }
+    ) throws -> [String] {
+        let ids = try selection?.ids
+            ?? Components.installedIDs(saved: MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager))
+        try Components.requireSupported(ids)
         if dryRun {
-            return try reconcileUnlocked(
+            var actions = try reconcileUnlocked(
                 config: config,
+                mounts: Components.mounts(ids: ids, config: config),
                 dryRun: true,
                 createImages: createImages
             )
+            let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+            actions += try ToolStorage.prepare(ids, config, saved, create: createImages, dryRun: true)
+            if createImages {
+                actions.append(contentsOf: try reserve.ensure(config: config, dryRun: true, fileManager: fileManager))
+            }
+            return try actions + finish()
         }
 
-        return try MountLifecycleFiles.withLock(config: config, fileManager: fileManager) {
-            do {
-                let volumeUUID = try verifyRootIdentity(config: config)
-                try writeLifecycleSnapshot(
-                    snapshot: MountLifecycleSnapshot(
-                        state: .reconciling,
-                        rootPath: config.root,
-                        volumeUUID: volumeUUID,
-                        mountedIDs: []
-                    ),
-                    config: config
-                )
-                let actions = try reconcileUnlocked(
-                    config: config,
-                    dryRun: false,
-                    createImages: createImages
-                )
-                let mountedIDs = try verifiedMountedIDs(config: config)
-                try writeLifecycleSnapshot(
-                    snapshot: MountLifecycleSnapshot(
-                        state: .ready,
-                        rootPath: config.root,
-                        volumeUUID: volumeUUID,
-                        mountedIDs: mountedIDs
-                    ),
-                    config: config
-                )
-                return actions
-            } catch {
-                let message = (error as? CommandError)?.message ?? error.localizedDescription
-                let state: MountLifecycleState
-                if message.contains("not available") {
-                    state = .waitingForVolume
-                } else if message.contains("UUID") {
-                    state = .blockedWrongVolume
-                } else if message.contains("different backend") {
-                    state = .blockedWrongBackend
-                } else {
-                    state = .failed
+        var rollback: AdditionRollback?
+        do {
+            let volume = try resolveVolume(config: config, initialSelection: selection)
+            let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+            if let selection, let saved {
+                let current = try Components.installedIDs(saved: saved)
+                let additions = Set(ids).subtracting(current)
+                let updated = saved.with(components: ids, profile: selection.profile)
+                if updated != saved {
+                    // Record the full set before changing any folder. Even an interrupted
+                    // rollback must leave the agent able to find a busy image.
+                    try MountLifecycleFiles.write(configuration: updated, config: config, fileManager: fileManager)
+                    if !additions.isEmpty {
+                        rollback = AdditionRollback(
+                            previous: saved, additions: additions, resolved: volume.config,
+                            wasReady: MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.state == .ready
+                        )
+                    }
                 }
-                try? writeLifecycleSnapshot(
-                    snapshot: MountLifecycleSnapshot(
-                        state: state,
-                        rootPath: config.root,
-                        volumeUUID: nil,
-                        mountedIDs: [],
-                        lastError: message
-                    ),
-                    config: config
+            }
+            try writeLifecycleSnapshot(
+                snapshot: MountLifecycleSnapshot(
+                    state: .reconciling,
+                    rootPath: volume.config.root,
+                    volumeUUID: volume.uuid,
+                    mountedIDs: []
+                ),
+                config: config
+            )
+            if ids.contains("runtime-installers") {
+                let folder = volume.config.runtimeInstallers
+                try StorageTransfer.checkPath(folder, below: volume.config.root)
+                if createImages { try fileManager.createDirectory(atPath: folder, withIntermediateDirectories: true) }
+                guard fileManager.fileExists(atPath: folder) else {
+                    throw CommandError("missing runtime download folder, run mounts repair", exitCode: 78)
+                }
+            }
+            var reattached: [String] = []
+            var actions = try volume.notes + ToolStorage.prepare(ids, volume.config, saved, create: createImages, dryRun: false)
+            let mounts = Components.mounts(ids: ids, config: volume.config)
+            actions.append(
+                contentsOf: try reconcileUnlocked(
+                    config: volume.config,
+                    mounts: mounts,
+                    dryRun: false,
+                    createImages: createImages,
+                    rollback: rollback,
+                    onAttach: { reattached.append($0) }
                 )
-                throw error
+            )
+            let mountedIDs = try verifiedMountedIDs(mounts: mounts)
+            var recovery = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.lastSleep
+            if var report = recovery, report.recoveredAt == nil, report.volumeUUID == volume.uuid {
+                let table = try state.mounts()
+                for mount in mounts {
+                    try PowerWindow.check()
+                    guard let entry = table.entry(at: mount.mountPoint),
+                          entry.fileSystem.lowercased() == "apfs", !entry.ownersIgnored,
+                          !probe.isDead(mountPoint: mount.mountPoint) else {
+                        throw CommandError("cannot verify APFS mount after wake for \(mount.id)", exitCode: 69)
+                    }
+                }
+                report.wake = "ready, \(reattached.count) reattached, \(mountedIDs.count - reattached.count) existing verified"
+                report.recoveredAt = Date()
+                recovery = report
+            }
+            actions += try finish()
+            if createImages {
+                // The reserve is a convenience. It must never fail an install whose
+                // images are already mounted.
+                do {
+                    actions.append(contentsOf: try reserve.ensure(config: volume.config, dryRun: false, fileManager: fileManager))
+                } catch {
+                    actions.append("skipped the free-space reserve: \(describe(error))")
+                }
+            }
+            var ready = MountLifecycleSnapshot(state: .ready, rootPath: volume.config.root,
+                                               volumeUUID: volume.uuid, mountedIDs: mountedIDs)
+            ready.lastSleep = recovery
+            try writeLifecycleSnapshot(snapshot: ready, config: config)
+            return actions
+        } catch {
+            try PowerWindow.check()
+            var message = (error as? CommandError)?.message ?? error.localizedDescription
+            if let rollback {
+                let result = rollbackAdditions(rollback, config: config)
+                message += result.message
+                if result.ready {
+                    throw CommandError(message, exitCode: (error as? CommandError)?.exitCode ?? 70)
+                }
+            }
+            let state: MountLifecycleState
+            if message.hasPrefix(Self.lockedVolume) {
+                state = .waitingForVolume
+            } else if message.hasPrefix(Self.rootUnavailable) {
+                state = .waitingForVolume
+                // The disk is gone. Images that are still attached are dead weight: an idle
+                // mount can stay listed, accept writes that are lost, and block the next
+                // attach. Release the dead ones so the locked folders show through.
+                do {
+                    let effective = effectiveConfig(config)
+                    _ = try releaseOrphanedAttachments(config: effective, dryRun: false)
+                    try lockEmptyBareMountFolders(config: effective)
+                } catch {
+                    message += "; " + ((error as? CommandError)?.message ?? error.localizedDescription)
+                }
+            } else if message.contains("UUID") {
+                state = .blockedWrongVolume
+            } else if message.contains("different backend") {
+                state = .blockedWrongBackend
+            } else {
+                state = .failed
+            }
+            try? writeLifecycleSnapshot(
+                snapshot: MountLifecycleSnapshot(
+                    state: state,
+                    rootPath: config.root,
+                    volumeUUID: nil,
+                    mountedIDs: [],
+                    lastError: message
+                ),
+                config: config
+            )
+            if rollback != nil {
+                throw CommandError(message, exitCode: (error as? CommandError)?.exitCode ?? 70)
+            }
+            throw error
+        }
+    }
+
+    private static let lockedVolume = rootUnavailable + " (encrypted SSD locked)"
+    static let rootUnavailable = "configured external root is not available"
+
+    /// The configuration with the root where the volume is mounted right now. The volume is
+    /// found by its UUID, so a volume that came back as "/Volumes/Name 1" is still found.
+    /// Returns the given configuration when there is no saved identity, when the given root is
+    /// not the saved one, or when the volume is absent. Checks nothing: see `resolvedConfig`.
+    public func effectiveConfig(_ config: StorageConfig) -> StorageConfig {
+        (try? currentLocation(config)) ?? config
+    }
+
+    private func currentLocation(_ config: StorageConfig) throws -> StorageConfig {
+        guard let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
+              PathMatching.same(saved.rootPath, config.root),
+              let root = try relocatedRoot(saved: saved),
+              fileManager.fileExists(atPath: root) else {
+            return config
+        }
+        return config.replacingRoot(root)
+    }
+
+    /// Like `effectiveConfig`, but with every identity check of a reconcile: the root must be
+    /// the saved one and must sit on the volume with the saved UUID. Without a saved identity
+    /// the given configuration is returned as it is. Writes nothing.
+    public func resolvedConfig(_ config: StorageConfig) throws -> StorageConfig {
+        guard try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) != nil else {
+            return config
+        }
+        return try resolveVolume(config: config, persistRelocation: false).config
+    }
+
+    /// Releases what an unplugged disk leaves behind, and nothing else.
+    ///
+    /// Only attachments whose image file is gone are looked at. That alone proves nothing (a
+    /// volume renamed while mounted looks the same), so:
+    /// - mounted on a managed folder: force-ejected only when the probe proves the mount dead;
+    /// - one of this install's images, attached but not mounted: ejected without force;
+    /// - anything else, including an image mounted somewhere unrelated: left alone.
+    public func releaseOrphanedAttachments(config: StorageConfig, dryRun: Bool) throws -> [String] {
+        var actions: [String] = []
+        let managedMounts = try ManagedMounts.installed(config: config, fileManager: fileManager)
+        for attachment in try state.attachments() where isGone(attachment.imagePath) {
+            let managedMountPoints = attachment.mountPoints.filter { mountPoint in
+                managedMounts.contains { PathMatching.same($0.mountPoint, mountPoint) }
+            }
+            if !managedMountPoints.isEmpty {
+                guard managedMountPoints.count == attachment.mountPoints.count,
+                      managedMountPoints.allSatisfy({ point in
+                          managedMounts.contains { PathMatching.same($0.mountPoint, point)
+                              && Self.isImage(attachment.imagePath, of: $0, root: config.root) }
+                      }) else { continue }
+                if dryRun {
+                    actions.append("release \(managedMountPoints.joined(separator: ", ")) if it no longer answers")
+                } else if managedMountPoints.allSatisfy({ probe.isDead(mountPoint: $0) }) {
+                    for mount in managedMounts where managedMountPoints.contains(where: { PathMatching.same($0, mount.mountPoint) }) {
+                        try stopZombies(in: mount, attachment: attachment)
+                    }
+                    guard try state.attachments().contains(attachment) else { continue }
+                    actions.append(contentsOf: try eject(attachment, force: true, dryRun: false))
+                }
+            } else if attachment.mountPoints.isEmpty,
+                      managedMounts.contains(where: { Self.isImage(attachment.imagePath, of: $0, root: config.root) }) {
+                // Not mounted, so nothing can be cut off. A failure here is not worth an error.
+                if let released = try? eject(attachment, force: false, dryRun: dryRun) {
+                    actions.append(contentsOf: released)
+                }
             }
         }
+        return actions
+    }
+
+    /// True for the configured image path, and for the same image seen through another mount
+    /// path of the volume ("/Volumes/Name 1/..."): the path below the root is the same.
+    private static func isImage(_ imagePath: String, of managedMount: ManagedMount, root: String) -> Bool {
+        if PathMatching.same(imagePath, managedMount.imagePath) {
+            return true
+        }
+        guard managedMount.imagePath.hasPrefix(root) else {
+            return false
+        }
+        let suffix = String(managedMount.imagePath.dropFirst(root.count))
+        return suffix.hasPrefix("/") && suffix.count > 1 && imagePath.hasSuffix(suffix)
+    }
+
+    /// "Gone" means the path does not exist. A path that cannot be examined (no permission, an
+    /// unreachable share) is not gone.
+    private func isGone(_ path: String) -> Bool {
+        var info = stat()
+        guard lstat(path, &info) != 0 else {
+            return false
+        }
+        return errno == ENOENT || errno == ENOTDIR
+    }
+
+    /// A folder under a mount made by 0.3.3 is writable. Once its image is away, lock it like
+    /// every other bare mount folder. A folder that holds data is left exactly as it is.
+    private func lockEmptyBareMountFolders(config: StorageConfig) throws {
+        let mounts = try state.mounts()
+        for managedMount in try ManagedMounts.installed(config: config, fileManager: fileManager) {
+            var isDirectory: ObjCBool = false
+            guard mounts.entry(at: managedMount.mountPoint) == nil,
+                  !isSymlink(managedMount.mountPoint),
+                  fileManager.fileExists(atPath: managedMount.mountPoint, isDirectory: &isDirectory),
+                  isDirectory.boolValue,
+                  (try? fileManager.contentsOfDirectory(atPath: managedMount.mountPoint))?.isEmpty == true else {
+                continue
+            }
+            try rejectSymlink(managedMount.mountPoint)
+            try fileManager.setAttributes([.posixPermissions: Self.lockedMode], ofItemAtPath: managedMount.mountPoint)
+        }
+    }
+
+    /// Removal can run offline. Accept only the configured root or its verified relocation.
+    func uninstallConfig(_ given: StorageConfig, dryRun: Bool) throws -> StorageConfig {
+        guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
+            return given
+        }
+        let config: StorageConfig
+        if PathMatching.same(saved.rootPath, given.root) {
+            config = dryRun ? given : effectiveConfig(given)
+        } else {
+            guard let relocated = try relocatedRoot(saved: saved), PathMatching.same(relocated, given.root) else {
+                throw CommandError("configured external root mismatch: expected \(saved.rootPath), found \(given.root)", exitCode: 78)
+            }
+            config = given
+        }
+        if !dryRun, fileManager.fileExists(atPath: config.root) {
+            let detected = try detectVolume(of: config.root)
+            guard detected.uuid.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame else {
+                throw CommandError("external volume UUID mismatch at \(config.root)", exitCode: 78)
+            }
+        }
+        return config
+    }
+
+    /// Takes single components out of an install. The agent and the other components stay.
+    /// The data stays in the image on the disk; the folder becomes an ordinary empty folder.
+    public func uninstall(components request: ComponentRequest, config given: StorageConfig, dryRun: Bool) throws -> [String] {
+        guard request.profile == nil else {
+            throw CommandError("--profile does not apply to uninstall. Name components with --only or --except.", exitCode: 64)
+        }
+        let work: () throws -> [String] = {
+            try MountOperation.requireClear(given)
+            guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
+                throw CommandError("nothing is installed for \(given.home)", exitCode: 78)
+            }
+            let installed = try Components.installedIDs(saved: saved)
+            // Checks the names. The profile is irrelevant here, so every tier may be named.
+            let named = try Components.select(ComponentRequest(profile: .yolo, only: request.only ?? installed, except: request.except))
+            let absent = named.filter { !installed.contains($0) }
+            guard absent.isEmpty else {
+                throw CommandError(
+                    "not installed: \(absent.joined(separator: ", ")). Installed: \(installed.joined(separator: ", "))",
+                    exitCode: 64
+                )
+            }
+            guard named.count < installed.count else {
+                throw CommandError(
+                    "that is every installed component. To remove the whole install run mounts uninstall without --only.",
+                    exitCode: 64
+                )
+            }
+
+            let config = try uninstallConfig(given, dryRun: dryRun)
+            var journal = try beginRemoval(config: config, ids: named, dryRun: dryRun)
+            var actions: [String] = []
+            var removed: [String] = []
+            var firstFailure: Error?
+            let order = Components.mounts(ids: named, config: config).detachOrder.map(\.id)
+            for id in order + named.filter({ !order.contains($0) }) {
+                if firstFailure != nil && ["xcode-apps","runtimes","runtime-image"].contains(id) { continue }
+                do {
+                    for managedMount in Components.mounts(ids: [id], config: config) {
+                        actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
+                    }
+                    removed.append(id)
+                    try journal?.record(id, config: config)
+                } catch {
+                    firstFailure = firstFailure ?? error
+                }
+            }
+            if !dryRun, !removed.isEmpty {
+                let remaining = installed.filter { !removed.contains($0) }
+                try MountLifecycleFiles.write(
+                    configuration: saved.with(components: remaining, profile: nil),
+                    config: given,
+                    fileManager: fileManager
+                )
+                if let previous = MountLifecycleFiles.loadSnapshot(config: given, fileManager: fileManager) {
+                    let ids = Components.mounts(ids: remaining, config: config).map(\.id)
+                    try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(
+                        state: previous.state, rootPath: previous.rootPath, volumeUUID: previous.volumeUUID,
+                        mountedIDs: previous.mountedIDs.filter(ids.contains), lastError: previous.lastError
+                    ), config: given)
+                }
+            }
+            if let firstFailure {
+                throw CommandError("\(describe(firstFailure))\nRun mounts recover to undo the interrupted uninstall.",
+                                   exitCode: (firstFailure as? CommandError)?.exitCode ?? 74)
+            }
+            if removed.contains("xcode-apps") {
+                actions += try XcodesSettings(config: config, runner: runner).remove(dryRun: dryRun)
+            }
+            try journal?.finish(config)
+            if !dryRun { actions += ToolLaunchers(config: given, ids: removed).remove() }
+            return actions
+        }
+        // Under the lock, so that the agent does not mount a folder again while it is removed.
+        return try dryRun ? work() : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
     }
 
     public func uninstall(
@@ -140,19 +560,82 @@ public struct MountActions {
                 throw CommandError("system mount retirement requires root", exitCode: 77)
             }
         }
-        var actions: [String] = []
+        let work = {
+            if !dryRun, scope != .system, !unload, try agentIsLoaded(config: config) {
+                throw CommandError("the mount agent is loaded. Run mounts uninstall --scope user --unload", exitCode: 78)
+            }
+            var journal = try scope == .system ? nil : beginRemoval(config: config, ids: nil, dryRun: dryRun)
+            do {
+                var actions = try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun) { id in
+                    try journal?.record(id, config: config)
+                }
+                try journal?.finish(config)
+                if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() }
+                return actions
+            } catch {
+                guard journal != nil else { throw error }
+                throw CommandError("\(describe(error))\nRun mounts recover with the same root and home to undo the interrupted uninstall.",
+                                   exitCode: (error as? CommandError)?.exitCode ?? 74)
+            }
+        }
+        return try dryRun || scope == .system ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
+    }
 
+    func agentIsLoaded(config: StorageConfig) throws -> Bool {
+        let target = "gui/\(getuid())/\(config.mountUserLaunchAgentLabel)"
+        let result = try runner.run("/bin/launchctl", arguments: ["print", target], environment: [:])
+        if result.succeeded { return true }
+        if result.exitCode == 113 { return false } // launchd could not find this service
+        throw CommandError("cannot determine whether \(target) is loaded: \(result.stderr)", exitCode: 69)
+    }
+
+    /// Never recursively remove a directory in place of a lifecycle file.
+    func unlinkRecord(_ path: String) throws {
+        if unlink(path) != 0, errno != ENOENT {
+            throw CommandError("cannot remove \(path): \(String(cString: strerror(errno)))", exitCode: 74)
+        }
+    }
+
+    func uninstallLocked(
+        config given: StorageConfig, scope: LaunchdScope, unload: Bool, dryRun: Bool,
+        alreadyDetached: Bool = false, didDetach: (String) throws -> Void = { _ in }
+    ) throws -> [String] {
+        let config = try scope == .system ? given : uninstallConfig(given, dryRun: dryRun)
+        var actions: [String] = []
         if scope == .user || scope == .all {
-            if unload {
-                let uid = getuid()
-                actions.append("launchctl bootout gui/\(uid) \(config.mountUserLaunchAgentPath.shellQuoted) || true")
-                if !dryRun {
-                    _ = try? runner.run("/bin/launchctl", arguments: ["bootout", "gui/\(uid)", config.mountUserLaunchAgentPath], environment: [:])
+            try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
+            let loaded = try !dryRun && agentIsLoaded(config: config)
+            if loaded && !unload {
+                throw CommandError("the mount agent is loaded. Run mounts uninstall --scope user --unload", exitCode: 78)
+            }
+            // Attempt every mount, but keep the agent and records if any eject fails.
+            var firstFailure: Error?
+            for managedMount in try ManagedMounts.installed(config: config, fileManager: fileManager).detachOrder where !alreadyDetached {
+                if firstFailure != nil && (managedMount.isRuntime || managedMount.id == "xcode-apps") { continue }
+                do {
+                    actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
+                    try didDetach(managedMount.id)
+                } catch {
+                    firstFailure = firstFailure ?? error
                 }
             }
+            if let firstFailure {
+                throw firstFailure
+            }
+            if unload {
+                let domain = "gui/\(getuid())"
+                actions.append("launchctl bootout \(domain) \(config.mountUserLaunchAgentPath.shellQuoted)")
+                if loaded {
+                    try runOrThrow(["/bin/launchctl", "bootout", domain, config.mountUserLaunchAgentPath])
+                }
+            }
+            if !dryRun, try agentIsLoaded(config: config) {
+                throw CommandError("mount agent is still loaded. Keeping the configuration.", exitCode: 78)
+            }
+            actions += try XcodesSettings(config: config, runner: runner).remove(dryRun: dryRun)
             actions.append("rm -f \(config.mountUserLaunchAgentPath.shellQuoted)")
             if !dryRun {
-                try? fileManager.removeItem(atPath: config.mountUserLaunchAgentPath)
+                try unlinkRecord(config.mountUserLaunchAgentPath)
             }
         }
 
@@ -171,16 +654,21 @@ public struct MountActions {
             actions.append("rm -f \(config.cacheHelperPath.shellQuoted)")
             actions.append("restart required to release retired system sparsebundles safely")
             if !dryRun {
-                try? fileManager.removeItem(atPath: config.mountSystemLaunchDaemonPath)
-                try? fileManager.removeItem(atPath: config.mountSystemHelperPath)
-                try? fileManager.removeItem(atPath: config.systemLaunchDaemonPath)
-                try? fileManager.removeItem(atPath: config.cacheHelperPath)
+                try unlinkRecord(config.mountSystemLaunchDaemonPath)
+                try unlinkRecord(config.mountSystemHelperPath)
+                try unlinkRecord(config.systemLaunchDaemonPath)
+                try unlinkRecord(config.cacheHelperPath)
             }
         }
 
         if scope == .user || scope == .all {
-            for managedMount in ManagedMounts.user(config: config) {
-                actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
+            // Nothing is installed any more. Without this a later install would be treated
+            // as a change of the old one, and status would keep reporting an old state.
+            for path in [config.mountStatePath, config.mountConfigurationPath] where fileManager.fileExists(atPath: path) {
+                actions.append("rm -f \(path.shellQuoted)")
+                if !dryRun {
+                    try unlinkRecord(path)
+                }
             }
         }
 
@@ -188,25 +676,151 @@ public struct MountActions {
     }
 
     public func status(config: StorageConfig, scope: LaunchdScope) -> MountStatusReport {
-        MountStatusReport(
-            checks: mountChecks(config: config, scope: scope, includeLaunchd: true),
-            lifecycle: MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
-        )
+        do {
+            try MountOperation.requireClear(config)
+            let statuses = try componentStatuses(config: config)
+            var unavailable: [String] = []
+            var lifecycle = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
+            let current: StorageConfig
+            do {
+                current = try resolvedConfig(config)
+            } catch let error as CommandError {
+                let state: MountLifecycleState = error.message.hasPrefix(Self.rootUnavailable) ? .waitingForVolume
+                    : (error.message.contains("UUID mismatch") ? .blockedWrongVolume : .failed)
+                var waiting = MountLifecycleSnapshot(state: state, rootPath: config.root,
+                    volumeUUID: lifecycle?.volumeUUID, mountedIDs: [], lastError: error.message)
+                waiting.lastSleep = lifecycle?.lastSleep
+                return MountStatusReport(checks: [DoctorCheck(.fail, "External SSD identity", detail: error.message)],
+                                         lifecycle: waiting, components: statuses)
+            }
+            let checks = mountChecks(config: current, scope: scope, includeLaunchd: true, unavailable: &unavailable)
+            if let saved = lifecycle, saved.state == .ready, !unavailable.isEmpty {
+                // Report current evidence without racing the agent's on-disk snapshot.
+                lifecycle = MountLifecycleSnapshot(state: .failed, rootPath: saved.rootPath, volumeUUID: saved.volumeUUID,
+                    mountedIDs: saved.mountedIDs.filter { !unavailable.contains($0) },
+                    lastError: "Check the disk and run mounts repair for " + unavailable.joined(separator: ", "))
+                lifecycle?.lastSleep = saved.lastSleep
+            }
+            return MountStatusReport(checks: checks, lifecycle: lifecycle, components: statuses)
+        } catch {
+            return MountStatusReport(checks: [DoctorCheck(.fail, "Saved configuration is usable", detail: describe(error))])
+        }
+    }
+
+    /// Every component of this version, with whether this install has it.
+    public func componentStatuses(config: StorageConfig) throws -> [ComponentStatus] {
+        let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+        let installed = try saved.map { try Components.installedIDs(saved: $0) } ?? []
+        return Components.all.map { component in
+            let mounts = component.mounts(config: config)
+            return ComponentStatus(
+                id: component.id,
+                title: component.title,
+                tier: component.tier,
+                installed: installed.contains(component.id),
+                whenUnplugged: component.whenUnplugged,
+                mountPoints: mounts.map(\.mountPoint),
+                minimumMacOS: component.minimumMacOS,
+                supported: component.minimumMacOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+            )
+        }
     }
 
     public func mountChecks(config: StorageConfig, scope: LaunchdScope, includeLaunchd: Bool) -> [DoctorCheck] {
-        var checks: [DoctorCheck] = []
-        let mounts = ManagedMounts.matching(scope: scope, config: config)
-        let mountOutput = (try? runner.run("/sbin/mount", arguments: [], environment: [:]))?.stdout ?? ""
-        let hdiutilOutput = (try? runner.run("/usr/bin/hdiutil", arguments: ["info"], environment: [:]))?.stdout ?? ""
+        var unavailable: [String] = []
+        return mountChecks(config: config, scope: scope, includeLaunchd: includeLaunchd, unavailable: &unavailable)
+    }
 
+    private func mountChecks(
+        config: StorageConfig, scope: LaunchdScope, includeLaunchd: Bool, unavailable: inout [String]
+    ) -> [DoctorCheck] {
+        var checks: [DoctorCheck] = []
+        let mounts: [ManagedMount]
+        do {
+            mounts = try ManagedMounts.matching(scope: scope, config: config, fileManager: fileManager)
+        } catch {
+            return [DoctorCheck(.fail, "Saved configuration is usable", detail: describe(error))]
+        }
+
+        // "Cannot tell" is reported as its own failure. It is never shown as "not mounted".
+        var mountEntries: [MountEntry]?
+        var attachments: [DiskImageAttachment]?
+        do {
+            mountEntries = try state.mounts()
+        } catch {
+            checks.append(DoctorCheck(.fail, "Mount table is readable", detail: describe(error)))
+        }
+        do {
+            attachments = try state.attachments()
+        } catch {
+            checks.append(DoctorCheck(.fail, "Attached disk images are listable", detail: describe(error)))
+        }
+
+        if let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
+           saved.components?.contains("runtime-installers") == true, scope != .system {
+            let label = "Runtime installer directory exists"
+            do {
+                try StorageTransfer.checkPath(config.runtimeInstallers, below: config.root)
+                guard let folder = try StorageTransfer.info(config.runtimeInstallers),
+                      let root = try StorageTransfer.info(config.root), folder.st_dev == root.st_dev else {
+                    throw CommandError("expected installer directory on the configured volume: \(config.runtimeInstallers)")
+                }
+                checks.append(DoctorCheck(.pass, label, detail: config.runtimeInstallers))
+            } catch {
+                unavailable.append("runtime-installers")
+                checks.append(DoctorCheck(.fail, label, detail: describe(error)))
+            }
+        }
+        if scope != .system {
+            let tools = toolChecks(config)
+            checks += tools
+            unavailable += tools.filter { $0.status == .fail }.map { String($0.label.prefix { $0 != " " }) }
+        }
         for managedMount in mounts {
             checks.append(symlinkCheck(managedMount))
-            checks.append(imageCheck(managedMount))
-            checks.append(mountCheck(managedMount, mountOutput: mountOutput))
+            do {
+                try validateMountPaths(managedMount)
+            } catch {
+                unavailable.append(managedMount.id)
+                checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) storage path", detail: describe(error)))
+                // Report a mismatched backend from the inventory without probing the unsafe path.
+                if let attachments, !attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) {
+                    checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) uses configured sparsebundle", detail: managedMount.imagePath))
+                }
+                continue
+            }
+            let image = imageCheck(managedMount)
+            checks.append(image)
+            if image.status == .fail { unavailable.append(managedMount.id) }
+            if managedMount.readOnlyRuntime {
+                do { _ = try verifiedMountedIDs(mounts: [managedMount]) }
+                catch {
+                    unavailable.append(managedMount.id)
+                    checks.append(DoctorCheck(.fail, "Read-only runtime image", detail: describe(error)))
+                }
+            }
+            guard let mountEntries, let attachments else {
+                unavailable.append(managedMount.id)
+                continue
+            }
+            checks.append(mountCheck(managedMount, mounts: mountEntries))
+            // After a quick replug both tables can agree while the old mount still returns ENXIO.
+            if mountEntries.entry(at: managedMount.mountPoint) == nil ||
+                !attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) ||
+                isSymlink(managedMount.mountPoint) {
+                unavailable.append(managedMount.id)
+            } else if probe.isDead(mountPoint: managedMount.mountPoint) {
+                unavailable.append(managedMount.id)
+                checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) has a stale attachment", detail: managedMount.mountPoint))
+                continue
+            }
             checks.append(apfsCheck(managedMount))
             checks.append(ownersCheck(managedMount))
-            checks.append(backendCheck(managedMount, hdiutilOutput: hdiutilOutput))
+            checks.append(backendCheck(managedMount, attachments: attachments))
+        }
+
+        if scope == .user || scope == .all, !mounts.isEmpty {
+            checks.append(reserve.check(config: config, fileManager: fileManager))
         }
 
         if includeLaunchd {
@@ -214,14 +828,14 @@ public struct MountActions {
                 checks.append(pathExists(config.mountUserLaunchAgentPath, label: "Mount user LaunchAgent exists"))
             }
             if scope == .system || scope == .all {
-                checks.append(contentsOf: legacySystemChecks(config: config, hdiutilOutput: hdiutilOutput))
+                checks.append(contentsOf: legacySystemChecks(config: config, attachments: attachments ?? []))
             }
         }
 
         return checks
     }
 
-    private func legacySystemChecks(config: StorageConfig, hdiutilOutput: String) -> [DoctorCheck] {
+    private func legacySystemChecks(config: StorageConfig, attachments: [DiskImageAttachment]) -> [DoctorCheck] {
         var checks = [
             pathAbsent(config.mountSystemLaunchDaemonPath, label: "Legacy mount system LaunchDaemon is absent"),
             pathAbsent(config.mountSystemHelperPath, label: "Legacy mount system helper is absent"),
@@ -229,11 +843,7 @@ public struct MountActions {
             pathAbsent(config.cacheHelperPath, label: "Legacy cache helper is absent")
         ]
         for managedMount in ManagedMounts.legacySystem(config: config) {
-            let attached = TextParsers.hdiutilInfoContains(
-                imagePath: managedMount.imagePath,
-                mountPoint: managedMount.mountPoint,
-                in: hdiutilOutput
-            )
+            let attached = attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)
             checks.append(
                 attached
                     ? DoctorCheck(
@@ -247,7 +857,7 @@ public struct MountActions {
         return checks
     }
 
-    private func legacySystemIsActive(config: StorageConfig) -> Bool {
+    private func legacySystemIsActive(config: StorageConfig) throws -> Bool {
         let paths = [
             config.mountSystemLaunchDaemonPath,
             config.mountSystemHelperPath,
@@ -257,18 +867,9 @@ public struct MountActions {
         if paths.contains(where: fileManager.fileExists(atPath:)) {
             return true
         }
-        let hdiutilOutput = (try? runner.run(
-            "/usr/bin/hdiutil",
-            arguments: ["info"],
-            environment: [:],
-            timeoutSeconds: 30
-        ))?.stdout ?? ""
+        let attachments = try state.attachments()
         return ManagedMounts.legacySystem(config: config).contains { managedMount in
-            TextParsers.hdiutilInfoContains(
-                imagePath: managedMount.imagePath,
-                mountPoint: managedMount.mountPoint,
-                in: hdiutilOutput
-            )
+            attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)
         }
     }
 
@@ -280,23 +881,28 @@ public struct MountActions {
 
     private func createSparsebundles(mounts: [ManagedMount], dryRun: Bool) throws -> [String] {
         var actions: [String] = []
-        for managedMount in mounts {
+        for managedMount in mounts where !managedMount.readOnlyRuntime {
             let parent = URL(fileURLWithPath: managedMount.imagePath).deletingLastPathComponent().path
             actions.append("mkdir -p \(parent.shellQuoted)")
             if !dryRun {
                 try fileManager.createDirectory(atPath: parent, withIntermediateDirectories: true)
             }
             if !fileManager.fileExists(atPath: managedMount.imagePath) {
-                let command = hdiutilCreateCommand(managedMount)
-                actions.append(command.map(\.shellQuoted).joined(separator: " "))
+                actions.append(
+                    contentsOf: images.createPlan(
+                        imagePath: managedMount.imagePath,
+                        size: managedMount.defaultSize,
+                        volumeName: managedMount.volumeName
+                    )
+                )
                 if !dryRun {
-                    try runOrThrow(command)
+                    try images.create(
+                        imagePath: managedMount.imagePath,
+                        size: managedMount.defaultSize,
+                        volumeName: managedMount.volumeName,
+                        fileManager: fileManager
+                    )
                 }
-            }
-
-            if managedMount.preparation == .coreSimulatorImages {
-                actions.append(contentsOf: try detachStaleAttachments(for: managedMount, dryRun: dryRun))
-                actions.append(contentsOf: try prepareImagesSparsebundle(managedMount, dryRun: dryRun))
             }
         }
         return actions
@@ -304,11 +910,14 @@ public struct MountActions {
 
     private func reconcileUnlocked(
         config: StorageConfig,
+        mounts: [ManagedMount],
         dryRun: Bool,
-        createImages: Bool
+        createImages: Bool,
+        rollback: AdditionRollback? = nil,
+        onAttach: (String) -> Void = { _ in }
     ) throws -> [String] {
-        let mounts = ManagedMounts.user(config: config)
         var actions: [String] = []
+        for mount in mounts { try validateMountPaths(mount) }
         if createImages {
             actions.append(contentsOf: try createSparsebundles(mounts: mounts, dryRun: dryRun))
         } else {
@@ -316,106 +925,249 @@ public struct MountActions {
                 throw CommandError("missing sparsebundle: \(managedMount.imagePath)", exitCode: 78)
             }
         }
-        actions.append(
-            contentsOf: try mount(
-                mounts: mounts,
-                config: config,
-                allowBackup: createImages,
-                dryRun: dryRun
+        for managedMount in mounts {
+            try PowerWindow.check()
+            actions += try mount(
+                managedMount: managedMount,
+                dryRun: dryRun,
+                rollback: rollback,
+                onAttach: onAttach
             )
-        )
+        }
         return actions
     }
 
-    private func verifyRootIdentity(config: StorageConfig) throws -> String {
+    private struct ResolvedVolume {
+        let uuid: String
+        let config: StorageConfig
+        let notes: [String]
+    }
+
+    struct DetectedVolume {
+        let uuid: String
+        let relativePath: String?
+    }
+
+    /// Checks that the root is on the volume this install belongs to, and finds that volume by
+    /// UUID when it is mounted somewhere else than last time.
+    private func resolveVolume(config: StorageConfig, initialSelection: Selection? = nil, persistRelocation: Bool = true) throws -> ResolvedVolume {
+        guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) else {
+            guard fileManager.fileExists(atPath: config.root) else {
+                throw CommandError("\(Self.rootUnavailable): \(config.root)", exitCode: 69)
+            }
+            let detected = try detectVolume(of: config.root)
+            try MountLifecycleFiles.write(
+                configuration: MountConfiguration(
+                    rootPath: config.root,
+                    volumeUUID: detected.uuid,
+                    volumeRelativePath: detected.relativePath,
+                    components: initialSelection?.ids,
+                    profile: initialSelection?.profile
+                ),
+                config: config,
+                fileManager: fileManager
+            )
+            return ResolvedVolume(uuid: detected.uuid, config: config, notes: [])
+        }
+
+        if let root = try relocatedRoot(saved: saved),
+           fileManager.fileExists(atPath: root) || !fileManager.fileExists(atPath: config.root) {
+            guard PathMatching.same(config.root, saved.rootPath) || PathMatching.same(config.root, root) else {
+                throw CommandError(
+                    "configured external root mismatch: expected \(saved.rootPath), found \(config.root)",
+                    exitCode: 78
+                )
+            }
+            guard fileManager.fileExists(atPath: root) else {
+                throw CommandError("\(Self.rootUnavailable): \(root)", exitCode: 69)
+            }
+            // The path came from a lookup by UUID. Prove that it really is on that volume: a
+            // symbolic link or another volume mounted below it must not be accepted.
+            let detected = try detectVolume(of: root)
+            guard detected.uuid.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame else {
+                throw CommandError(
+                    "external volume UUID mismatch at \(root): expected \(saved.volumeUUID), found \(detected.uuid)",
+                    exitCode: 78
+                )
+            }
+            // The saved root stays what the user configured (the agent keeps being started
+            // with it). Where the volume is today is worked out again on every run.
+            let notes = PathMatching.same(root, saved.rootPath)
+                ? []
+                : ["volume \(saved.volumeUUID) is mounted somewhere else: using \(root.shellQuoted) for \(saved.rootPath.shellQuoted)"]
+            return ResolvedVolume(uuid: saved.volumeUUID, config: config.replacingRoot(root), notes: notes)
+        }
+
         guard fileManager.fileExists(atPath: config.root) else {
-            throw CommandError("configured external root is not available: \(config.root)", exitCode: 69)
+            throw CommandError("\(Self.rootUnavailable): \(config.root)", exitCode: 69)
+        }
+        guard PathMatching.same(saved.rootPath, config.root) else {
+            throw CommandError(
+                "configured external root mismatch: expected \(saved.rootPath), found \(config.root)",
+                exitCode: 78
+            )
+        }
+        let detected = try detectVolume(of: config.root)
+        guard detected.uuid == saved.volumeUUID else {
+            throw CommandError(
+                "external volume UUID mismatch at \(config.root): expected \(saved.volumeUUID), found \(detected.uuid). "
+                    + "The expected volume is not attached, and this folder is on another volume.",
+                exitCode: 78
+            )
+        }
+        if persistRelocation, saved.volumeRelativePath == nil, let relativePath = detected.relativePath {
+            // Written by 0.3.3 or earlier: add what is needed to find the volume by UUID later.
+            try MountLifecycleFiles.write(
+                configuration: saved.with(volumeRelativePath: relativePath),
+                config: config,
+                fileManager: fileManager
+            )
+        }
+        return ResolvedVolume(uuid: detected.uuid, config: config, notes: [])
+    }
+
+    /// Where the saved root is right now, when its volume can be found by UUID. Nil when the
+    /// identity cannot be used for a lookup or the volume is not mounted.
+    func relocatedRoot(saved: MountConfiguration) throws -> String? {
+        guard !saved.volumeUUID.hasPrefix("local:"),
+              let relative = saved.volumeRelativePath ?? Self.relativePath(belowVolumes: saved.rootPath) else {
+            return nil
+        }
+        let result = try runner.run(
+            "/usr/sbin/diskutil",
+            arguments: ["info", saved.volumeUUID],
+            environment: [:],
+            timeoutSeconds: 30
+        )
+        guard result.succeeded,
+              TextParsers.volumeUUID(fromDiskutilInfo: result.stdout)?.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame else {
+            return nil
+        }
+        if TextParsers.volumeLocked(fromDiskutilInfo: result.stdout) {
+            throw CommandError("\(Self.lockedVolume): unlock the encrypted SSD in Finder or Disk Utility", exitCode: 69)
+        }
+        guard let mountPoint = TextParsers.volumeMountPoint(fromDiskutilInfo: result.stdout),
+              mountPoint.hasPrefix("/") else {
+            return nil
+        }
+        return relative.isEmpty ? mountPoint : "\(mountPoint)/\(relative)"
+    }
+
+    /// "/Volumes/Name/a/b" gives "a/b". Used for files that 0.3.3 wrote without a relative path.
+    static func relativePath(belowVolumes rootPath: String) -> String? {
+        let components = URL(fileURLWithPath: rootPath).standardizedFileURL.pathComponents
+        guard components.count >= 3, components[0] == "/", components[1] == "Volumes" else {
+            return nil
+        }
+        return components.dropFirst(3).joined(separator: "/")
+    }
+
+    /// The volume that holds `path`: its UUID, and where `path` sits inside it.
+    /// `diskutil info` only accepts disks and mount points, so the device is looked up first.
+    func detectVolume(of path: String) throws -> DetectedVolume {
+        var info = statfs()
+        guard statfs(path, &info) == 0 else {
+            throw CommandError(
+                "cannot determine external volume UUID for \(path): \(String(cString: strerror(errno)))",
+                exitCode: 69
+            )
+        }
+        let device = withUnsafePointer(to: &info.f_mntfromname) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+        }
+        let mountPoint = withUnsafePointer(to: &info.f_mntonname) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
         }
 
         let result = try runner.run(
             "/usr/sbin/diskutil",
-            arguments: ["info", config.root],
+            arguments: ["info", device],
             environment: [:],
             timeoutSeconds: 30
         )
-        let detectedUUID = TextParsers.volumeUUID(fromDiskutilInfo: result.stdout)
-            ?? (config.root.hasPrefix("/Volumes/") ? nil : "local:\(config.root)")
-        guard result.succeeded, let detectedUUID, !detectedUUID.isEmpty else {
-            throw CommandError("cannot determine external volume UUID for \(config.root)", exitCode: 69)
+        let detectedUUID = result.succeeded ? TextParsers.volumeUUID(fromDiskutilInfo: result.stdout) : nil
+        guard let uuid = detectedUUID ?? (path.hasPrefix("/Volumes/") ? nil : "local:\(path)"), !uuid.isEmpty else {
+            throw CommandError("cannot determine external volume UUID for \(path) (device \(device))", exitCode: 69)
         }
 
-        if let expected = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) {
-            guard expected.schemaVersion == 1 else {
-                throw CommandError(
-                    "unsupported mount configuration schema version: \(expected.schemaVersion)",
-                    exitCode: 78
-                )
-            }
-            guard expected.rootPath == config.root else {
-                throw CommandError(
-                    "configured external root mismatch: expected \(expected.rootPath), found \(config.root)",
-                    exitCode: 78
-                )
-            }
-            guard expected.volumeUUID == detectedUUID else {
-                throw CommandError(
-                    "external volume UUID mismatch at \(config.root): expected \(expected.volumeUUID), found \(detectedUUID)",
-                    exitCode: 78
-                )
-            }
-            return detectedUUID
+        // realpath, not URL.resolvingSymlinksInPath: that one drops "/private", and the mount
+        // point reported by the kernel keeps it.
+        let resolvedPath = realpath(path, nil).map { pointer -> String in
+            defer { free(pointer) }
+            return String(cString: pointer)
+        } ?? path
+        let relativePath: String?
+        if resolvedPath == mountPoint {
+            relativePath = ""
+        } else if mountPoint != "/", resolvedPath.hasPrefix("\(mountPoint)/") {
+            relativePath = String(resolvedPath.dropFirst(mountPoint.count + 1))
+        } else {
+            relativePath = nil
         }
-
-        try MountLifecycleFiles.write(
-            configuration: MountConfiguration(rootPath: config.root, volumeUUID: detectedUUID),
-            config: config,
-            fileManager: fileManager
-        )
-        return detectedUUID
+        return DetectedVolume(uuid: uuid, relativePath: detectedUUID == nil ? nil : relativePath)
     }
 
-    private func verifiedMountedIDs(config: StorageConfig) throws -> [String] {
-        let mountResult = try runner.run(
-            "/sbin/mount",
-            arguments: [],
-            environment: [:],
-            timeoutSeconds: 30
-        )
-        let hdiutilResult = try runner.run(
-            "/usr/bin/hdiutil",
-            arguments: ["info"],
-            environment: [:],
-            timeoutSeconds: 30
-        )
-        guard mountResult.succeeded, hdiutilResult.succeeded else {
-            throw CommandError("cannot verify reconciled mount state", exitCode: 69)
-        }
+    func verifiedMountedIDs(mounts managedMounts: [ManagedMount]) throws -> [String] {
+        let mounts = try state.mounts()
+        let attachments = try state.attachments()
 
         var mountedIDs: [String] = []
-        for managedMount in ManagedMounts.user(config: config) {
-            guard TextParsers.mountLine(for: managedMount.mountPoint, in: mountResult.stdout) != nil else {
+        for managedMount in managedMounts {
+            guard mounts.entry(at: managedMount.mountPoint) != nil else {
                 throw CommandError("mount did not appear after reconciliation: \(managedMount.mountPoint)", exitCode: 69)
             }
-            guard TextParsers.hdiutilInfoContains(
-                imagePath: managedMount.imagePath,
-                mountPoint: managedMount.mountPoint,
-                in: hdiutilResult.stdout
-            ) else {
+            guard attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) else {
                 throw CommandError(
                     "mountpoint is mounted from a different backend: \(managedMount.mountPoint)",
                     exitCode: 78
                 )
+            }
+            if managedMount.readOnlyRuntime {
+                var info = statfs()
+                guard statfs(managedMount.mountPoint, &info) == 0, info.f_flags & UInt32(MNT_RDONLY) != 0 else {
+                    throw CommandError("expected a read-only runtime mount", exitCode: 78)
+                }
+                let profiles = managedMount.mountPoint + "/Library/Developer/CoreSimulator/Profiles/Runtimes"
+                try StorageTransfer.checkPath(profiles, below: managedMount.mountPoint)
+                guard try StorageTransfer.entries(profiles).contains(where: { $0.hasSuffix(".simruntime") }) else {
+                    throw CommandError("expected an Apple runtime image containing Profiles/Runtimes", exitCode: 78)
+                }
             }
             mountedIDs.append(managedMount.id)
         }
         return mountedIDs
     }
 
-    private func writeLifecycleSnapshot(
+    func writeLifecycleSnapshot(
         snapshot: MountLifecycleSnapshot,
         config: StorageConfig
     ) throws {
-        if let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager),
+        try PowerWindow.check()
+        var snapshot = snapshot
+        let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
+        if snapshot.lastSleep == nil, var report = previous?.lastSleep,
+           snapshot.volumeUUID == nil || snapshot.volumeUUID == report.volumeUUID {
+            if snapshot.state != .sleeping && report.recoveredAt == nil {
+                report.wake = snapshot.state == .ready
+                    ? "ready, verified " + snapshot.mountedIDs.joined(separator: ", ")
+                    : snapshot.state.rawValue
+            }
+            snapshot.lastSleep = report
+        }
+        // Disk Arbitration can report disappearance before the sleep callback.
+        // Carry confirmation only while waiting for the same missing volume.
+        if snapshot.state == .waitingForVolume, snapshot.volumeUUID == nil,
+           let previous, previous.state == .waitingForVolume, let verified = previous.verifiedEjectionAt,
+           let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
+           previous.volumeUUID == saved.volumeUUID {
+            let history = snapshot.lastSleep
+            snapshot = MountLifecycleSnapshot(state: .waitingForVolume, rootPath: previous.rootPath,
+                volumeUUID: saved.volumeUUID, mountedIDs: [], lastError: snapshot.lastError)
+            snapshot.verifiedEjectionAt = verified
+            snapshot.lastSleep = history
+        }
+        if let previous, previous.lastSleep == snapshot.lastSleep,
+           previous.verifiedEjectionAt == snapshot.verifiedEjectionAt,
            previous.state == snapshot.state,
            previous.rootPath == snapshot.rootPath,
            previous.volumeUUID == snapshot.volumeUUID,
@@ -430,117 +1182,290 @@ public struct MountActions {
         )
     }
 
-    private func mount(
-        mounts: [ManagedMount],
-        config: StorageConfig,
-        allowBackup: Bool,
-        dryRun: Bool
-    ) throws -> [String] {
-        var actions: [String] = []
-        for managedMount in mounts {
-            actions.append(
-                contentsOf: try mount(
-                    managedMount: managedMount,
-                    backupRoot: backupRoot(for: managedMount, config: config),
-                    allowBackup: allowBackup,
-                    dryRun: dryRun
-                )
-            )
+    // Mounts may be reconciled long after installation. Recheck both sides even
+    // when the image already exists, including intermediate directories.
+    private func validateMountPaths(_ mount: ManagedMount) throws {
+        try rejectSymlink(mount.mountPoint)
+        let root = root(of: mount)
+        let path = mount.readOnlyRuntime ? (mount.imagePath as NSString).deletingLastPathComponent : mount.imagePath
+        try StorageTransfer.checkPath(path, below: root)
+        if mount.readOnlyRuntime {
+            guard let image = try StorageTransfer.info(mount.imagePath), image.st_mode & S_IFMT == S_IFREG else {
+                throw CommandError("missing or linked runtime image: \(mount.imagePath)", exitCode: 78)
+            }
         }
-        return actions
+        if let base = try StorageTransfer.info(root) {
+            guard base.st_mode & S_IFMT == S_IFDIR,
+                  try StorageTransfer.info(path).map({ $0.st_dev == base.st_dev }) ?? true else {
+                throw CommandError("image path is outside the configured volume: \(path)", exitCode: 78)
+            }
+        }
     }
 
-    private func mount(
+    func mount(
         managedMount: ManagedMount,
-        backupRoot: String,
-        allowBackup: Bool,
-        dryRun: Bool
+        dryRun: Bool,
+        rollback: AdditionRollback?,
+        onAttach: (String) -> Void = { _ in }
     ) throws -> [String] {
-        try rejectSymlink(managedMount.mountPoint)
+        try validateMountPaths(managedMount)
 
-        if isMounted(managedMount.mountPoint) {
-            if isMountedFromConfiguredBackend(managedMount) {
-                return ["already mounted \(managedMount.mountPoint.shellQuoted)"]
+        let mounts = try state.mounts()
+        let attachments = try state.attachments()
+
+        var actions: [String] = []
+        if mounts.entry(at: managedMount.mountPoint) != nil {
+            let occupants = attachments.filter { attachment in
+                attachment.mountPoints.contains { PathMatching.same($0, managedMount.mountPoint) }
             }
-            throw CommandError("mountpoint is already mounted from a different backend: \(managedMount.mountPoint)", exitCode: 78)
+            let isConfiguredImage = attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)
+            // Force is only for a mount that is proven dead: what a pulled disk leaves behind.
+            // A dry run changes nothing, so it does not probe either.
+            let isDead = !dryRun
+                && !occupants.isEmpty
+                && occupants.allSatisfy { occupant in
+                    occupant.mountPoints.allSatisfy { PathMatching.same($0, managedMount.mountPoint) }
+                        && (PathMatching.same(occupant.imagePath, managedMount.imagePath)
+                            || (isGone(occupant.imagePath) && Self.isImage(occupant.imagePath, of: managedMount, root: root(of: managedMount))))
+                }
+                && probe.isDead(mountPoint: managedMount.mountPoint)
+            if !isDead {
+                if isConfiguredImage {
+                    return ["already mounted \(managedMount.mountPoint.shellQuoted)"]
+                }
+                // Alive, or not ours: never eject it.
+                let looksRenamed = occupants.contains { occupant in
+                    isGone(occupant.imagePath) && Self.isImage(occupant.imagePath, of: managedMount, root: root(of: managedMount))
+                }
+                throw CommandError(
+                    "mountpoint is already mounted from a different backend: \(managedMount.mountPoint)"
+                        + (looksRenamed
+                            ? "\nIts image file is no longer at \(occupants.map(\.imagePath).joined(separator: ", ")). "
+                                + "If the external volume was renamed or moved while mounted, eject it and connect it again."
+                            : ""),
+                    exitCode: 78
+                )
+            }
+            for occupant in occupants {
+                try stopZombies(in: managedMount, attachment: occupant)
+                guard try state.attachments().contains(occupant) else { continue }
+                actions.append(contentsOf: try eject(occupant, force: true, dryRun: false))
+            }
         }
-        try rejectNestedMounts(under: managedMount.mountPoint)
+
+        let nestedMounts = mounts.nested(under: managedMount.mountPoint).map(\.mountPoint)
+        guard nestedMounts.isEmpty else {
+            throw CommandError(
+                """
+                mountpoint contains active nested mounts: \(nestedMounts.joined(separator: ", "))
+                Shut down simulators and detach those mounts before mounting \(managedMount.mountPoint).
+                """,
+                exitCode: 78
+            )
+        }
 
         guard dryRun || fileManager.fileExists(atPath: managedMount.imagePath) else {
             throw CommandError("missing sparsebundle: \(managedMount.imagePath)", exitCode: 78)
         }
 
-        var actions = try detachStaleAttachments(for: managedMount, dryRun: dryRun)
+        actions.append(contentsOf: try releaseStaleAttachments(for: managedMount, attachments: attachments, dryRun: dryRun))
         actions.append(
             contentsOf: try prepareMountpoint(
                 managedMount,
-                backupRoot: backupRoot,
-                allowBackup: allowBackup,
-                dryRun: dryRun
+                dryRun: dryRun,
+                rollback: rollback
             )
         )
-        let command = [
-            "/usr/bin/hdiutil",
-            "attach",
-            managedMount.imagePath,
-            "-mountpoint",
-            managedMount.mountPoint,
-            "-nobrowse",
-            "-owners",
-            "on"
-        ]
+        let command = images.attachCommand(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime)
         actions.append(command.map(\.shellQuoted).joined(separator: " "))
         if !dryRun {
             try runOrThrow(command)
-        }
-        return actions
-    }
-
-    private func detachStaleAttachments(for managedMount: ManagedMount, dryRun: Bool) throws -> [String] {
-        guard let result = try? runner.run("/usr/bin/hdiutil", arguments: ["info"], environment: [:]), result.succeeded else {
-            return []
-        }
-        guard !TextParsers.hdiutilInfoContains(
-            imagePath: managedMount.imagePath,
-            mountPoint: managedMount.mountPoint,
-            in: result.stdout
-        ) else {
-            return []
-        }
-
-        let devices = TextParsers.hdiutilAttachedDevices(imagePath: managedMount.imagePath, in: result.stdout)
-        var actions: [String] = []
-        for device in devices {
-            let command = ["/usr/bin/hdiutil", "detach", device]
-            actions.append(command.map(\.shellQuoted).joined(separator: " "))
-            if !dryRun {
-                try runOrThrow(command)
+            if managedMount.readOnlyRuntime {
+                do { _ = try verifiedMountedIDs(mounts: [managedMount]) }
+                catch {
+                    _ = try unmount(managedMount: managedMount, dryRun: false, unlock: false)
+                    throw error
+                }
             }
+            onAttach(managedMount.id)
         }
         return actions
     }
 
-    private func unmount(managedMount: ManagedMount, dryRun: Bool) throws -> [String] {
-        if !isMounted(managedMount.mountPoint) {
-            return ["not mounted \(managedMount.mountPoint.shellQuoted)"]
+    /// An image that is attached but not mounted where it belongs blocks the next attach.
+    /// It is ejected without force: a leftover of an unplug goes away like that (seen on a
+    /// disposable image), and an image that someone is repairing or has open somewhere else
+    /// makes this fail instead of being cut off.
+    private func releaseStaleAttachments(
+        for managedMount: ManagedMount,
+        attachments: [DiskImageAttachment],
+        dryRun: Bool
+    ) throws -> [String] {
+        var actions: [String] = []
+        for attachment in attachments.attachments(of: managedMount.imagePath)
+        where !attachment.mountPoints.contains(where: { PathMatching.same($0, managedMount.mountPoint) }) {
+            actions.append(contentsOf: try eject(attachment, force: false, dryRun: dryRun))
         }
+        return actions
+    }
 
-        if !isMountedFromConfiguredBackend(managedMount) {
-            throw CommandError("refusing to detach mountpoint from a different backend: \(managedMount.mountPoint)", exitCode: 78)
+    /// The root that a managed image lives under: its path minus the fixed part below "Xcode".
+    private func root(of managedMount: ManagedMount) -> String {
+        guard let range = managedMount.imagePath.range(of: "/Xcode/", options: .backwards) else {
+            return managedMount.imagePath
         }
+        return String(managedMount.imagePath[..<range.lowerBound])
+    }
 
-        let command = ["/usr/bin/hdiutil", "detach", managedMount.mountPoint]
+    /// Called only after proving this managed image dead. Never query a bare device
+    /// directory: opening a device set can itself cause CoreSimulator to write there.
+    private func stopZombies(in mount: ManagedMount, attachment: DiskImageAttachment) throws {
+        guard mount.isDeviceSet, try state.mounts().entry(at: mount.mountPoint) != nil,
+              try state.attachments().contains(attachment) else { return }
+        do {
+            try EjectPreparation(runner: runner, timeout: 5).stopSimulators(at: mount.mountPoint)
+        } catch {
+            // CoreSimulator can no longer read the set. Do not trap a dead image
+            // indefinitely or try an unscoped shutdown against another set.
+            let logger = Logger(subsystem: "io.github.rudironsoni.macos-offload", category: "mount-agent")
+            logger.error("dead device set shutdown failed: \(describe(error), privacy: .public)")
+        }
+    }
+
+    private func eject(_ attachment: DiskImageAttachment, force: Bool, dryRun: Bool) throws -> [String] {
+        guard let device = attachment.wholeDisk ?? attachment.devices.first else {
+            throw CommandError("attached image has no device to eject: \(attachment.imagePath)", exitCode: 70)
+        }
+        let command = images.ejectCommand(target: device, force: force)
         if !dryRun {
-            try runOrThrow(command)
+            do {
+                try runOrThrow(command)
+            } catch {
+                // A dead attachment can vanish by itself between the listing and the eject.
+                let stillAttached = try state.attachments().contains { $0.devices.contains(device) }
+                if stillAttached {
+                    let location = attachment.mountPoints.isEmpty ? "" : " (mounted at \(attachment.mountPoints.joined(separator: ", ")))"
+                    throw CommandError(
+                        "cannot release \(attachment.imagePath)\(location): \(describe(error))",
+                        exitCode: (error as? CommandError)?.exitCode ?? 70
+                    )
+                }
+            }
         }
         return [command.map(\.shellQuoted).joined(separator: " ")]
     }
 
+    func unmount(managedMount: ManagedMount, dryRun: Bool, unlock: Bool = true) throws -> [String] {
+        try rejectSymlink(managedMount.mountPoint)
+        let mounts = try state.mounts()
+        guard mounts.entry(at: managedMount.mountPoint) != nil else {
+            guard try state.attachments().attachments(of: managedMount.imagePath).isEmpty else {
+                throw CommandError("image still attached outside the managed mount. Check Disk Utility: \(managedMount.imagePath)", exitCode: 75)
+            }
+            return ["not mounted \(managedMount.mountPoint.shellQuoted)"] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
+        }
+
+        guard try state.attachments().contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) else {
+            throw CommandError("refusing to detach mountpoint from a different backend: \(managedMount.mountPoint)", exitCode: 78)
+        }
+
+        try PowerWindow.check()
+        let command = images.ejectCommand(target: managedMount.mountPoint, force: false)
+        if !dryRun {
+            try runOrThrow(command)
+            guard try state.mounts().entry(at: managedMount.mountPoint) == nil else {
+                throw CommandError("still mounted after eject: \(managedMount.mountPoint)", exitCode: 78)
+            }
+            guard try state.attachments().attachments(of: managedMount.imagePath).isEmpty else {
+                throw CommandError("image still attached after eject: \(managedMount.imagePath)", exitCode: 75)
+            }
+        }
+        return [command.map(\.shellQuoted).joined(separator: " ")] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
+    }
+
+    /// After uninstall the folder is an ordinary folder on the internal disk again.
+    private func unlockMountpoint(_ managedMount: ManagedMount, dryRun: Bool) throws -> [String] {
+        guard fileManager.fileExists(atPath: managedMount.mountPoint), !isSymlink(managedMount.mountPoint) else {
+            return []
+        }
+        if !dryRun {
+            // Only a bare folder: never change the root of a volume that is still mounted here.
+            guard try state.mounts().entry(at: managedMount.mountPoint) == nil,
+                  try fileManager.contentsOfDirectory(atPath: managedMount.mountPoint).isEmpty,
+                  try fileManager.attributesOfItem(atPath: managedMount.mountPoint)[.posixPermissions] as? Int == Self.lockedMode else {
+                return []
+            }
+            let mode = Int(managedMount.requiredMode, radix: 8) ?? 0o755
+            try fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: managedMount.mountPoint)
+        }
+        return ["chmod \(managedMount.requiredMode) \(managedMount.mountPoint.shellQuoted)"]
+    }
+
+    final class AdditionRollback {
+        let previous: MountConfiguration
+        let additions: Set<String>
+        var prepared: [(mount: ManagedMount, mode: Int?)] = []
+
+        let resolved: StorageConfig
+        let wasReady: Bool
+
+        init(previous: MountConfiguration, additions: Set<String>, resolved: StorageConfig, wasReady: Bool) {
+            self.previous = previous
+            self.additions = additions
+            self.resolved = resolved
+            self.wasReady = wasReady
+        }
+    }
+
+    private func rollbackAdditions(_ rollback: AdditionRollback, config: StorageConfig) -> (message: String, ready: Bool) {
+        var retained: Set<String> = []
+        var failures: [String] = []
+        for (mount, mode) in rollback.prepared.reversed() {
+            let path = mount.mountPoint
+            do {
+                try rejectSymlink(path)
+                _ = try unmount(managedMount: mount, dryRun: false)
+                guard try state.mounts().entry(at: path) == nil else {
+                    throw CommandError("still mounted at \(path)")
+                }
+                if let mode {
+                    try fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
+                }
+            } catch {
+                retained.insert(mount.id)
+                failures.append("\(mount.id) needs recovery: \(describe(error))")
+            }
+        }
+        do {
+            let previous = rollback.previous
+            let current = try Components.installedIDs(saved: previous)
+            let ids = Components.all.map(\.id).filter { current.contains($0) || retained.contains($0) }
+            let saved = retained.isEmpty ? previous : previous.with(components: ids, profile: nil)
+            try MountLifecycleFiles.write(configuration: saved, config: config, fileManager: fileManager)
+        } catch {
+            failures.append("could not restore the previous component list: \(describe(error))")
+        }
+        guard failures.isEmpty else { return ("\n" + failures.joined(separator: "\n"), false) }
+        let message = "\nRolled back the additions."
+        guard rollback.wasReady else { return (message, false) }
+        do {
+            let ids = try Components.installedIDs(saved: rollback.previous)
+            let mounts = Components.mounts(ids: ids, config: rollback.resolved)
+            let verified = try verifiedMountedIDs(mounts: mounts)
+            try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(
+                state: .ready, rootPath: rollback.resolved.root,
+                volumeUUID: rollback.previous.volumeUUID, mountedIDs: verified
+            ), config: config)
+            return (message, true)
+        } catch {
+            return (message + "\nPrevious install could not be verified: \(describe(error))", false)
+        }
+    }
+
     private func prepareMountpoint(
         _ managedMount: ManagedMount,
-        backupRoot: String,
-        allowBackup: Bool,
-        dryRun: Bool
+        dryRun: Bool,
+        rollback: AdditionRollback?
     ) throws -> [String] {
         let parent = URL(fileURLWithPath: managedMount.mountPoint).deletingLastPathComponent().path
         var actions = ["mkdir -p \(parent.shellQuoted)"]
@@ -548,86 +1473,29 @@ public struct MountActions {
             try fileManager.createDirectory(atPath: parent, withIntermediateDirectories: true)
         }
 
+        var originalMode: Int?
         if fileManager.fileExists(atPath: managedMount.mountPoint) {
-            let contents = (try? fileManager.contentsOfDirectory(atPath: managedMount.mountPoint)) ?? []
-            if !contents.isEmpty {
-                guard allowBackup else {
-                    throw CommandError(
-                        "refusing runtime reconciliation because mountpoint contains data: \(managedMount.mountPoint)",
-                        exitCode: 78
-                    )
-                }
-                let backupDirectory = "\(backupRoot)/\(timestamp())/\(managedMount.id)"
-                let manifest = "\(backupDirectory).manifest"
-                actions.append("mkdir -p \(URL(fileURLWithPath: backupDirectory).deletingLastPathComponent().path.shellQuoted)")
-                actions.append("write \(manifest.shellQuoted)")
-                actions.append("mv \(managedMount.mountPoint.shellQuoted) \(backupDirectory.shellQuoted)")
-                if !dryRun {
-                    try fileManager.createDirectory(
-                        atPath: URL(fileURLWithPath: backupDirectory).deletingLastPathComponent().path,
-                        withIntermediateDirectories: true
-                    )
-                    let body = "id=\(managedMount.id)\nmountPoint=\(managedMount.mountPoint)\nbackup=\(backupDirectory)\n"
-                    try body.write(toFile: manifest, atomically: true, encoding: .utf8)
-                    try fileManager.moveItem(atPath: managedMount.mountPoint, toPath: backupDirectory)
-                }
+            originalMode = try fileManager.attributesOfItem(atPath: managedMount.mountPoint)[.posixPermissions] as? Int
+            if !dryRun, try !fileManager.contentsOfDirectory(atPath: managedMount.mountPoint).isEmpty {
+                throw CommandError(
+                    "refusing runtime reconciliation because mountpoint contains data: \(managedMount.mountPoint)",
+                    exitCode: 78
+                )
             }
         }
 
-        actions.append("mkdir -p \(managedMount.mountPoint.shellQuoted)")
-        if managedMount.requiredOwner == "root:wheel" {
-            actions.append("chown root:wheel \(managedMount.mountPoint.shellQuoted) || true")
+        if let rollback, rollback.additions.contains(managedMount.id) {
+            rollback.prepared.append((managedMount, originalMode))
         }
-        actions.append("chmod \(managedMount.requiredMode) \(managedMount.mountPoint.shellQuoted) || true")
+        let lockedMode = String(Self.lockedMode, radix: 8)
+        actions.append("mkdir -p \(managedMount.mountPoint.shellQuoted)")
+        actions.append("chmod 0\(lockedMode) \(managedMount.mountPoint.shellQuoted)")
 
         if !dryRun {
             try fileManager.createDirectory(atPath: managedMount.mountPoint, withIntermediateDirectories: true)
-            if managedMount.requiredOwner == "root:wheel" {
-                _ = try? runner.run("/usr/sbin/chown", arguments: ["root:wheel", managedMount.mountPoint], environment: [:])
-            }
-            _ = try? runner.run("/bin/chmod", arguments: [managedMount.requiredMode, managedMount.mountPoint], environment: [:])
+            try fileManager.setAttributes([.posixPermissions: Self.lockedMode], ofItemAtPath: managedMount.mountPoint)
         }
 
-        return actions
-    }
-
-    private func prepareImagesSparsebundle(_ managedMount: ManagedMount, dryRun: Bool) throws -> [String] {
-        let tempMount = "\(NSTemporaryDirectory())macos-offload-images-\(UUID().uuidString)"
-        let attach = ["/usr/bin/hdiutil", "attach", managedMount.imagePath, "-mountpoint", tempMount, "-nobrowse", "-owners", "on"]
-        let detach = ["/usr/bin/hdiutil", "detach", tempMount]
-        let actions = [
-            "mkdir -p \(tempMount.shellQuoted)",
-            attach.map(\.shellQuoted).joined(separator: " "),
-            "mkdir -p \(tempMount.shellQuoted)/mnt",
-            "chmod 1777 \(tempMount.shellQuoted)/mnt",
-            detach.map(\.shellQuoted).joined(separator: " ")
-        ]
-
-        if isMounted(managedMount.mountPoint) {
-            if !isMountedFromConfiguredBackend(managedMount) {
-                throw CommandError("mountpoint is already mounted from a different backend: \(managedMount.mountPoint)", exitCode: 78)
-            }
-            return ["already prepared \(managedMount.mountPoint.shellQuoted)"]
-        }
-
-        if dryRun || !fileManager.fileExists(atPath: managedMount.imagePath) {
-            return actions
-        }
-
-        try fileManager.createDirectory(atPath: tempMount, withIntermediateDirectories: true)
-        var attached = false
-        defer {
-            if attached {
-                try? runOrThrow(detach)
-            }
-            try? fileManager.removeItem(atPath: tempMount)
-        }
-        try runOrThrow(attach)
-        attached = true
-        try fileManager.createDirectory(atPath: "\(tempMount)/mnt", withIntermediateDirectories: true)
-        try runOrThrow(["/bin/chmod", "1777", "\(tempMount)/mnt"])
-        try runOrThrow(detach)
-        attached = false
         return actions
     }
 
@@ -669,20 +1537,21 @@ public struct MountActions {
     }
 
     private func imageCheck(_ managedMount: ManagedMount) -> DoctorCheck {
+        if managedMount.readOnlyRuntime { return pathExists(managedMount.imagePath, label: "Apple runtime DMG exists") }
         if fileManager.fileExists(atPath: managedMount.imagePath) {
             return DoctorCheck(.pass, "Mount \(managedMount.id) sparsebundle exists", detail: managedMount.imagePath)
         }
         return DoctorCheck(.fail, "Mount \(managedMount.id) sparsebundle missing", detail: managedMount.imagePath)
     }
 
-    private func mountCheck(_ managedMount: ManagedMount, mountOutput: String) -> DoctorCheck {
-        guard let mountLine = TextParsers.mountLine(for: managedMount.mountPoint, in: mountOutput) else {
+    private func mountCheck(_ managedMount: ManagedMount, mounts: [MountEntry]) -> DoctorCheck {
+        guard let entry = mounts.entry(at: managedMount.mountPoint) else {
             return DoctorCheck(.fail, "Mount \(managedMount.id) is mounted at \(managedMount.mountPoint)")
         }
-        if mountLine.contains("noowners") {
-            return DoctorCheck(.fail, "Mount \(managedMount.id) mount is owners-enabled", detail: mountLine)
+        if entry.ownersIgnored {
+            return DoctorCheck(.fail, "Mount \(managedMount.id) mount is owners-enabled", detail: entry.summary)
         }
-        return DoctorCheck(.pass, "Mount \(managedMount.id) is mounted at \(managedMount.mountPoint)", detail: mountLine)
+        return DoctorCheck(.pass, "Mount \(managedMount.id) is mounted at \(managedMount.mountPoint)", detail: entry.summary)
     }
 
     private func apfsCheck(_ managedMount: ManagedMount) -> DoctorCheck {
@@ -704,8 +1573,8 @@ public struct MountActions {
         return DoctorCheck(.fail, "Mount \(managedMount.id) owners are enabled", detail: managedMount.mountPoint)
     }
 
-    private func backendCheck(_ managedMount: ManagedMount, hdiutilOutput: String) -> DoctorCheck {
-        if TextParsers.hdiutilInfoContains(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, in: hdiutilOutput) {
+    private func backendCheck(_ managedMount: ManagedMount, attachments: [DiskImageAttachment]) -> DoctorCheck {
+        if attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) {
             return DoctorCheck(.pass, "Mount \(managedMount.id) uses configured sparsebundle", detail: managedMount.imagePath)
         }
         if managedMount.id == "devices", isPhysicalExternalAPFS(managedMount.mountPoint) {
@@ -753,35 +1622,12 @@ public struct MountActions {
     }
 
     private func rejectSymlink(_ path: String) throws {
+        if let marker = path.range(of: "/Library/Developer/", options: .backwards) {
+            let home = String(path[..<marker.lowerBound])
+            try StorageTransfer.checkPath((path as NSString).deletingLastPathComponent, below: home)
+        }
         if isSymlink(path) {
             throw CommandError("mountpoint must not be a symlink: \(path)", exitCode: 78)
-        }
-    }
-
-    private func rejectNestedMounts(under mountPoint: String) throws {
-        guard let result = try? runner.run("/sbin/mount", arguments: [], environment: [:]), result.succeeded else {
-            return
-        }
-        let nestedMounts = TextParsers.mountedPaths(under: mountPoint, in: result.stdout)
-        guard !nestedMounts.isEmpty else {
-            return
-        }
-
-        throw CommandError(
-            """
-            mountpoint contains active nested mounts: \(nestedMounts.joined(separator: ", "))
-            Shut down simulators and detach those mounts before mounting \(mountPoint).
-            """,
-            exitCode: 78
-        )
-    }
-
-    private func backupRoot(for managedMount: ManagedMount, config: StorageConfig) -> String {
-        switch managedMount.scope {
-        case .user:
-            config.mountUserBackupRoot
-        case .system:
-            config.mountSystemBackupRoot
         }
     }
 
@@ -789,32 +1635,8 @@ public struct MountActions {
         (try? fileManager.destinationOfSymbolicLink(atPath: path)) != nil
     }
 
-    private func preflight(scope: LaunchdScope, dryRun: Bool) throws {
-        guard !dryRun, scope == .system else {
-            return
-        }
-        guard geteuid() == 0 else {
-            throw CommandError("system mount scope requires root. Re-run with sudo or use --scope user.", exitCode: 77)
-        }
-    }
-
-    private func hdiutilCreateCommand(_ managedMount: ManagedMount) -> [String] {
-        [
-            "/usr/bin/hdiutil",
-            "create",
-            "-size",
-            managedMount.defaultSize,
-            "-type",
-            "SPARSEBUNDLE",
-            "-fs",
-            "APFS",
-            "-volname",
-            managedMount.volumeName,
-            managedMount.imagePath
-        ]
-    }
-
-    private func runOrThrow(_ command: [String]) throws {
+    func runOrThrow(_ command: [String]) throws {
+        try PowerWindow.check()
         guard let executable = command.first else {
             throw CommandError("empty command")
         }
@@ -841,30 +1663,7 @@ public struct MountActions {
         }
     }
 
-    private func isMounted(_ mountPoint: String) -> Bool {
-        guard let result = try? runner.run("/sbin/mount", arguments: [], environment: [:]), result.succeeded else {
-            return false
-        }
-        return TextParsers.mountLine(for: mountPoint, in: result.stdout) != nil
-    }
-
-    private func isMountedFromConfiguredBackend(_ managedMount: ManagedMount) -> Bool {
-        guard let result = try? runner.run("/usr/bin/hdiutil", arguments: ["info"], environment: [:]), result.succeeded else {
-            return false
-        }
-        return TextParsers.hdiutilInfoContains(
-            imagePath: managedMount.imagePath,
-            mountPoint: managedMount.mountPoint,
-            in: result.stdout
-        )
-    }
-
-    private func timestamp() -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return formatter.string(from: Date())
+    func describe(_ error: Error) -> String {
+        (error as? CommandError)?.message ?? error.localizedDescription
     }
 }

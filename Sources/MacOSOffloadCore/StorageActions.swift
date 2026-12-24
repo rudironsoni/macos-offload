@@ -15,7 +15,16 @@ public struct StorageActions {
         self.fileManager = fileManager
     }
 
-    public func initialize(config: StorageConfig, createImages: Bool, dryRun: Bool) throws -> [String] {
+    public func initialize(config given: StorageConfig, createImages: Bool, dryRun: Bool) throws -> [String] {
+        try MountOperation.requireClear(given)
+        let config = try MountActions(runner: runner, fileManager: fileManager).resolvedConfig(given)
+        if let root = try StorageTransfer.info(config.root), root.st_mode & S_IFMT != S_IFDIR {
+            throw CommandError("invalid storage root: \(config.root)", exitCode: 78)
+        }
+        for directory in config.supportDirectories {
+            let base = PathMatching.isDescendant(directory, of: config.root) ? config.root : config.home
+            try StorageTransfer.checkPath(directory, below: base)
+        }
         var actions: [String] = []
 
         for directory in config.supportDirectories {
@@ -27,14 +36,19 @@ public struct StorageActions {
 
         if createImages {
             if !fileManager.fileExists(atPath: config.deviceStoreImage) {
-                let command = hdiutilCreateCommand(
+                let images = DiskImageTool(runner: runner)
+                actions.append(contentsOf: images.createPlan(
                     imagePath: config.deviceStoreImage,
                     size: "900g",
                     volumeName: "XcodeSimulatorDevices"
-                )
-                actions.append(command.map(\.shellQuoted).joined(separator: " "))
+                ))
                 if !dryRun {
-                    try runOrThrow(command)
+                    try images.create(
+                        imagePath: config.deviceStoreImage,
+                        size: "900g",
+                        volumeName: "XcodeSimulatorDevices",
+                        fileManager: fileManager
+                    )
                 }
             }
 
@@ -44,69 +58,49 @@ public struct StorageActions {
     }
 
     public func mount(_ kind: MountKind, config: StorageConfig, dryRun: Bool) throws -> [String] {
-        guard kind != .caches else {
-            throw CommandError(
-                "system mounts are retired because CoreSimulator Caches must remain on the internal volume",
-                exitCode: 78
-            )
-        }
-        let mountPoint = kind == .devices ? config.deviceMount : config.cacheMount
-        let imagePath = kind == .devices ? config.deviceStoreImage : config.cacheImage
-
-        if isMounted(mountPoint) {
-            return ["already mounted \(mountPoint.shellQuoted)"]
-        }
-
-        guard dryRun || fileManager.fileExists(atPath: imagePath) else {
-            throw CommandError("missing sparsebundle: \(imagePath)", exitCode: 78)
-        }
-
-        var actions: [String] = []
-
-        if kind == .caches {
-            actions.append(contentsOf: try prepareCacheMountpoint(config: config, dryRun: dryRun))
-        } else {
-            let parent = URL(fileURLWithPath: mountPoint).deletingLastPathComponent().path
-            actions.append("mkdir -p \(parent.shellQuoted)")
-            if !dryRun {
-                try fileManager.createDirectory(atPath: parent, withIntermediateDirectories: true)
-            }
-        }
-
-        let command = [
-            "/usr/bin/hdiutil",
-            "attach",
-            imagePath,
-            "-mountpoint",
-            mountPoint,
-            "-nobrowse",
-            "-owners",
-            "on"
-        ]
-
-        if !dryRun {
-            try runOrThrow(command)
-        }
-
-        actions.append(command.map(\.shellQuoted).joined(separator: " "))
-        return actions
+        try deviceOperation(kind, config, dryRun: dryRun, attach: true)
     }
 
     public func unmount(_ kind: MountKind, config: StorageConfig, dryRun: Bool) throws -> [String] {
-        let mountPoint = kind == .devices ? config.deviceMount : config.cacheMount
-        let command = ["/usr/bin/hdiutil", "detach", mountPoint]
+        try deviceOperation(kind, config, dryRun: dryRun, attach: false)
+    }
 
-        if !dryRun {
-            try runOrThrow(command)
+    private func deviceOperation(_ kind: MountKind, _ given: StorageConfig, dryRun: Bool, attach: Bool) throws -> [String] {
+        guard kind == .devices else {
+            throw CommandError("system mounts are retired because CoreSimulator Caches must remain on the internal volume", exitCode: 78)
         }
-
-        return [command.map(\.shellQuoted).joined(separator: " ")]
+        let actions = MountActions(runner: runner, fileManager: fileManager)
+        func work() throws -> [String] {
+            try MountOperation.requireClear(given)
+            let config = try actions.resolvedConfig(given)
+            guard let mount = try ManagedMounts.installed(config: config).first(where: { $0.id == "devices" }) else {
+                throw CommandError("devices is not selected in this installation", exitCode: 78)
+            }
+            if attach {
+                return try actions.mount(managedMount: mount, dryRun: dryRun, rollback: nil)
+            }
+            return try actions.unmount(managedMount: mount, dryRun: dryRun, unlock: false)
+        }
+        return try dryRun ? work() : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
     }
 
     public func installShims(config: StorageConfig, toolPath: String, dryRun: Bool) throws -> [String] {
         let templates = ShimTemplates.renderAll(config: config, toolPath: toolPath)
         var actions = ["mkdir -p \(config.shimDirectory.shellQuoted)"]
 
+        if PathMatching.isDescendant(config.shimDirectory, of: config.home) {
+            try StorageTransfer.checkPath(config.shimDirectory, below: config.home)
+        }
+        // Check the whole set before writing the first script.
+        for template in templates {
+            let path = config.shimDirectory + "/" + template.name
+            guard let file = try StorageTransfer.info(path) else { continue }
+            guard file.st_mode & S_IFMT == S_IFREG, file.st_nlink == 1, file.st_uid == getuid(),
+                  file.st_size < 65536, let body = try? String(contentsOfFile: path, encoding: .utf8),
+                  ShimTemplates.matchesInstalled(body, name: template.name, toolPath: toolPath, config: config) else {
+                throw CommandError("preserving unrelated or edited shim at \(path)", exitCode: 78)
+            }
+        }
         if !dryRun {
             try fileManager.createDirectory(atPath: config.shimDirectory, withIntermediateDirectories: true)
         }
@@ -142,6 +136,7 @@ public struct StorageActions {
         var actions: [String] = []
 
         if scope == .user || scope == .all {
+            try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
             let agentDirectory = URL(fileURLWithPath: config.mountUserLaunchAgentPath).deletingLastPathComponent().path
             let logsDirectory = "\(config.home)/Library/Logs"
             actions.append("mkdir -p \(agentDirectory.shellQuoted) \(logsDirectory.shellQuoted)")
@@ -181,6 +176,7 @@ public struct StorageActions {
         var actions: [String] = []
 
         if scope == .user || scope == .all {
+            try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
             if unload {
                 let uid = getuid()
                 actions.append("launchctl bootout gui/\(uid) \(config.userLaunchAgentPath.shellQuoted) || true")
@@ -191,7 +187,7 @@ public struct StorageActions {
 
             actions.append("rm -f \(config.userLaunchAgentPath.shellQuoted)")
             if !dryRun {
-                try? fileManager.removeItem(atPath: config.userLaunchAgentPath)
+                try MountActions(runner: runner).unlinkRecord(config.userLaunchAgentPath)
             }
         }
 
@@ -206,28 +202,13 @@ public struct StorageActions {
             actions.append("rm -f \(config.systemLaunchDaemonPath.shellQuoted)")
             actions.append("rm -f \(config.cacheHelperPath.shellQuoted)")
             if !dryRun {
-                try? fileManager.removeItem(atPath: config.systemLaunchDaemonPath)
-                try? fileManager.removeItem(atPath: config.cacheHelperPath)
+                let actions = MountActions(runner: runner)
+                try actions.unlinkRecord(config.systemLaunchDaemonPath)
+                try actions.unlinkRecord(config.cacheHelperPath)
             }
         }
 
         return actions
-    }
-
-    private func hdiutilCreateCommand(imagePath: String, size: String, volumeName: String) -> [String] {
-        [
-            "/usr/bin/hdiutil",
-            "create",
-            "-size",
-            size,
-            "-type",
-            "SPARSEBUNDLE",
-            "-fs",
-            "APFS",
-            "-volname",
-            volumeName,
-            imagePath
-        ]
     }
 
     private func preflightSystemScope(scope: LaunchdScope, dryRun: Bool) throws {
@@ -238,58 +219,6 @@ public struct StorageActions {
         guard geteuid() == 0 else {
             throw CommandError("system launchd scope requires root. Re-run with sudo or use --scope user.", exitCode: 77)
         }
-    }
-
-    private func prepareCacheMountpoint(config: StorageConfig, dryRun: Bool) throws -> [String] {
-        var actions = [
-            "mkdir -p \(config.cacheMount.shellQuoted)",
-            "chown root:wheel \(config.cacheMount.shellQuoted) || true",
-            "chmod 0700 \(config.cacheMount.shellQuoted) || true"
-        ]
-
-        if isMounted(config.cacheMount) {
-            return actions
-        }
-
-        if !dryRun {
-            try fileManager.createDirectory(atPath: config.cacheMount, withIntermediateDirectories: true)
-            _ = try? runner.run("/usr/sbin/chown", arguments: ["root:wheel", config.cacheMount], environment: [:])
-            _ = try? runner.run("/bin/chmod", arguments: ["0700", config.cacheMount], environment: [:])
-        }
-
-        let contents = (try? fileManager.contentsOfDirectory(atPath: config.cacheMount)) ?? []
-        let isNonEmpty = !contents.isEmpty
-
-        if isNonEmpty {
-            let backup = "/var/tmp/io.github.rudironsoni.macos-offload.caches-backups/\(timestamp())/Caches"
-            actions.append("mv \(config.cacheMount.shellQuoted) \(backup.shellQuoted)")
-            actions.append("mkdir -p \(config.cacheMount.shellQuoted)")
-            if !dryRun {
-                try fileManager.createDirectory(atPath: URL(fileURLWithPath: backup).deletingLastPathComponent().path, withIntermediateDirectories: true)
-                try fileManager.moveItem(atPath: config.cacheMount, toPath: backup)
-                try fileManager.createDirectory(atPath: config.cacheMount, withIntermediateDirectories: true)
-                _ = try? runner.run("/usr/sbin/chown", arguments: ["root:wheel", config.cacheMount], environment: [:])
-                _ = try? runner.run("/bin/chmod", arguments: ["0700", config.cacheMount], environment: [:])
-            }
-        }
-
-        return actions
-    }
-
-    private func isMounted(_ mountPoint: String) -> Bool {
-        guard let result = try? runner.run("/sbin/mount", arguments: [], environment: [:]), result.succeeded else {
-            return false
-        }
-        return TextParsers.mountLine(for: mountPoint, in: result.stdout) != nil
-    }
-
-    private func timestamp() -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return formatter.string(from: Date())
     }
 
     private func runOrThrow(_ command: [String]) throws {

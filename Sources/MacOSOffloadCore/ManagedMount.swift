@@ -55,50 +55,35 @@ public enum ManagedMounts {
         user(config: config)
     }
 
-    public static func matching(scope: LaunchdScope, config: StorageConfig) -> [ManagedMount] {
+    public static func matching(scope: LaunchdScope, config: StorageConfig, fileManager: FileManager = .default) throws -> [ManagedMount] {
         switch scope {
-        case .user:
-            return user(config: config)
+        case .user, .all:
+            return try installed(config: config, fileManager: fileManager)
         case .system:
             return []
-        case .all:
-            return all(config: config)
         }
     }
 
+    /// Every mount of the default profile: what a first install makes.
     public static func user(config: StorageConfig) -> [ManagedMount] {
-        [
-            ManagedMount(
-                id: "devices",
-                scope: .user,
-                imagePath: config.deviceStoreImage,
-                mountPoint: config.deviceMount,
-                volumeName: "XcodeSimulatorDevices",
-                defaultSize: "900g",
-                requiredOwner: "user",
-                requiredMode: "0755"
-            ),
-            ManagedMount(
-                id: "derived-data",
-                scope: .user,
-                imagePath: config.mountDerivedDataImage,
-                mountPoint: config.mountDerivedDataMount,
-                volumeName: "XcodeDerivedData",
-                defaultSize: "300g",
-                requiredOwner: "user",
-                requiredMode: "0755"
-            ),
-            ManagedMount(
-                id: "archives",
-                scope: .user,
-                imagePath: config.mountArchivesImage,
-                mountPoint: config.mountArchivesMount,
-                volumeName: "XcodeArchives",
-                defaultSize: "200g",
-                requiredOwner: "user",
-                requiredMode: "0755"
-            )
-        ]
+        Components.all.filter { $0.tier == .standard }.flatMap { $0.mounts(config: config) }
+    }
+
+    /// The three mounts of 0.3.3 and earlier.
+    public static func classic(config: StorageConfig) -> [ManagedMount] {
+        Components.mounts(ids: Components.classicIDs, config: config)
+    }
+
+    /// Every mount this version can make, whatever is installed.
+    public static func catalogue(config: StorageConfig) -> [ManagedMount] {
+        Components.all.flatMap { $0.mounts(config: config) }
+    }
+
+    /// Legacy installs can have no saved list. Never guess when the file is unusable.
+    public static func installed(config: StorageConfig, fileManager: FileManager = .default) throws -> [ManagedMount] {
+        let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+        let ids = try Components.installedIDs(saved: saved)
+        return Components.mounts(ids: ids, config: config)
     }
 
     @available(*, deprecated, message: "System-owned CoreSimulator mounts are retired. Use legacySystem(config:) only for cleanup.")

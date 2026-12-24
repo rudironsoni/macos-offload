@@ -6,7 +6,7 @@ import Testing
     let config = StorageConfig(root: "/Volumes/ExternalXcode", home: "/Users/rudi")
     let mounts = ManagedMounts.all(config: config)
 
-    #expect(mounts.map(\.id) == ["devices", "derived-data", "archives"])
+    #expect(mounts.prefix(3).map(\.id) == ["devices", "derived-data", "archives"])
     #expect(mounts.first { $0.id == "derived-data" }?.mountPoint == "/Users/rudi/Library/Developer/Xcode/DerivedData")
     #expect(mounts.allSatisfy { $0.imagePath.hasPrefix("/Volumes/ExternalXcode/Xcode/") })
     #expect(ManagedMounts.legacySystem(config: config).map(\.id) == ["caches", "images", "volumes", "xcode-apps"])
@@ -24,7 +24,7 @@ import Testing
         dryRun: true
     )
 
-    #expect(actions.contains { $0.contains("hdiutil create") && $0.contains("DerivedData.sparsebundle") && $0.contains("-type SPARSEBUNDLE") })
+    #expect(actions.contains { $0.contains("diskutil image create blank") && $0.contains("DerivedData.sparsebundle") && $0.contains("--format UDSB") })
     #expect(actions.contains { $0 == "write \(config.mountUserLaunchAgentPath)" })
     #expect(!actions.contains { $0.contains("/Library/Developer/CoreSimulator/Images") })
     #expect(!actions.contains { $0.contains("simctl runtime scan-and-mount") })
@@ -189,12 +189,12 @@ import Testing
         toolPath: "/opt/homebrew/bin/macos-offload",
         scope: .user,
         load: false,
-        dryRun: true
+        dryRun: true, localData: .backupOnly
     )
 
-    #expect(actions.contains { $0.contains("mv \(config.deviceMount)") && $0.contains(config.mountUserBackupRoot) })
-    #expect(!actions.contains { $0.contains("mv \(config.deviceMount)") && $0.contains(config.mountSystemBackupRoot) })
-    #expect(!actions.contains { $0.contains("mv \(config.deviceMount)") && $0.contains(config.mountBackupRoot) })
+    #expect(actions.contains { $0.contains("Verify backup of devices") && $0.contains(config.mountUserBackupRoot) })
+    #expect(!actions.contains { $0.contains("Verify backup of devices") && $0.contains(config.mountSystemBackupRoot) })
+    #expect(!actions.contains { $0.contains("Verify backup of devices") && $0.contains(config.mountBackupRoot) })
 }
 
 @Test func mountInstallRejectsAlreadyMountedWrongBackend() throws {
@@ -282,10 +282,10 @@ import Testing
         dryRun: true
     )
 
-    let detachIndex = try #require(actions.firstIndex { $0 == "/usr/bin/hdiutil detach /dev/disk12" })
-    let attachIndex = try #require(actions.firstIndex { $0.contains("hdiutil attach") && $0.contains(config.deviceStoreImage) })
+    let detachIndex = try #require(actions.firstIndex { $0 == "/usr/sbin/diskutil eject /dev/disk12" })
+    let attachIndex = try #require(actions.firstIndex { $0.contains("image attach") && $0.contains(config.deviceStoreImage) })
     #expect(detachIndex < attachIndex)
-    #expect(!actions.contains("/usr/bin/hdiutil detach /dev/disk13s1"))
+    #expect(!actions.contains { $0.contains("/dev/disk13s1") })
 }
 
 @Test func mountUninstallRefusesToDetachWrongBackend() throws {
@@ -325,7 +325,7 @@ private struct MountStubRunner: CommandRunning {
         arguments: [String],
         environment: [String: String]
     ) throws -> ProcessResult {
-        results[executable] ?? ProcessResult(exitCode: 0, stdout: "", stderr: "")
+        modernDiskImageHelp(executable, arguments) ?? results[executable] ?? ProcessResult(exitCode: 0, stdout: executable == "/bin/ps" ? "0 1 /sbin/launchd" : "", stderr: "")
     }
 }
 

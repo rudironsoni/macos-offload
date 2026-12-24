@@ -5,11 +5,12 @@ import Testing
 @Test func supportedMountInventoryContainsOnlyUserOwnedPaths() {
     let config = StorageConfig(root: "/Volumes/ExternalXcode", home: "/Users/rudi")
 
-    #expect(ManagedMounts.all(config: config).map(\.id) == [
+    #expect(ManagedMounts.classic(config: config).map(\.id) == [
         "devices",
         "derived-data",
         "archives"
     ])
+    #expect(ManagedMounts.catalogue(config: config).allSatisfy { $0.scope == .user && $0.mountPoint.hasPrefix("/Users/rudi/") })
 }
 
 @Test func systemMountInstallationIsRetired() throws {
@@ -120,7 +121,7 @@ import Testing
         case "/sbin/mount":
             return ProcessResult(
                 exitCode: 0,
-                stdout: ManagedMounts.user(config: config)
+                stdout: ManagedMounts.classic(config: config)
                     .map { "/dev/disk1s1 on \($0.mountPoint) (apfs, local, owners)" }
                     .joined(separator: "\n"),
                 stderr: ""
@@ -128,7 +129,7 @@ import Testing
         case "/usr/bin/hdiutil":
             return ProcessResult(
                 exitCode: 0,
-                stdout: ManagedMounts.user(config: config)
+                stdout: ManagedMounts.classic(config: config)
                     .map {
                         """
                         image-path      : \($0.imagePath)
@@ -150,8 +151,8 @@ import Testing
         dryRun: true
     )
 
-    for mount in ManagedMounts.user(config: config) {
-        #expect(actions.contains { $0.contains("detach") && $0.contains(mount.mountPoint) })
+    for mount in ManagedMounts.classic(config: config) {
+        #expect(actions.contains { $0 == "/usr/sbin/diskutil eject \(mount.mountPoint)" })
     }
 }
 
@@ -159,7 +160,7 @@ import Testing
     let root = try reliabilityTemporaryDirectory()
     let home = try reliabilityTemporaryDirectory()
     let config = StorageConfig(root: root, home: home)
-    for mount in ManagedMounts.user(config: config) {
+    for mount in ManagedMounts.classic(config: config) {
         try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true)
     }
     try FileManager.default.createDirectory(atPath: config.deviceMount, withIntermediateDirectories: true)
@@ -174,11 +175,11 @@ import Testing
     #expect(actions.status(config: config, scope: .user).lifecycle?.state == .failed)
 }
 
-@Test func simulatorWrapperFailsWithoutKillingCoreSimulatorProcesses() throws {
+@Test func planningASimulatorCommandNeverRunsSimctlOrKillsCoreSimulator() throws {
     let root = try reliabilityTemporaryDirectory()
     let home = try reliabilityTemporaryDirectory()
     let config = StorageConfig(root: root, home: home)
-    for mount in ManagedMounts.user(config: config) {
+    for mount in ManagedMounts.classic(config: config) {
         try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(atPath: mount.mountPoint, withIntermediateDirectories: true)
     }
@@ -190,7 +191,7 @@ import Testing
         case "/sbin/mount":
             return ProcessResult(
                 exitCode: 0,
-                stdout: ManagedMounts.user(config: config)
+                stdout: ManagedMounts.classic(config: config)
                     .map { "/dev/disk1s1 on \($0.mountPoint) (apfs, local, owners)" }
                     .joined(separator: "\n"),
                 stderr: ""
@@ -198,7 +199,7 @@ import Testing
         case "/usr/bin/hdiutil":
             return ProcessResult(
                 exitCode: 0,
-                stdout: ManagedMounts.user(config: config)
+                stdout: ManagedMounts.classic(config: config)
                     .map {
                         """
                         image-path      : \($0.imagePath)
@@ -215,14 +216,19 @@ import Testing
         }
     }
 
-    do {
-        try WrapperRunner(runner: runner).runSimctl(arguments: ["list", "devices"], config: config)
-    } catch let exit as ExitRequested {
-        #expect(exit.code == 61)
-    }
+    // Making the disk ready must not run simctl or kill CoreSimulator. That simctl then
+    // replaces the wrapper process, with its own output and exit code, is checked with the
+    // built tool in ShimReviewTests.
+    let plan = WrapperRunner(runner: runner).plan(.simctl, arguments: ["list", "devices"], config: config)
 
+    guard case .exec(let executable, let arguments, _, _) = plan else {
+        Issue.record("expected exec, got \(plan)")
+        return
+    }
+    #expect(executable == "/usr/bin/xcrun")
+    #expect(arguments == ["simctl", "list", "devices"])
     #expect(!recorder.calls.contains { $0.0 == "/usr/bin/pkill" })
-    #expect(recorder.calls.filter { $0.0 == "/usr/bin/xcrun" }.count == 1)
+    #expect(!recorder.calls.contains { $0.0 == "/usr/bin/xcrun" })
 }
 
 private struct ReliabilityStubRunner: CommandRunning {
@@ -248,7 +254,7 @@ private final class ReliabilityHandlerRunner: CommandRunning, @unchecked Sendabl
         arguments: [String],
         environment: [String: String]
     ) throws -> ProcessResult {
-        try handler(executable, arguments, environment)
+        try modernDiskImageHelp(executable, arguments) ?? handler(executable, arguments, environment)
     }
 }
 
