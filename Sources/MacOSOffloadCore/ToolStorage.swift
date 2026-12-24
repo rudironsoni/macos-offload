@@ -95,7 +95,8 @@ struct ToolStorage: Sendable {
             }
             if create { plans.append("Use \(tool.id) storage at \(path)") }
             if dryRun { continue }
-            if create && saved?.toolDirectories?[tool.id] == nil {
+            let managedCache = caches.contains(tool.id) && paths[tool.id] == "Tools/" + tool.id + ".noindex"
+            if create && (saved?.toolDirectories?[tool.id] == nil || managedCache) {
                 guard let root = try StorageTransfer.info(config.root), root.st_mode & S_IFMT == S_IFDIR else {
                     throw CommandError("invalid storage root", exitCode: 78)
                 }
@@ -104,7 +105,7 @@ struct ToolStorage: Sendable {
                     if try StorageTransfer.info(dir) == nil {
                         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: false,
                                                                 attributes: [.posixPermissions: 0o700])
-                        if fresh && dir == path {
+                        if managedCache && dir == path {
                             var url = URL(fileURLWithPath: dir)
                             var values = URLResourceValues()
                             values.isExcludedFromBackup = true

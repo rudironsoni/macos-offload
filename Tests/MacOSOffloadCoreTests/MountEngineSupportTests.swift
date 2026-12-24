@@ -289,6 +289,7 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
 
 @Test func aFailedFormatReleasesTheDeviceAndRemovesTheHalfMadeImage() throws {
     let image = try engineTemporaryDirectory() + "/New.sparsebundle"
+    let released = LockedBox(false)
     let runner = EngineRunner { executable, arguments in
         if executable == "/usr/sbin/diskutil", arguments.prefix(2) == ["image", "create"] {
             try? FileManager.default.createDirectory(atPath: image, withIntermediateDirectories: true)
@@ -296,6 +297,10 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
         if executable == "/usr/sbin/diskutil", arguments.prefix(2) == ["image", "attach"] {
             return ProcessResult(exitCode: 0, stdout: "/dev/disk44\n", stderr: "")
         }
+        if executable == "/usr/bin/hdiutil", !released.value {
+            return ProcessResult(exitCode: 0, stdout: "image-path      : \(image)\n/dev/disk44\tGUID_partition_scheme\t\n", stderr: "")
+        }
+        if arguments == ["eject", "/dev/disk44"] { released.update { $0 = true } }
         if executable == "/sbin/newfs_apfs" {
             return ProcessResult(exitCode: 1, stdout: "", stderr: "newfs_apfs: device is busy")
         }
@@ -307,11 +312,11 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
     }
 
     #expect(error?.message == "newfs_apfs: device is busy")
-    #expect(runner.commands.last == "/usr/sbin/diskutil eject force /dev/disk44")
+    #expect(released.value)
     #expect(!FileManager.default.fileExists(atPath: image))
 }
 
-@Test func anImageThatAttachesWithoutADeviceIsRemovedNotLeftHalfMade() throws {
+@Test func anImageThatAttachesWithoutAVerifiableDeviceIsRetained() throws {
     let image = try engineTemporaryDirectory() + "/New.sparsebundle"
     let runner = EngineRunner { executable, arguments in
         if executable == "/usr/sbin/diskutil", arguments.prefix(2) == ["image", "create"] {
@@ -323,7 +328,7 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
     #expect(throws: CommandError.self) {
         try DiskImageTool(runner: runner).create(imagePath: image, size: "1g", volumeName: "Test")
     }
-    #expect(!FileManager.default.fileExists(atPath: image))
+    #expect(FileManager.default.fileExists(atPath: image))
     #expect(!runner.commands.contains { $0.contains("newfs_apfs") })
 }
 
@@ -490,7 +495,7 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
     let initPlan = try actions.initialize(config: config, createImages: true, dryRun: true)
 
     #expect(mountPlan.contains("/usr/sbin/diskutil image attach --mountPoint \(config.deviceMount) --nobrowse --mountOptions owners \(config.deviceStoreImage)"))
-    #expect(unmountPlan == ["/usr/sbin/diskutil eject \(config.deviceMount)"])
+    #expect(unmountPlan == ["not mounted \(config.deviceMount)"])
     #expect(initPlan.contains { $0.hasPrefix("/usr/sbin/diskutil image create blank --format UDSB --size 900g --fs None") })
     #expect(initPlan.contains { $0.hasPrefix("/sbin/newfs_apfs -U ") })
     #expect(!(mountPlan + unmountPlan + initPlan).contains { $0.contains("hdiutil") })
@@ -621,8 +626,10 @@ func theRealStateReaderAndProbeAgreeWithARealImage() throws {
     let attach = tool.attachCommand(imagePath: image, mountPoint: mountPoint)
     #expect(try runner.run(attach[0], arguments: Array(attach.dropFirst()), environment: [:]).succeeded)
     defer {
-        let eject = tool.ejectCommand(target: mountPoint, force: true)
-        _ = try? runner.run(eject[0], arguments: Array(eject.dropFirst()), environment: [:])
+        if (try? state.attachments().contains(imagePath: image, mountedAt: mountPoint)) == true {
+            let eject = tool.ejectCommand(target: mountPoint, force: false)
+            _ = try? runner.run(eject[0], arguments: Array(eject.dropFirst()), environment: [:])
+        }
     }
 
     let attachment = try #require(try state.attachments().attachments(of: image).first)

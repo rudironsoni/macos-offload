@@ -119,7 +119,7 @@ macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --unloa
 
 Restore verifies a staged copy on the internal disk and refuses to replace an occupied folder. A full restore removes the user installation. Images and backups stay on the SSD. Restore does not import files saved separately by `--backup-only`.
 
-If a migration or restore fails, the tool tries to undo the changes. An interrupted operation or failed user uninstall can leave a journal at `~/Library/Application Support/macos-offload/mount-operation.json`. Close busy tools, reconnect the same disk and preview recovery with the original home and the root on that volume.
+If a migration or restore fails, the tool tries to undo the changes. An interrupted operation or failed user uninstall can leave a journal at `~/Library/Application Support/macos-offload/mount-operation.json`. Close busy tools, reconnect the same disk and preview recovery with the original home and configured root. Recovery checks the saved UUID even if macOS assigned another mount point.
 
 ```sh
 macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run
@@ -151,7 +151,7 @@ A first `mounts install` selects the six standard mounts, the installer director
 The agent, status, flush, doctor and shims read the selection from `mounts.json`. An install from 0.3.3 keeps its three mounts (`devices`, `derived-data`, `archives`). Install or repair upgrades the file to schema version 2, which 0.3.3 refuses to read.
 
 - **Add folders** with `mounts install --only previews` or select a profile with `mounts repair --profile default --except previews`. Both commands keep existing components. On an existing install, `--except` alone adds nothing.
-- **Remove folders** with `mounts uninstall --only archives`. To keep just the named components and remove the rest, use `mounts uninstall --except devices,archives`. The data stays in the images. Removal unlocks the empty folders on the Mac.
+- **Remove folders** with `mounts uninstall --only archives`. To keep just the named components and remove the rest, use `mounts uninstall --except devices,archives`. The data stays in the images. Removal unlocks the empty folders on the Mac. Removing or restoring `xcode-apps` also restores the Xcodes settings managed by this tool, even if other components remain installed.
 - **Remove the whole user install** with `mounts uninstall --scope user --unload`. This removes the agent and saved selection after all the mounts detach. Specify the same root and home you installed with.
 
 If adding components fails, the tool tries to detach the additions and restore the original folders and previous selection. If a mount stays busy, close the tool using it. Follow the recovery instructions when a journal remains.
@@ -249,7 +249,7 @@ Apply each step before previewing the next. The simulator commands and managed s
 
 ### Sleep, wake and recovery notifications
 
-For ordinary sleep the agent has a ten-second preparation budget. It flushes managed images and the SSD, tries to detach idle images without force, checks that their attachments disappeared and flushes the SSD again. Active sessions and busy images can stay mounted. If a sync stalls, the Mac can sleep before it completes. **Sleep alone never means the SSD is safe to unplug.**
+For ordinary sleep the agent has a ten-second preparation budget. It flushes managed images and the SSD, tries to detach idle images without force, checks that their attachments disappeared and flushes the SSD again. The agent flushes the SSD even when only tool stores or installer downloads are selected. Active sessions and busy images can stay mounted. If a sync stalls, the Mac can sleep before it completes. **Sleep alone never means the SSD is safe to unplug.**
 
 When you intend to disconnect, save your work and close Xcode. Preview with `macos-offload eject --sleep --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run`. Remove `--dry-run` to perform the eject and request sleep. This uses the simulator shutdown and tool termination behavior described above. Detected active Xcode sessions, builds, tests and device operations block the request. The tool requests sleep only after checking that the external APFS volume and backing devices have disappeared. If a step fails, check `mounts status` before retrying. Some tools may already have stopped or the disk may already be ejected.
 
@@ -268,6 +268,8 @@ Remove `--dry-run` to preserve the local files in a separate verified backup and
 For a mounted simulator device set, the agent watches runtime availability. If a previously available runtime disappears and returns, the agent attempts a normal remount of the device image once the set is idle. It skips busy sets and retries later. The agent attaches runtime storage before device sets, and preserves it when a dependent simulator is busy.
 
 ### What the shims do
+
+Installation checks all three script paths before writing. It preserves unrelated files and edited wrappers. If a conflict is reported, inspect the named path and choose another `--shim-dir` or move your script yourself.
 
 The shims decide first what a command needs, then run the real tool in place of themselves, so input, signals, live output and exit codes are the tool's own.
 
@@ -293,7 +295,7 @@ macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore
 
 An existing reserve keeps its size. For another size, release it and run `--restore --size-mb N`.
 
-Images are created and attached with `diskutil image` where macOS has it, and with `hdiutil` on older systems.
+Images are created and attached with `diskutil image` where macOS has it, and with `hdiutil` on older systems. Before formatting a new image, the tool checks its device against the attachment inventory. If cleanup cannot be confirmed after a failure, keep the reported image and inspect it in Disk Utility before retrying.
 
 ### Compact detached images
 
@@ -325,9 +327,10 @@ macos-offload mounts verify \
 
 - a folder of any component in your home contains anything, or is a symbolic link
 - a `macos-offload` LaunchAgent is installed or loaded, or `mounts.json` or `mount-state.json` already exists
-- one of those folders is a mount point, or the mount table cannot be read
+- a managed path is mounted or linked, the mount table is unreadable, or launchd cannot confirm that both agents are absent
+- an operation journal, saved Xcodes settings or an existing `~/.local/bin/brew` launcher is present
 
-In both modes the scratch folder is kept, its path is printed, and the command exits non-zero when uninstall fails, when the folder holds `UserBackups` data, or when one of its disk images is still attached. In `e2e` mode the same happens when the LaunchAgent is still loaded after uninstall. Remove it yourself after you have looked inside.
+In both modes the scratch folder is kept, its path is printed, and the command exits non-zero when uninstall fails, when `Xcode/UserBackups` exists (even if empty), when the scratch directory changes identity, or when a mount or attachment remains. In `e2e` mode the same happens when the LaunchAgent is still loaded after uninstall. Remove it yourself after you have looked inside.
 
 ## Retire Legacy System Mounts
 

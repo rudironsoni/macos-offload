@@ -77,6 +77,7 @@ public struct MountActions {
         }
         let work = {
             try MountOperation.requireClear(config)
+            try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
             let plan = try componentPlan(request, config: config)
             try Components.requireSupported(plan.target)
             let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
@@ -437,6 +438,7 @@ public struct MountActions {
                   (try? fileManager.contentsOfDirectory(atPath: managedMount.mountPoint))?.isEmpty == true else {
                 continue
             }
+            try rejectSymlink(managedMount.mountPoint)
             try fileManager.setAttributes([.posixPermissions: Self.lockedMode], ofItemAtPath: managedMount.mountPoint)
         }
     }
@@ -529,6 +531,9 @@ public struct MountActions {
                 throw CommandError("\(describe(firstFailure))\nRun mounts recover to undo the interrupted uninstall.",
                                    exitCode: (firstFailure as? CommandError)?.exitCode ?? 74)
             }
+            if removed.contains("xcode-apps") {
+                actions += try XcodesSettings(config: config, runner: runner).remove(dryRun: dryRun)
+            }
             try journal?.finish(config)
             if !dryRun { actions += ToolLaunchers(config: given, ids: removed).remove() }
             return actions
@@ -598,6 +603,7 @@ public struct MountActions {
         let config = try scope == .system ? given : uninstallConfig(given, dryRun: dryRun)
         var actions: [String] = []
         if scope == .user || scope == .all {
+            try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
             let loaded = try !dryRun && agentIsLoaded(config: config)
             if loaded && !unload {
                 throw CommandError("the mount agent is loaded. Run mounts uninstall --scope user --unload", exitCode: 78)
@@ -648,10 +654,10 @@ public struct MountActions {
             actions.append("rm -f \(config.cacheHelperPath.shellQuoted)")
             actions.append("restart required to release retired system sparsebundles safely")
             if !dryRun {
-                try? fileManager.removeItem(atPath: config.mountSystemLaunchDaemonPath)
-                try? fileManager.removeItem(atPath: config.mountSystemHelperPath)
-                try? fileManager.removeItem(atPath: config.systemLaunchDaemonPath)
-                try? fileManager.removeItem(atPath: config.cacheHelperPath)
+                try unlinkRecord(config.mountSystemLaunchDaemonPath)
+                try unlinkRecord(config.mountSystemHelperPath)
+                try unlinkRecord(config.systemLaunchDaemonPath)
+                try unlinkRecord(config.cacheHelperPath)
             }
         }
 
@@ -677,12 +683,14 @@ public struct MountActions {
             var lifecycle = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
             let current: StorageConfig
             do {
-                current = try currentLocation(config)
-            } catch let error as CommandError where error.message.hasPrefix(Self.lockedVolume) {
-                var waiting = MountLifecycleSnapshot(state: .waitingForVolume, rootPath: config.root,
+                current = try resolvedConfig(config)
+            } catch let error as CommandError {
+                let state: MountLifecycleState = error.message.hasPrefix(Self.rootUnavailable) ? .waitingForVolume
+                    : (error.message.contains("UUID mismatch") ? .blockedWrongVolume : .failed)
+                var waiting = MountLifecycleSnapshot(state: state, rootPath: config.root,
                     volumeUUID: lifecycle?.volumeUUID, mountedIDs: [], lastError: error.message)
                 waiting.lastSleep = lifecycle?.lastSleep
-                return MountStatusReport(checks: [DoctorCheck(.fail, "Encrypted SSD", detail: error.message)],
+                return MountStatusReport(checks: [DoctorCheck(.fail, "External SSD identity", detail: error.message)],
                                          lifecycle: waiting, components: statuses)
             }
             let checks = mountChecks(config: current, scope: scope, includeLaunchd: true, unavailable: &unavailable)
@@ -750,7 +758,18 @@ public struct MountActions {
 
         if let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
            saved.components?.contains("runtime-installers") == true, scope != .system {
-            checks.append(pathExists(config.runtimeInstallers, label: "Runtime installer directory exists"))
+            let label = "Runtime installer directory exists"
+            do {
+                try StorageTransfer.checkPath(config.runtimeInstallers, below: config.root)
+                guard let folder = try StorageTransfer.info(config.runtimeInstallers),
+                      let root = try StorageTransfer.info(config.root), folder.st_dev == root.st_dev else {
+                    throw CommandError("expected installer directory on the configured volume: \(config.runtimeInstallers)")
+                }
+                checks.append(DoctorCheck(.pass, label, detail: config.runtimeInstallers))
+            } catch {
+                unavailable.append("runtime-installers")
+                checks.append(DoctorCheck(.fail, label, detail: describe(error)))
+            }
         }
         if scope != .system {
             let tools = toolChecks(config)
@@ -759,7 +778,20 @@ public struct MountActions {
         }
         for managedMount in mounts {
             checks.append(symlinkCheck(managedMount))
-            checks.append(imageCheck(managedMount))
+            do {
+                try validateMountPaths(managedMount)
+            } catch {
+                unavailable.append(managedMount.id)
+                checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) storage path", detail: describe(error)))
+                // Report a mismatched backend from the inventory without probing the unsafe path.
+                if let attachments, !attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) {
+                    checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) uses configured sparsebundle", detail: managedMount.imagePath))
+                }
+                continue
+            }
+            let image = imageCheck(managedMount)
+            checks.append(image)
+            if image.status == .fail { unavailable.append(managedMount.id) }
             if managedMount.readOnlyRuntime {
                 do { _ = try verifiedMountedIDs(mounts: [managedMount]) }
                 catch {
@@ -885,6 +917,7 @@ public struct MountActions {
         onAttach: (String) -> Void = { _ in }
     ) throws -> [String] {
         var actions: [String] = []
+        for mount in mounts { try validateMountPaths(mount) }
         if createImages {
             actions.append(contentsOf: try createSparsebundles(mounts: mounts, dryRun: dryRun))
         } else {
@@ -995,7 +1028,7 @@ public struct MountActions {
 
     /// Where the saved root is right now, when its volume can be found by UUID. Nil when the
     /// identity cannot be used for a lookup or the volume is not mounted.
-    private func relocatedRoot(saved: MountConfiguration) throws -> String? {
+    func relocatedRoot(saved: MountConfiguration) throws -> String? {
         guard !saved.volumeUUID.hasPrefix("local:"),
               let relative = saved.volumeRelativePath ?? Self.relativePath(belowVolumes: saved.rootPath) else {
             return nil
@@ -1149,20 +1182,33 @@ public struct MountActions {
         )
     }
 
+    // Mounts may be reconciled long after installation. Recheck both sides even
+    // when the image already exists, including intermediate directories.
+    private func validateMountPaths(_ mount: ManagedMount) throws {
+        try rejectSymlink(mount.mountPoint)
+        let root = root(of: mount)
+        let path = mount.readOnlyRuntime ? (mount.imagePath as NSString).deletingLastPathComponent : mount.imagePath
+        try StorageTransfer.checkPath(path, below: root)
+        if mount.readOnlyRuntime {
+            guard let image = try StorageTransfer.info(mount.imagePath), image.st_mode & S_IFMT == S_IFREG else {
+                throw CommandError("missing or linked runtime image: \(mount.imagePath)", exitCode: 78)
+            }
+        }
+        if let base = try StorageTransfer.info(root) {
+            guard base.st_mode & S_IFMT == S_IFDIR,
+                  try StorageTransfer.info(path).map({ $0.st_dev == base.st_dev }) ?? true else {
+                throw CommandError("image path is outside the configured volume: \(path)", exitCode: 78)
+            }
+        }
+    }
+
     func mount(
         managedMount: ManagedMount,
         dryRun: Bool,
         rollback: AdditionRollback?,
         onAttach: (String) -> Void = { _ in }
     ) throws -> [String] {
-        try rejectSymlink(managedMount.mountPoint)
-        if managedMount.readOnlyRuntime {
-            let root = root(of: managedMount)
-            try StorageTransfer.checkPath((managedMount.imagePath as NSString).deletingLastPathComponent, below: root)
-            guard try StorageTransfer.info(managedMount.imagePath).map({ $0.st_mode & S_IFMT == S_IFREG }) == true else {
-                throw CommandError("missing or linked runtime image", exitCode: 78)
-            }
-        }
+        try validateMountPaths(managedMount)
 
         let mounts = try state.mounts()
         let attachments = try state.attachments()
@@ -1313,6 +1359,9 @@ public struct MountActions {
         try rejectSymlink(managedMount.mountPoint)
         let mounts = try state.mounts()
         guard mounts.entry(at: managedMount.mountPoint) != nil else {
+            guard try state.attachments().attachments(of: managedMount.imagePath).isEmpty else {
+                throw CommandError("image still attached outside the managed mount. Check Disk Utility: \(managedMount.imagePath)", exitCode: 75)
+            }
             return ["not mounted \(managedMount.mountPoint.shellQuoted)"] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
         }
 
@@ -1326,6 +1375,9 @@ public struct MountActions {
             try runOrThrow(command)
             guard try state.mounts().entry(at: managedMount.mountPoint) == nil else {
                 throw CommandError("still mounted after eject: \(managedMount.mountPoint)", exitCode: 78)
+            }
+            guard try state.attachments().attachments(of: managedMount.imagePath).isEmpty else {
+                throw CommandError("image still attached after eject: \(managedMount.imagePath)", exitCode: 75)
             }
         }
         return [command.map(\.shellQuoted).joined(separator: " ")] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
@@ -1570,6 +1622,10 @@ public struct MountActions {
     }
 
     private func rejectSymlink(_ path: String) throws {
+        if let marker = path.range(of: "/Library/Developer/", options: .backwards) {
+            let home = String(path[..<marker.lowerBound])
+            try StorageTransfer.checkPath((path as NSString).deletingLastPathComponent, below: home)
+        }
         if isSymlink(path) {
             throw CommandError("mountpoint must not be a symlink: \(path)", exitCode: 78)
         }

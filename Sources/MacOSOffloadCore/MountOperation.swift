@@ -25,6 +25,7 @@ struct MountOperation: Codable {
         self.previous = previous
         self.ids = components ?? mounts.map(\.id)
         self.priorMounts = mounts.filter { table.entry(at: $0.mountPoint) != nil }.map(\.id)
+        try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
         let path = config.mountUserLaunchAgentPath
         if let node = try StorageTransfer.info(path) {
             guard node.st_mode & S_IFMT == S_IFREG else { throw CommandError("invalid agent file: \(path)") }
@@ -50,7 +51,9 @@ struct MountOperation: Codable {
         }
         let record = try JSONDecoder().decode(Self.self, from: Data(contentsOf: URL(fileURLWithPath: path(config))))
         let known = Set(Components.all.map(\.id))
-        guard PathMatching.same(record.root, config.root), !record.ids.isEmpty,
+        let configuredRoot = record.previous?.rootPath ?? record.root
+        guard PathMatching.same(record.root, config.root) || PathMatching.same(configuredRoot, config.root),
+              !record.ids.isEmpty,
               Set(record.priorMounts).isSubset(of: record.ids), Set(record.completed).isSubset(of: record.ids),
               Set(record.ids).isSubset(of: known), Set(record.staged.keys).isSubset(of: record.ids),
               record.previous?.volumeUUID == nil || record.previous?.volumeUUID == record.volumeUUID else {

@@ -24,18 +24,34 @@ public struct SpaceReserve: Sendable {
         return Int64(info.f_bavail) * Int64(info.f_bsize)
     }
 
+    private func reserveFile(_ config: StorageConfig) throws -> stat? {
+        try StorageTransfer.checkPath(config.xcodeRoot, below: config.root)
+        guard let node = try StorageTransfer.info(config.spaceReservePath) else { return nil }
+        guard node.st_mode & S_IFMT == S_IFREG, node.st_nlink == 1,
+              let root = try StorageTransfer.info(config.root), root.st_mode & S_IFMT == S_IFDIR,
+              root.st_dev == node.st_dev else {
+            throw CommandError("refusing unexpected reserve file at \(config.spaceReservePath)", exitCode: 78)
+        }
+        return node
+    }
+
+    private func releaseFile(_ path: String) throws {
+        guard unlink(path) == 0 else {
+            throw CommandError("cannot release reserve at \(path): \(String(cString: strerror(errno)))")
+        }
+    }
+
     /// Creates the reserve when it is missing. Skips, with a note, when the volume does not have
     /// room for it plus the same amount again; never fails an install over it.
     public func ensure(config: StorageConfig, bytes: Int64 = SpaceReserve.defaultBytes, dryRun: Bool, fileManager: FileManager = .default) throws -> [String] {
         let path = config.spaceReservePath
-        if fileManager.fileExists(atPath: path) {
-            let size = (try? fileManager.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
-            if size > 0 {
+        if let file = try reserveFile(config) {
+            if file.st_size > 0 {
                 return []
             }
             // An empty file reserves nothing: it is the leftover of an interrupted run.
             if !dryRun {
-                try fileManager.removeItem(atPath: path)
+                try releaseFile(path)
             }
         }
         if dryRun {
@@ -52,11 +68,11 @@ public struct SpaceReserve: Sendable {
 
     public func release(config: StorageConfig, dryRun: Bool, fileManager: FileManager = .default) throws -> [String] {
         let path = config.spaceReservePath
-        guard fileManager.fileExists(atPath: path) else {
+        guard try reserveFile(config) != nil else {
             return ["no free-space reserve at \(path.shellQuoted)"]
         }
         if !dryRun {
-            try fileManager.removeItem(atPath: path)
+            try releaseFile(path)
         }
         return ["release the free-space reserve at \(path.shellQuoted)"]
     }

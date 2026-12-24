@@ -17,10 +17,13 @@ extension MountActions {
                 throw CommandError("select installed writable image components with --only", exitCode: 64)
             }
             // Validate the batch first. Recheck each image in case another process attached it.
-            for mount in mounts { try requireDetached(mount, config: config) }
-            return try mounts.map { mount in
+            let images = try mounts.map { try requireDetached($0, config: config) }
+            return try zip(mounts, images).map { mount, original in
                 if dryRun { return "would compact \(mount.imagePath)" }
-                try requireDetached(mount, config: config)
+                let current = try requireDetached(mount, config: config)
+                guard original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
+                    throw CommandError("image changed before compaction: \(mount.imagePath)", exitCode: 78)
+                }
                 try runOrThrow(DiskImageTool.compactCommand(imagePath: mount.imagePath))
                 return "compacted \(mount.imagePath)"
             }
@@ -29,7 +32,7 @@ extension MountActions {
         return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
     }
 
-    private func requireDetached(_ mount: ManagedMount, config: StorageConfig) throws {
+    private func requireDetached(_ mount: ManagedMount, config: StorageConfig) throws -> stat {
         let path = mount.imagePath
         try StorageTransfer.checkPath(path, below: config.root)
         guard let root = try StorageTransfer.info(config.root), root.st_mode & S_IFMT == S_IFDIR,
@@ -48,5 +51,10 @@ extension MountActions {
               table.entry(at: path) == nil, table.nested(under: path).isEmpty else {
             throw CommandError("compact requires a detached image: \(path)", exitCode: 75)
         }
+        guard let current = try StorageTransfer.info(path), current.st_dev == image.st_dev,
+              current.st_ino == image.st_ino else {
+            throw CommandError("image changed during attachment check: \(path)", exitCode: 78)
+        }
+        return current
     }
 }

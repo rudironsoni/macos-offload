@@ -111,7 +111,7 @@ macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore</code></pre>
   --mode user</code></pre>
         <p>
           The command creates disposable sparsebundles, mounts them, checks status, runs <code>doctor --skip-simctl</code>, unmounts them, and removes the scratch run directory.
-          It keeps that directory, prints its path, and exits non-zero when uninstall fails, when the directory holds backed-up user data, or when one of its images is still attached.
+          It keeps that directory, prints its path, and exits non-zero when uninstall fails, when <code>Xcode/UserBackups</code> exists, when the directory changes identity or when a mount or attachment remains.
         </p>
         <p>
           <code>--mode e2e</code> is not disposable. It installs into your real home and uninstalls again, so run it only on a machine with no install, such as a CI runner.

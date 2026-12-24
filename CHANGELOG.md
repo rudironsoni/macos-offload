@@ -1,5 +1,6 @@
 ## 1.0.0 (unreleased)
 
+- Verify image ownership before formatting or detaching. Preserve unrelated shims and reject linked storage and lifecycle paths.
 - Protect user data and existing agents during verification. Keep scratch storage when cleanup cannot be verified.
 - Track the SSD by UUID, lock bare mount folders, flush images, reserve free space and recover on wake or reconnect. Report encrypted volumes that need unlocking.
 - Save component profiles, preserve existing selections on upgrade and support verified migration, restore, recovery and safe eject.

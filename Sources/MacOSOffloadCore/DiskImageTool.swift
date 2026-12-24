@@ -87,21 +87,39 @@ public struct DiskImageTool: Sendable {
             try run(hdiutilCreateCommand(imagePath: imagePath, size: size, volumeName: volumeName))
         case .diskutil:
             try run(["/usr/sbin/diskutil", "image", "create", "blank", "--format", "UDSB", "--size", size, "--fs", "None", imagePath])
+            guard let created = try StorageTransfer.info(imagePath), created.st_mode & S_IFMT == S_IFDIR else {
+                throw CommandError("cannot identify newly created image at \(imagePath)", exitCode: 78)
+            }
+            let state = MountStateFactory.matching(runner)
+            func stillOurs() throws -> Bool {
+                guard let current = try StorageTransfer.info(imagePath) else { return false }
+                return current.st_dev == created.st_dev && current.st_ino == created.st_ino
+            }
+            func ownsDevice(_ node: String) throws -> Bool {
+                let attachments = try state.attachments().attachments(of: imagePath)
+                return try stillOurs() && attachments.count == 1 && attachments[0].mountPoints.isEmpty
+                    && attachments[0].devices.contains(node)
+            }
             var device: String?
             do {
                 let attached = try run(["/usr/sbin/diskutil", "image", "attach", "--noMount", imagePath])
-                guard let node = Self.firstDevice(in: attached.stdout) else {
-                    throw CommandError("cannot find the device of the new disk image in: \(attached.stdout)", exitCode: 70)
+                guard let node = Self.firstDevice(in: attached.stdout), try ownsDevice(node) else {
+                    throw CommandError("cannot verify the device of the new image. Inspect \(imagePath)", exitCode: 70)
                 }
                 device = node
                 try run(["/sbin/newfs_apfs", "-U", "\(getuid())", "-G", "\(getgid())", "-v", volumeName, node])
+                guard try ownsDevice(node) else { throw CommandError("attachment changed for \(imagePath)") }
                 try run(["/usr/sbin/diskutil", "eject", node])
             } catch {
-                // The image is new and empty: remove it so the next run starts clean.
-                if let device {
-                    _ = try? runner.run("/usr/sbin/diskutil", arguments: ["eject", "force", device], environment: [:])
+                // A disk number can be recycled. Never act on the earlier listing alone.
+                guard let device, (try? ownsDevice(device)) == true,
+                      (try? run(["/usr/sbin/diskutil", "eject", device])) != nil,
+                      (try? state.attachments().attachments(of: imagePath).isEmpty) == true,
+                      (try? stillOurs()) == true else {
+                    throw CommandError("\(error). Cleanup unconfirmed. Inspect \(imagePath)",
+                                       exitCode: (error as? CommandError)?.exitCode ?? 70)
                 }
-                try? fileManager.removeItem(atPath: imagePath)
+                try fileManager.removeItem(atPath: imagePath)
                 throw error
             }
         }
@@ -112,7 +130,7 @@ public struct DiskImageTool: Sendable {
             guard let field = line.split(whereSeparator: { $0 == "\t" || $0 == " " }).first.map(String.init) else {
                 continue
             }
-            if field.hasPrefix("/dev/disk"), field.dropFirst("/dev/disk".count).allSatisfy(\.isNumber) {
+            if DiskImageAttachment.isWholeDisk(field) {
                 return field
             }
         }

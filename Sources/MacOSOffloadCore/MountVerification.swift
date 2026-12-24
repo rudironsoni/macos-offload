@@ -55,7 +55,7 @@ public struct MountVerification {
 
     public func run(options: MountVerificationOptions, event: (String) -> Void) throws {
         let scratchRoot = try validatedScratchRoot(options.scratchRoot)
-        let runID = timestampWithPID()
+        let runID = UUID().uuidString
         let root = "\(scratchRoot)/macos-offload-verify-\(runID)"
         var pendingUninstall: [String]?
         var uninstallFailed = false
@@ -70,7 +70,18 @@ public struct MountVerification {
             try refuseE2EUnlessHomeIsUnused(config: StorageConfig(root: root, home: options.home))
         }
 
-        try fileManager.createDirectory(atPath: root, withIntermediateDirectories: true)
+        try fileManager.createDirectory(atPath: scratchRoot, withIntermediateDirectories: true)
+        guard mkdir(root, 0o700) == 0 else {
+            throw CommandError("cannot create an exclusive verification directory at \(root)", exitCode: 73)
+        }
+
+        guard let created = try StorageTransfer.info(root), created.st_mode & S_IFMT == S_IFDIR else {
+            throw CommandError("cannot identify verification directory at \(root)", exitCode: 73)
+        }
+        func originalDirectory() -> Bool {
+            guard let current = try? StorageTransfer.info(root) else { return false }
+            return current.st_dev == created.st_dev && current.st_ino == created.st_ino
+        }
 
         event("==> verification mode: \(options.mode.rawValue)")
         event("==> scratch root: \(root)")
@@ -81,6 +92,7 @@ public struct MountVerification {
             }
             pendingUninstall = nil
             do {
+                guard originalDirectory() else { throw CommandError("verification directory changed: \(root)") }
                 try runTool(command, toolPath: options.toolPath, event: event)
             } catch {
                 uninstallFailed = true
@@ -142,7 +154,11 @@ public struct MountVerification {
         if uninstallFailed {
             keepReasons.append("uninstall failed, so mounts or moved data may still be in place")
         }
-        keepReasons += scratchRootContents(root: root)
+        if originalDirectory() {
+            keepReasons += scratchRootContents(root: root)
+        } else {
+            keepReasons.append("verification directory changed, refusing cleanup")
+        }
         if options.mode == .e2e {
             let config = StorageConfig(root: root, home: options.home)
             // Confirm cleanup independently before removing the scratch images.
@@ -176,6 +192,7 @@ public struct MountVerification {
         } else {
             event("==> cleaning verification artifacts at \(root)")
             do {
+                guard originalDirectory() else { throw CommandError("verification directory changed: \(root)") }
                 try fileManager.removeItem(atPath: root)
             } catch where primaryError == nil {
                 primaryError = error
@@ -198,6 +215,12 @@ public struct MountVerification {
 
         // Every folder this version can manage, installed or not.
         for mount in ManagedMounts.catalogue(config: config) {
+            do {
+                try StorageTransfer.checkPath((mount.mountPoint as NSString).deletingLastPathComponent, below: config.home)
+            } catch {
+                findings.append(describe(error))
+                continue
+            }
             if let finding = managedPathFinding(mount.mountPoint) {
                 findings.append(finding)
             }
@@ -208,7 +231,9 @@ public struct MountVerification {
             (config.userLaunchAgentPath, "a LaunchAgent from an older release"),
             (config.mountConfigurationPath, "the configuration of an existing install"),
             (config.mountStatePath, "the state of an existing install"),
-            (MountOperation.path(config), "an unfinished storage operation")
+            (MountOperation.path(config), "an unfinished storage operation"),
+            (config.applicationSupportDirectory + "/xcodes-settings.json", "saved Xcodes settings"),
+            (config.home + "/.local/bin/brew", "an existing Homebrew launcher")
         ]
         for (path, meaning) in installFiles where itemExists(path) {
             findings.append("\(path) exists (\(meaning))")
@@ -245,8 +270,10 @@ public struct MountVerification {
             let target = "gui/\(getuid())/\(label)"
             do {
                 let result = try runner.run("/bin/launchctl", arguments: ["print", target], environment: [:])
-                if result.succeeded, result.stdout.contains(label) {
+                if result.succeeded {
                     findings.append("LaunchAgent \(label) is loaded in this login session")
+                } else if result.exitCode != 113 {
+                    findings.append("cannot rule out a loaded LaunchAgent \(label) (launchctl exited \(result.exitCode))")
                 }
             } catch {
                 findings.append("cannot ask launchd about \(label) (\(describe(error))), so a loaded agent cannot be ruled out")
@@ -348,18 +375,16 @@ public struct MountVerification {
 
         let backups = "\(root)/Xcode/UserBackups"
         if itemExists(backups) {
-            switch firstNonDirectoryItem(under: backups) {
-            case .found(let path):
-                reasons.append("\(backups) holds backed-up user data (for example \(path)); backups are never deleted automatically")
-            case .unreadable(let detail):
-                reasons.append("\(backups) cannot be read (\(detail)), so it may hold backed-up user data")
-            case .none:
-                break
-            }
+            reasons.append("\(backups) exists. Backups are never deleted automatically.")
         }
 
         do {
-            let attached = try MountStateFactory.matching(runner).attachments().attachments(under: root).map(\.imagePath)
+            let state = MountStateFactory.matching(runner)
+            let table = try state.mounts()
+            if table.entry(at: root) != nil || !table.nested(under: root).isEmpty {
+                reasons.append("a filesystem is still mounted in the verification directory")
+            }
+            let attached = try state.attachments().attachments(under: root).map(\.imagePath)
             if !attached.isEmpty {
                 reasons.append("disk images in it are still attached: \(attached.joined(separator: ", "))")
             }
@@ -368,39 +393,6 @@ public struct MountVerification {
         }
 
         return reasons
-    }
-
-    private enum DirectoryScan {
-        case none
-        case found(String)
-        case unreadable(String)
-    }
-
-    private func firstNonDirectoryItem(under path: String) -> DirectoryScan {
-        let attributes: [FileAttributeKey: Any]
-        do {
-            attributes = try fileManager.attributesOfItem(atPath: path)
-        } catch {
-            return .unreadable(error.localizedDescription)
-        }
-        guard attributes[.type] as? FileAttributeType == .typeDirectory else {
-            return .found(path)
-        }
-        let entries: [String]
-        do {
-            entries = try fileManager.contentsOfDirectory(atPath: path)
-        } catch {
-            return .unreadable(error.localizedDescription)
-        }
-        for entry in entries.sorted() {
-            switch firstNonDirectoryItem(under: "\(path)/\(entry)") {
-            case .none:
-                continue
-            case let result:
-                return result
-            }
-        }
-        return .none
     }
 
     private func samePath(_ lhs: String, _ rhs: String) -> Bool {
@@ -451,18 +443,5 @@ public struct MountVerification {
             throw CommandError("refusing unsafe scratch root: \(normalized)", exitCode: 78)
         }
         return normalized
-    }
-
-    private func timestampWithPID() -> String {
-        "\(timestamp())-\(getpid())"
-    }
-
-    private func timestamp() -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return formatter.string(from: Date())
     }
 }

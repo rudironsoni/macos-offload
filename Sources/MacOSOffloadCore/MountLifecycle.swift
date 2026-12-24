@@ -108,6 +108,7 @@ enum MountLifecycleFiles {
         config: StorageConfig,
         fileManager: FileManager
     ) throws -> MountConfiguration? {
+        try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
         let path = config.mountConfigurationPath
         var info = stat()
         guard lstat(path, &info) == 0 else {
@@ -132,6 +133,7 @@ enum MountLifecycleFiles {
         config: StorageConfig,
         fileManager: FileManager
     ) throws {
+        try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
         try fileManager.createDirectory(
             atPath: config.applicationSupportDirectory,
             withIntermediateDirectories: true
@@ -160,6 +162,7 @@ enum MountLifecycleFiles {
         config: StorageConfig,
         fileManager: FileManager
     ) throws {
+        try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
         try fileManager.createDirectory(
             atPath: config.applicationSupportDirectory,
             withIntermediateDirectories: true
@@ -176,11 +179,12 @@ enum MountLifecycleFiles {
         timeoutSeconds: TimeInterval = 60,
         operation: () throws -> T
     ) throws -> T {
+        try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
         try fileManager.createDirectory(
             atPath: config.applicationSupportDirectory,
             withIntermediateDirectories: true
         )
-        let descriptor = open(config.mountLockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        let descriptor = open(config.mountLockPath, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else {
             throw CommandError("cannot open mount lifecycle lock: \(config.mountLockPath)", exitCode: 74)
         }

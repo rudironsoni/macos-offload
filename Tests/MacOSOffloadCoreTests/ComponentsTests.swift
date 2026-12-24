@@ -1669,3 +1669,89 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     #expect(w.saved()?.toolDirectories?["go"] == nil)
     #expect(FileManager.default.fileExists(atPath: w.config.root + "/Tools/go"))
 }
+
+@Test(arguments: ["image", "mount-parent"])
+func preReleaseAgentRejectsLinksAfterInstall(_ mode: String) throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["device-support"]))
+    w.detachAll()
+    let mount = try #require(Components.mounts(ids: ["device-support"], config: w.config).first)
+    let path = mode == "image" ? mount.imagePath : (mount.mountPoint as NSString).deletingLastPathComponent
+    try FileManager.default.moveItem(atPath: path, toPath: path + ".real")
+    try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: path + ".real")
+    #expect(throws: CommandError.self) { try w.lifecycle().reconcile() }
+    #expect(w.attached.isEmpty)
+}
+
+@Test func preReleaseSleepFlushesToolStoresWithoutImages() throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["pip"]))
+    let syncer = RecordingSyncer()
+    try w.lifecycle(syncer: syncer).sleep()
+    #expect(syncer.synced == [w.config.root])
+    #expect(w.snapshot()?.lastSleep?.summary.contains("flushed") == true)
+}
+
+@Test func preReleasePartialXcodeUninstallRestoresSettings() throws {
+    let env = LockedBox("/Prior")
+    let w = try ComponentWorld { exe, args in
+        if exe == "/bin/launchctl", args.first == "getenv" {
+            return ProcessResult(exitCode: 0, stdout: env.value, stderr: "")
+        }
+        if exe == "/bin/launchctl", args.first == "setenv" { env.update { $0 = args.last! } }
+        return nil
+    }
+    _ = try w.install(ComponentRequest(profile: .yolo, only: ["xcode-apps", "pip"]))
+    _ = try XcodesSettings(config: w.config, runner: w.runner).configure(shell: true, app: false, dryRun: false)
+    _ = try w.actions.uninstall(components: ComponentRequest(only: ["xcode-apps"]), config: w.config, dryRun: false)
+    try w.lifecycle().reconcile()
+    #expect(env.value == "/Prior")
+    #expect(!FileManager.default.fileExists(atPath: w.config.home + "/.zshrc"))
+    #expect(w.saved()?.components == ["pip"])
+}
+
+@Test func preReleaseStatusRefusesWrongUUIDForInstallerOnlyProfile() throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["runtime-installers"]))
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: w.config.root, volumeUUID: "OTHER",
+        components: ["runtime-installers"]), config: w.config, fileManager: .default)
+    let report = w.status()
+    #expect(!report.passed)
+    #expect(report.lifecycle?.state == .blockedWrongVolume)
+}
+
+@Test func preReleaseRepairRecreatesOnlyMissingManagedCaches() throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["pip"]))
+    let path = w.config.root + "/Tools/pip.noindex"
+    try FileManager.default.moveItem(atPath: path, toPath: path + ".old")
+    #expect(throws: CommandError.self) { try w.lifecycle().reconcile() }
+    _ = try w.install()
+    #expect(try URL(fileURLWithPath: path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+    #expect(w.status().passed)
+}
+
+@Test func preReleaseStatusFlagsLinkedStorageEvenWhenMountTableMatches() throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["device-support"]))
+    let path = try #require(Components.mounts(ids: ["device-support"], config: w.config).first?.imagePath)
+    try FileManager.default.moveItem(atPath: path, toPath: path + ".real")
+    try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: path + ".real")
+    let report = w.status()
+    #expect(!report.passed)
+    #expect(report.lifecycle?.state == .failed)
+}
+
+@Test(arguments: [false, true])
+func preReleaseInstallerStorageMustBeADirectoryOnDisk(_ linked: Bool) throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["runtime-installers"]))
+    let path = w.config.runtimeInstallers
+    try FileManager.default.moveItem(atPath: path, toPath: path + ".real")
+    if linked {
+        try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: path + ".real")
+    }
+    let report = w.status()
+    #expect(!report.passed)
+    #expect(report.lifecycle?.state == .failed)
+}

@@ -3,12 +3,14 @@ import Testing
 @testable import MacOSOffloadCore
 
 @Test func mountSkipsAlreadyMountedDeviceStore() throws {
-    let config = StorageConfig(root: "/Volumes/ExternalXcode", home: "/Users/rudi")
+    let (config, _) = try engineFixture()
     let actions = StorageActions(
         runner: StubRunner(results: [
+            "/usr/bin/hdiutil": ProcessResult(exitCode: 0,
+                stdout: "image-path      : \(config.deviceStoreImage)\n/dev/disk7s1\tAPFS\t\(config.deviceMount)\n", stderr: ""),
             "/sbin/mount": ProcessResult(
                 exitCode: 0,
-                stdout: "/dev/disk7s1 on /Users/rudi/Library/Developer/CoreSimulator/Devices (apfs, local)\n",
+                stdout: "/dev/disk7s1 on \(config.deviceMount) (apfs, local)\n",
                 stderr: ""
             )
         ])
@@ -16,11 +18,11 @@ import Testing
 
     let plan = try actions.mount(.devices, config: config, dryRun: false)
 
-    #expect(plan == ["already mounted /Users/rudi/Library/Developer/CoreSimulator/Devices"])
+    #expect(plan == ["already mounted \(config.deviceMount)"])
 }
 
-@Test func mountRequiresSparsebundleOutsideDryRun() {
-    let config = StorageConfig(root: "/Volumes/ExternalXcode", home: "/Users/rudi")
+@Test func mountRequiresSparsebundleOutsideDryRun() throws {
+    let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
     let actions = StorageActions(runner: StubRunner(results: [:]))
 
     #expect(throws: CommandError.self) {

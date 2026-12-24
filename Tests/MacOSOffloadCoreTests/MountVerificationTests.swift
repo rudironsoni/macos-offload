@@ -403,7 +403,7 @@ private func temporaryVerificationDirectory() throws -> String {
     #expect((try FileManager.default.contentsOfDirectory(atPath: userScratch)).count == 1)
 }
 
-@Test func mountVerificationDeletesAScratchRootWhoseBackupFolderIsEmpty() throws {
+@Test func preReleaseVerificationRefusesCleanupEvenForEmptyBackupTree() throws {
     let scratchRoot = try temporaryVerificationDirectory()
     let runner = ScriptedVerificationRunner { _, arguments in
         if arguments.starts(with: ["mounts", "install"]), !arguments.contains("--dry-run"), let root = value(after: "--root", in: arguments) {
@@ -412,11 +412,13 @@ private func temporaryVerificationDirectory() throws -> String {
         return nil
     }
 
-    try MountVerification(runner: runner).run(
-        options: MountVerificationOptions(mode: .user, scratchRoot: scratchRoot, home: "/Users/rudi", toolPath: "/tmp/macos-offload")
-    ) { _ in }
-
-    #expect((try FileManager.default.contentsOfDirectory(atPath: scratchRoot)).isEmpty)
+    #expect(throws: CommandError.self) {
+        try MountVerification(runner: runner).run(
+            options: MountVerificationOptions(mode: .user, scratchRoot: scratchRoot, home: try temporaryVerificationDirectory(),
+                                              toolPath: "/tmp/macos-offload", keepArtifacts: true)
+        ) { _ in }
+    }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: scratchRoot).count == 1)
 }
 
 @Test func hdiutilImagePathsListsOnlyAttachedImagesInsideTheDirectory() {
@@ -601,7 +603,7 @@ private final class ScriptedVerificationRunner: CommandRunning, @unchecked Senda
         if thrower(executable, arguments) {
             throw CommandError("cannot run \(executable)", exitCode: 71)
         }
-        return handler(executable, arguments) ?? ProcessResult(exitCode: 0, stdout: "ok\n", stderr: "")
+        return handler(executable, arguments) ?? ProcessResult(exitCode: executable == "/bin/launchctl" ? 113 : 0, stdout: "ok\n", stderr: "")
     }
 }
 
@@ -610,4 +612,61 @@ private final class LockedFlag: @unchecked Sendable {
     private var value = false
     var isSet: Bool { lock.withLock { value } }
     func set() { lock.withLock { value = true } }
+}
+
+@Test(arguments: ["unexpected-status", "settings", "launcher", "linked-parent"])
+func preReleaseVerificationRejectsUncertainSessionAndExistingSettings(_ scenario: String) throws {
+    let scratch = try temporaryVerificationDirectory()
+    let home = try temporaryVerificationDirectory()
+    let config = StorageConfig(root: scratch, home: home)
+    let runner = ScriptedVerificationRunner { exe, _ in
+        if exe == "/bin/launchctl" {
+            return ProcessResult(exitCode: scenario == "unexpected-status" ? 5 : 113, stdout: "", stderr: "")
+        }
+        return nil
+    }
+    if scenario == "settings" || scenario == "launcher" {
+        let path = scenario == "settings" ? config.applicationSupportDirectory + "/xcodes-settings.json" : home + "/.local/bin/brew"
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try Data([1]).write(to: URL(fileURLWithPath: path))
+    }
+    if scenario == "linked-parent" {
+        try FileManager.default.createSymbolicLink(atPath: home + "/Library", withDestinationPath: try temporaryVerificationDirectory())
+    }
+    #expect(throws: CommandError.self) {
+        try MountVerification(runner: runner).run(options: e2eOptions(scratchRoot: scratch, home: home)) { _ in }
+    }
+    #expect(runner.toolCalls.isEmpty)
+}
+
+@Test func preReleaseVerificationKeepsRootWithForeignMount() throws {
+    let scratch = try temporaryVerificationDirectory()
+    let home = try temporaryVerificationDirectory()
+    let runner = ScriptedVerificationRunner { exe, _ in
+        if exe == "/sbin/mount", let dir = try? FileManager.default.contentsOfDirectory(atPath: scratch).first {
+            return ProcessResult(exitCode: 0, stdout: "/dev/disk919s1 on \(scratch)/\(dir)/data (apfs, local)\n", stderr: "")
+        }
+        return nil
+    }
+    #expect(throws: CommandError.self) {
+        try MountVerification(runner: runner).run(options: MountVerificationOptions(
+            mode: .user, scratchRoot: scratch, home: home, toolPath: "/tmp/macos-offload")) { _ in }
+    }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: scratch).count == 1)
+}
+
+@Test func preReleaseVerificationRejectsReplacedScratchDirectory() throws {
+    let scratch = try temporaryVerificationDirectory()
+    let home = try temporaryVerificationDirectory()
+    let runner = ScriptedVerificationRunner { _, args in
+        if args.starts(with: ["mounts", "uninstall"]), let root = value(after: "--root", in: args) {
+            try? FileManager.default.moveItem(atPath: root, toPath: root + ".old")
+            try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: false)
+        }
+        return nil
+    }
+    #expect(throws: CommandError.self) {
+        try MountVerification(runner: runner).run(options: MountVerificationOptions(
+            mode: .user, scratchRoot: scratch, home: home, toolPath: "/tmp/macos-offload", keepArtifacts: true)) { _ in }
+    }
 }

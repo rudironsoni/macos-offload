@@ -142,14 +142,31 @@ public enum ShimPolicy {
     /// What `simctl list` can show without the disk: both live on the internal disk.
     private static let simctlInternalLists: Set<String> = ["runtimes", "devicetypes"]
 
-    public static func simctl(_ arguments: [String], config: StorageConfig, mounts: [ManagedMount]? = nil) -> ShimNeed {
-        let mounts = mounts ?? ManagedMounts.user(config: config)
-        var deviceSet = config.deviceMount
+    // Only the leading simctl options belong to the tool. A launched app
+    // can have its own --profiles or --set arguments.
+    static func simctlOptions(_ arguments: [String]) -> (deviceSet: String?, profiles: String?, rest: ArraySlice<String>) {
+        var deviceSet: String?
+        var profiles: String?
         var rest = arguments[...]
         while let option = rest.first, option == "--set" || option == "--profiles" {
             let path = rest.dropFirst().first
             rest = rest.dropFirst(2)
-            if option == "--set", let path { deviceSet = path }
+            if option == "--set" { deviceSet = path } else { profiles = path }
+        }
+        return (deviceSet, profiles, rest)
+    }
+
+    public static func simctl(_ arguments: [String], config: StorageConfig, mounts: [ManagedMount]? = nil) -> ShimNeed {
+        let mounts = mounts ?? ManagedMounts.user(config: config)
+        let options = simctlOptions(arguments)
+        let deviceSet = options.deviceSet ?? config.deviceMount
+        let rest = options.rest
+        if let command = rest.first, mounts.contains(where: \.isRuntime), options.profiles == nil,
+           !simctlHelp.contains(command), command != "runtime" {
+            if command == "list", rest.dropFirst().first(where: { !$0.hasPrefix("-") }) == "devicetypes" {
+                return .passThrough
+            }
+            return .requiresStorage
         }
         guard isManagedOrOnDisk(deviceSet, config: config, mounts: mounts), let command = rest.first else {
             return .passThrough

@@ -167,7 +167,10 @@ final class AgentLifecycle {
                         }
                     }
                     guard !active.isEmpty else {
-                        report.summary = issues.isEmpty ? "no mounted images" : "partial, images still attached"
+                        // Tool stores and installer downloads write directly to the SSD.
+                        try PowerWindow.check()
+                        if let error = flusher.sync(current.root).error { throw CommandError(error) }
+                        report.summary = issues.isEmpty ? "no mounted images, backing volume flushed" : "partial, images still attached"
                         return try record(issues.isEmpty ? nil : issues.joined(separator: ", "))
                     }
                     for mount in active {

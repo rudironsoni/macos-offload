@@ -217,6 +217,9 @@ extension MountActions {
                 if remaining.isEmpty {
                     plans += try uninstallLocked(config: config, scope: .user, unload: unload, dryRun: false, alreadyDetached: true)
                 } else {
+                    if ids.contains("xcode-apps") {
+                        plans += try XcodesSettings(config: config, runner: runner).remove(dryRun: false)
+                    }
                     try MountLifecycleFiles.write(configuration: saved.with(components: remaining, profile: nil), config: config, fileManager: fileManager)
                     let verified = try verifiedMountedIDs(mounts: Components.mounts(ids: remaining, config: config))
                     try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: .ready, rootPath: config.root,
@@ -250,17 +253,24 @@ extension MountActions {
             if !journal.completed.isEmpty {
                 plans.append("Recorded completed steps for \(journal.completed.joined(separator: ", "))")
             }
-            guard try detectVolume(of: config.root).uuid == journal.volumeUUID else {
+            let target: StorageConfig
+            if let previous = journal.previous, let root = try relocatedRoot(saved: previous) {
+                target = config.replacingRoot(root)
+            } else {
+                target = config.replacingRoot(journal.root)
+            }
+            guard try detectVolume(of: target.root).uuid.caseInsensitiveCompare(journal.volumeUUID) == .orderedSame else {
                 throw CommandError("recovery volume UUID mismatch", exitCode: 78)
             }
             if dryRun { return plans }
-            try requireIdle(config)
-            return try plans + undo(journal, config)
+            try requireIdle(target)
+            return try plans + undo(journal, target)
         }
         return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
     }
 
     private func undo(_ journal: MountOperation, _ config: StorageConfig) throws -> [String] {
+        try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
         if let current = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) {
             let expectedRoot = journal.previous?.rootPath ?? journal.root
             guard current.volumeUUID.caseInsensitiveCompare(journal.volumeUUID) == .orderedSame,

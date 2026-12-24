@@ -36,9 +36,12 @@ public struct DiskImageAttachment: Equatable, Sendable {
 
     /// The device to eject to release the whole image, for example /dev/disk12.
     public var wholeDisk: String? {
-        devices.first { device in
-            device.hasPrefix("/dev/disk") && device.dropFirst("/dev/disk".count).allSatisfy(\.isNumber)
-        }
+        devices.first(where: Self.isWholeDisk)
+    }
+
+    static func isWholeDisk(_ device: String) -> Bool {
+        let number = device.dropFirst("/dev/disk".count)
+        return device.hasPrefix("/dev/disk") && !number.isEmpty && number.allSatisfy { $0.isASCII && $0.isNumber }
     }
 }
 
