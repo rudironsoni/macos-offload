@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 
 public struct MountStatusReport: Codable, Equatable, Sendable {
     public let checks: [DoctorCheck]
@@ -334,6 +335,10 @@ public struct MountActions {
                 if dryRun {
                     actions.append("release \(managedMountPoints.joined(separator: ", ")) if it no longer answers")
                 } else if managedMountPoints.allSatisfy({ probe.isDead(mountPoint: $0) }) {
+                    for mount in managedMounts where managedMountPoints.contains(where: { PathMatching.same($0, mount.mountPoint) }) {
+                        try stopZombies(in: mount, attachment: attachment)
+                    }
+                    guard try state.attachments().contains(attachment) else { continue }
                     actions.append(contentsOf: try eject(attachment, force: true, dryRun: false))
                 }
             } else if attachment.mountPoints.isEmpty,
@@ -613,11 +618,16 @@ public struct MountActions {
         do {
             try MountOperation.requireClear(config)
             let statuses = try componentStatuses(config: config)
-            return MountStatusReport(
-                checks: mountChecks(config: effectiveConfig(config), scope: scope, includeLaunchd: true),
-                lifecycle: MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager),
-                components: statuses
-            )
+            var unavailable: [String] = []
+            let checks = mountChecks(config: effectiveConfig(config), scope: scope, includeLaunchd: true, unavailable: &unavailable)
+            var lifecycle = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
+            if let saved = lifecycle, saved.state == .ready, !unavailable.isEmpty {
+                // Report current evidence without racing the agent's on-disk snapshot.
+                lifecycle = MountLifecycleSnapshot(state: .failed, rootPath: saved.rootPath, volumeUUID: saved.volumeUUID,
+                    mountedIDs: saved.mountedIDs.filter { !unavailable.contains($0) },
+                    lastError: "Check the disk and run mounts repair for " + unavailable.joined(separator: ", "))
+            }
+            return MountStatusReport(checks: checks, lifecycle: lifecycle, components: statuses)
         } catch {
             return MountStatusReport(checks: [DoctorCheck(.fail, "Saved configuration is usable", detail: describe(error))])
         }
@@ -641,6 +651,13 @@ public struct MountActions {
     }
 
     public func mountChecks(config: StorageConfig, scope: LaunchdScope, includeLaunchd: Bool) -> [DoctorCheck] {
+        var unavailable: [String] = []
+        return mountChecks(config: config, scope: scope, includeLaunchd: includeLaunchd, unavailable: &unavailable)
+    }
+
+    private func mountChecks(
+        config: StorageConfig, scope: LaunchdScope, includeLaunchd: Bool, unavailable: inout [String]
+    ) -> [DoctorCheck] {
         var checks: [DoctorCheck] = []
         let mounts: [ManagedMount]
         do {
@@ -667,9 +684,20 @@ public struct MountActions {
             checks.append(symlinkCheck(managedMount))
             checks.append(imageCheck(managedMount))
             guard let mountEntries, let attachments else {
+                unavailable.append(managedMount.id)
                 continue
             }
             checks.append(mountCheck(managedMount, mounts: mountEntries))
+            // After a quick replug both tables can agree while the old mount still returns ENXIO.
+            if mountEntries.entry(at: managedMount.mountPoint) == nil ||
+                !attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) ||
+                isSymlink(managedMount.mountPoint) {
+                unavailable.append(managedMount.id)
+            } else if probe.isDead(mountPoint: managedMount.mountPoint) {
+                unavailable.append(managedMount.id)
+                checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) has a stale attachment", detail: managedMount.mountPoint))
+                continue
+            }
             checks.append(apfsCheck(managedMount))
             checks.append(ownersCheck(managedMount))
             checks.append(backendCheck(managedMount, attachments: attachments))
@@ -1037,6 +1065,8 @@ public struct MountActions {
                 )
             }
             for occupant in occupants {
+                try stopZombies(in: managedMount, attachment: occupant)
+                guard try state.attachments().contains(occupant) else { continue }
                 actions.append(contentsOf: try eject(occupant, force: true, dryRun: false))
             }
         }
@@ -1095,6 +1125,21 @@ public struct MountActions {
             return managedMount.imagePath
         }
         return String(managedMount.imagePath[..<range.lowerBound])
+    }
+
+    /// Called only after proving this managed image dead. Never query a bare device
+    /// directory: opening a device set can itself cause CoreSimulator to write there.
+    private func stopZombies(in mount: ManagedMount, attachment: DiskImageAttachment) throws {
+        guard mount.isDeviceSet, try state.mounts().entry(at: mount.mountPoint) != nil,
+              try state.attachments().contains(attachment) else { return }
+        do {
+            try EjectPreparation(runner: runner, timeout: 5).stopSimulators(at: mount.mountPoint)
+        } catch {
+            // CoreSimulator can no longer read the set. Do not trap a dead image
+            // indefinitely or try an unscoped shutdown against another set.
+            let logger = Logger(subsystem: "io.github.rudironsoni.macos-offload", category: "mount-agent")
+            logger.error("dead device set shutdown failed: \(describe(error), privacy: .public)")
+        }
     }
 
     private func eject(_ attachment: DiskImageAttachment, force: Bool, dryRun: Bool) throws -> [String] {

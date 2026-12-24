@@ -1,6 +1,7 @@
 import DiskArbitration
 import Foundation
 import OSLog
+import IOKit.pwr_mgt
 
 public struct MountAgent {
     /// Seconds between flushes of the mounted images. Lab result: without a flush, writes from
@@ -35,7 +36,7 @@ public struct MountAgent {
         }
 
         let effectiveRoot = EffectiveRootCache()
-        let context = MountAgentContext(actions: actions, config: config, effectiveRoot: effectiveRoot)
+        let context = MountAgentContext(actions: actions, config: config, effectiveRoot: effectiveRoot, flusher: flusher)
         let flushTimer = startFlushTimer(config: config, effectiveRoot: effectiveRoot)
         defer { flushTimer?.cancel() }
         let opaque = Unmanaged.passRetained(context).toOpaque()
@@ -47,6 +48,23 @@ public struct MountAgent {
             )
             Unmanaged<MountAgentContext>.fromOpaque(opaque).release()
         }
+
+        var port: IONotificationPortRef?
+        var notifier: io_object_t = 0
+        context.connection = IORegisterForSystemPower(opaque, &port, mountAgentPowerEvent, &notifier)
+        guard context.connection != 0, let port else {
+            throw CommandError("cannot register mount agent for sleep and wake", exitCode: 70)
+        }
+        let source = IONotificationPortGetRunLoopSource(port).takeUnretainedValue()
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .defaultMode)
+        defer {
+            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .defaultMode)
+            IODeregisterForSystemPower(&notifier)
+            IONotificationPortDestroy(port)
+            IOServiceClose(context.connection)
+        }
+        let timer = context.startLifecycleTimer()
+        defer { timer.cancel() }
 
         DARegisterDiskAppearedCallback(session, nil, mountAgentDiskEvent, opaque)
         DARegisterDiskDisappearedCallback(session, nil, mountAgentDiskEvent, opaque)
@@ -138,7 +156,11 @@ private final class FlushLogState: @unchecked Sendable {
     }
 }
 
-private final class MountAgentContext: @unchecked Sendable {
+final class MountAgentContext: @unchecked Sendable {
+    // The power connection is used only on the main run loop. All lifecycle
+    // transitions and retry state below are confined to the serial queue.
+    fileprivate var connection: io_connect_t = 0
+    private let lifecycle: AgentLifecycle
     private let actions: MountActions
     private let config: StorageConfig
     private let queue = DispatchQueue(label: "io.github.rudironsoni.macos-offload.mount-agent")
@@ -146,45 +168,89 @@ private final class MountAgentContext: @unchecked Sendable {
         subsystem: "io.github.rudironsoni.macos-offload",
         category: "mount-agent"
     )
-    private var isReconciling = false
+    private let eventLock = NSLock()
+    private var eventQueued = false
     private var retryWorkItem: DispatchWorkItem?
     private var retryDelay: TimeInterval = 1
     private var lastLoggedError: String?
 
     private let effectiveRoot: EffectiveRootCache
 
-    init(actions: MountActions, config: StorageConfig, effectiveRoot: EffectiveRootCache) {
+    init(actions: MountActions, config: StorageConfig, effectiveRoot: EffectiveRootCache, flusher: MountFlusher) {
+        lifecycle = AgentLifecycle(config: config, actions: actions, flusher: flusher)
         self.actions = actions
         self.config = config
         self.effectiveRoot = effectiveRoot
     }
 
     func trigger() {
+        // Many Disk Arbitration callbacks can describe one disk. Keep at most
+        // one follow-up queued while a reconcile is running.
+        guard eventLock.withLock({
+            if eventQueued { return false }
+            eventQueued = true
+            return true
+        }) else { return }
         queue.async { [self] in
+            eventLock.withLock { eventQueued = false }
+            guard !lifecycle.sleeping else { return }
             retryWorkItem?.cancel()
             retryWorkItem = nil
-            guard !isReconciling else {
-                return
-            }
-            isReconciling = true
             reconcile()
         }
     }
 
-    private func reconcile() {
+    func startLifecycleTimer() -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 30, repeating: 30, leeway: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            guard let self, !lifecycle.sleeping, retryWorkItem == nil else { return }
+            do { try lifecycle.poll() }
+            catch { trigger() }
+        }
+        timer.resume()
+        return timer
+    }
+
+    func powerEvent(_ message: UInt32, acknowledge: () -> Void) {
+        // IOMessage.h uses iokit_common_msg macros that Swift cannot import.
+        switch message {
+        case 0xe0000270: // kIOMessageCanSystemSleep
+            acknowledge()
+        case 0xe0000280: // kIOMessageSystemWillSleep
+            defer { acknowledge() }
+            let done = DispatchSemaphore(value: 0)
+            let deadline = ContinuousClock.now + .seconds(15)
+            queue.async { [self] in
+                defer { done.signal() }
+                retryWorkItem?.cancel()
+                retryWorkItem = nil
+                effectiveRoot.invalidate()
+                do { try lifecycle.sleep(deadline: deadline) }
+                catch { logger.error("sleep preparation failed: \(String(describing: error), privacy: .public)") }
+            }
+            if done.wait(timeout: .now() + 15) == .timedOut {
+                logger.warning("sleep preparation exceeded 15 seconds")
+            }
+        case 0xe0000300: // kIOMessageSystemHasPoweredOn, after drivers have resumed
+            queue.async { [self] in reconcile(waking: true) }
+        default:
+            break
+        }
+    }
+
+    private func reconcile(waking: Bool = false) {
         // Whatever happens next, the volume may have moved.
         effectiveRoot.invalidate()
         defer { effectiveRoot.invalidate() }
         do {
-            try actions.reconcileInstalled(config: config)
-            isReconciling = false
+            if waking { try lifecycle.wake() } else { try lifecycle.reconcile() }
             retryDelay = 1
             if lastLoggedError != nil {
                 logger.info("mount lifecycle recovered")
             }
             lastLoggedError = nil
         } catch {
-            isReconciling = false
             let message = (error as? CommandError)?.message ?? error.localizedDescription
             if lastLoggedError != message {
                 logger.error("mount reconciliation failed: \(message, privacy: .public)")
@@ -223,4 +289,14 @@ private func mountAgentDescriptionChanged(
         return
     }
     Unmanaged<MountAgentContext>.fromOpaque(context).takeUnretainedValue().trigger()
+}
+
+private func mountAgentPowerEvent(
+    _ opaque: UnsafeMutableRawPointer?, _ service: io_service_t, _ message: UInt32, _ argument: UnsafeMutableRawPointer?
+) {
+    guard let opaque else { return }
+    let context = Unmanaged<MountAgentContext>.fromOpaque(opaque).takeUnretainedValue()
+    context.powerEvent(message) {
+        IOAllowPowerChange(context.connection, Int(bitPattern: argument))
+    }
 }

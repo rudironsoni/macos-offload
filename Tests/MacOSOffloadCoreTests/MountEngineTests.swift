@@ -559,3 +559,27 @@ final class LockedBox<Value>: @unchecked Sendable {
     #expect(FileManager.default.fileExists(atPath: config.mountUserLaunchAgentPath))
     #expect(actions.status(config: config, scope: .user).lifecycle?.state == .ready)
 }
+
+@Test func phaseSixStopsZombieInProvenDeadSetBeforeReleasingIt() throws {
+    let (config, _) = try engineFixture()
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk13s1", mountPoint: config.deviceMount, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: [DiskImageAttachment(imagePath: config.deviceStoreImage, devices: ["/dev/disk12", "/dev/disk13s1"], mountPoints: [config.deviceMount])]
+    )
+    let shutdown = LockedBox(false)
+    let runner = EngineRunner { exe, args in
+        if exe == "/usr/bin/xcrun" {
+            if args.contains("shutdown") { shutdown.update { $0 = true } }
+            let state = shutdown.value ? "Shutdown" : "Booted"
+            return ProcessResult(exitCode: 0, stdout: #"{"devices":{"ios":[{"udid":"A","state":"\#(state)"}]}}"#, stderr: "")
+        }
+        return nil
+    }
+    let actions = MountActions(runner: runner, state: state, probe: StaticMountProbe(dead: [config.deviceMount]))
+    _ = try? actions.reconcile(config: config, dryRun: false)
+    let stop = try #require(runner.commands.firstIndex(of: "/usr/bin/xcrun simctl --set \(config.deviceMount) shutdown A"))
+    let eject = try #require(runner.commands.firstIndex(of: "/usr/sbin/diskutil eject force /dev/disk12"))
+    #expect(stop < eject)
+    #expect(runner.commands[(stop + 1)..<eject].contains("/usr/bin/xcrun simctl --set \(config.deviceMount) list devices -j"))
+    #expect(!runner.commands.contains { $0.contains("delete") || $0.contains("shutdown all") })
+}

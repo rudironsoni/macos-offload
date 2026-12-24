@@ -71,7 +71,7 @@ macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope 
 
         <h2>Unplug the external disk</h2>
         <p>
-          Eject the disk in Finder when you can. The tool is also built for a disk that disappears without warning.
+          Use <code>macos-offload eject</code> before unplugging. The tool is also built for a disk that disappears without warning.
         </p>
         <ul>
           <li>While no image is mounted, each empty managed folder is read-only. A build that runs without the disk fails with a permission error and writes nothing to the internal disk.</li>
@@ -80,6 +80,10 @@ macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope 
           <li>The disk is found by its volume UUID, so it may return under another name.</li>
         </ul>
         <pre><code>macos-offload mounts flush --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"</code></pre>
+
+        <h2>Sleep and wake</h2>
+        <p>Before sleep the agent flushes mounted images and the backing volume. It tries ordinary detaches for idle images and leaves active simulator sessions alone. The wait for sleep preparation is limited to 15 seconds. After wake the agent verifies the volume identity and remounts the selected images. Sleep does not guarantee that the disk is safe to unplug.</p>
+        <p>If a runtime disappears and returns, the agent waits for the managed simulator set to become idle and remounts its image. A failed runtime query does not count as a disappearance. The agent checks disk events and polls every 30 seconds.</p>
 
         <h2>Recover from a full external disk</h2>
         <p>

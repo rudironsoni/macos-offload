@@ -155,11 +155,26 @@ The tool is built for a disk that can disappear at any time:
 
 - While no image is mounted, each empty managed folder is read-only (mode 0555). A build or simulator that runs without the disk fails with "Permission denied" instead of quietly writing to the internal disk. `mounts uninstall` makes the folders writable again. A folder containing local data stays untouched until you choose a data policy.
 - The agent writes pending data in every mounted image to the disk every 5 seconds. Data written less than about 5 seconds before an unplug can still be lost. `macos-offload mounts flush` does one flush now.
-- When the disk goes away, the agent releases the image attachments it left behind. It uses force only on a mount that is proven dead: one whose image file is gone and that fails a write test. A live mount is never ejected, also not one whose volume was renamed while mounted.
+- A quick reconnect can leave a dead attachment listed at the correct path. The agent, `mounts status` and `doctor --strict` check whether the mounted image still responds. The probe sets the root directory's existing timestamps and requests a full sync. The mount engine only forces a detach after confirming a device error on a managed image.
+- Before releasing a dead simulator image, the tool tries to shut down lingering devices in that set and waits for shutdown. If CoreSimulator cannot read the set, the agent logs the failure and continues recovery. It never requests a global shutdown or deletes a device.
 - The disk is found by its volume UUID, so it may come back under another name or mount path. The saved root does not change.
 - If the mount table or the list of attached images cannot be read, commands stop with an error. They never treat "unknown" as "not mounted".
 
 Use `macos-offload eject` before disconnecting. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
+
+### Sleep, wake and recovery notifications
+
+The running agent flushes the images and backing volume before sleep. It tries to detach idle images without force and leaves busy images and active simulator sessions alone. It waits up to 15 seconds before acknowledging sleep. On wake it checks the saved volume identity and mounts the selected images again. Use `macos-offload eject` before unplugging even if the Mac is about to sleep.
+
+The agent checks for local files when reconciliation fails and every 30 seconds while a mount is absent. If a folder contains files, the agent leaves them alone and sends a macOS notification with a repair command. Reconnect the SSD, close Xcode and Simulator, shut down simulators and review the plan first.
+
+```sh
+macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --backup-only --dry-run
+```
+
+Remove `--dry-run` to preserve the local files in a separate verified backup and reconnect the existing image. Nothing is merged. If a notification is hidden, the same command is in the agent log.
+
+For a mounted simulator device set, the agent watches runtime availability. If a previously available runtime disappears and returns, the agent attempts a normal remount of the device image once the set is idle. It skips busy sets and retries later. Runtime files and system mount paths stay in place.
 
 ### What the shims do
 

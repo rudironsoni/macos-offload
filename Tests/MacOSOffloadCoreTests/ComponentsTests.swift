@@ -411,7 +411,7 @@ private final class ComponentWorld: @unchecked Sendable {
     private let box = LockedBox((failAttach: Set<String>(), failEject: Set<String>()))
     private(set) var runner: EngineRunner!
 
-    init() throws {
+    init(extra: @escaping EngineRunner.Handler = { _, _ in nil }) throws {
         let root = try engineTemporaryDirectory()
         let home = try engineTemporaryDirectory()
         let config = StorageConfig(root: root, home: home)
@@ -423,6 +423,7 @@ private final class ComponentWorld: @unchecked Sendable {
         let state = self.state
         let box = self.box
         runner = EngineRunner { executable, arguments in
+            if let result = extra(executable, arguments) { return result }
             guard executable == "/usr/sbin/diskutil" else {
                 return nil
             }
@@ -928,4 +929,239 @@ private final class LiveState: MountStateReading, @unchecked Sendable {
     #expect(world.attached.isEmpty)
     #expect(world.saved() == nil)
     #expect(try String(contentsOfFile: path + "/marker", encoding: .utf8) == "original")
+}
+
+@Test func phaseSixStatusRejectsADeadAttachmentAfterQuickReplug() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let actions = MountActions(runner: world.runner, state: world.state,
+                               probe: StaticMountProbe(dead: [world.config.mountArchivesMount]))
+    let report = actions.status(config: world.config, scope: .user)
+    #expect(!report.passed)
+    #expect(report.lifecycle?.state == .failed)
+    #expect(report.checks.contains { $0.status == .fail && $0.label.contains("stale") })
+    #expect(world.attached == ["archives"])
+    #expect(!world.runner.commands.contains { $0.contains("eject") })
+    #expect(world.snapshot()?.state == .ready) // A status query does not publish an agent transition.
+}
+
+private extension ComponentWorld {
+    func lifecycle(syncer: RecordingSyncer = RecordingSyncer()) -> AgentLifecycle {
+        AgentLifecycle(config: config, actions: actions, flusher: MountFlusher(state: state, syncer: syncer))
+    }
+
+    func makeDeviceSet() throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: config.deviceMount)
+        try Data().write(to: URL(fileURLWithPath: config.deviceMount + "/device_set.plist"))
+    }
+}
+
+@Test func phaseSixLocalConflictNotifiesOnceWithQuotedRepairAndPreservesData() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    world.detachAll()
+    let path = world.config.mountArchivesMount
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    try "local".write(toFile: path + "/marker", atomically: true, encoding: .utf8)
+    let agent = world.lifecycle()
+    for _ in 0..<2 { #expect(throws: CommandError.self) { try agent.reconcile() } }
+    let alerts = world.runner.commands.filter { $0.hasPrefix("/usr/bin/osascript ") }
+    #expect(alerts.count == 1)
+    #expect(alerts.first?.contains("macos-offload mounts repair --root \(world.config.root) --home \(world.config.home) --scope user --backup-only") == true)
+    #expect(try String(contentsOfFile: path + "/marker", encoding: .utf8) == "local")
+    #expect(!FileManager.default.fileExists(atPath: world.config.mountUserBackupRoot))
+    #expect(world.attached.isEmpty)
+    #expect(AgentLifecycle.repairCommand(StorageConfig(root: "/tmp/disk name", home: "/tmp/A'B"))
+        == "macos-offload mounts repair --root '/tmp/disk name' --home '/tmp/A'\\''B' --scope user --backup-only")
+}
+
+@Test func phaseSixSleepFlushesAndNeverForcesBusyMountsThenWakeRestoresSelection() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    let syncer = RecordingSyncer()
+    let agent = world.lifecycle(syncer: syncer)
+    world.failEject = ["archives"]
+    try agent.sleep()
+    #expect(syncer.synced.contains(world.config.mountArchivesMount))
+    #expect(syncer.synced.contains(world.config.root))
+    #expect(world.attached == ["archives"])
+    #expect(world.snapshot()?.state != .ready)
+    try agent.reconcile()
+    #expect(world.attached == ["archives"])
+    #expect(!world.runner.commands.contains { $0.contains("eject force") || $0.contains("/bin/kill") })
+    try agent.wake()
+    #expect(world.attached == ["archives", "previews"])
+    #expect(world.snapshot()?.state == .ready)
+}
+
+@Test func phaseSixSleepRespectsJournalAndFailedFlush() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let agent = world.lifecycle(syncer: RecordingSyncer(failing: [world.config.mountArchivesMount]))
+    #expect(throws: CommandError.self) { try agent.sleep() }
+    #expect(world.attached == ["archives"])
+    try agent.wake()
+    try Data().write(to: URL(fileURLWithPath: MountOperation.path(world.config)))
+    #expect(throws: CommandError.self) { try agent.sleep() }
+    #expect(world.attached == ["archives"])
+}
+
+@Test func phaseSixRuntimeReturnRetriesBusySetWithoutInterruptingOrLooping() throws {
+    let runtime = LockedBox(true)
+    let booted = LockedBox(false)
+    let world = try ComponentWorld { exe, args in
+        if args.first == "eject", let path = args.last {
+            // The fake mount shares the bare directory. Move the fixture aside on detach.
+            try? FileManager.default.moveItem(atPath: path + "/device_set.plist", toPath: path + ".fixture")
+        }
+        guard exe == "/usr/bin/xcrun" else { return nil }
+        if args.contains("runtimes") {
+            return ProcessResult(exitCode: 0, stdout: #"{"runtimes":[{"identifier":"ios1","isAvailable":\#(runtime.value)}]}"#, stderr: "")
+        }
+        let state = booted.value ? "Booted" : "Shutdown"
+        return ProcessResult(exitCode: 0, stdout: #"{"devices":{"ios1":[{"udid":"A","state":"\#(state)"}]}}"#, stderr: "")
+    }
+    _ = try world.install(ComponentRequest(only: ["devices", "archives"]))
+    try world.makeDeviceSet()
+    let agent = world.lifecycle()
+    try agent.reconcile()
+    runtime.update { $0 = false }
+    try agent.reconcile()
+    booted.update { $0 = true }
+    runtime.update { $0 = true }
+    try agent.reconcile()
+    #expect(!world.runner.commands.contains { $0.contains("eject") || $0.contains("shutdown") })
+    booted.update { $0 = false }
+    try agent.reconcile()
+    try agent.reconcile()
+    #expect(world.runner.commands.filter { $0.contains("eject") } == ["/usr/sbin/diskutil eject \(world.config.deviceMount)"])
+    #expect(Set(world.attached) == ["archives", "devices"])
+    #expect(world.runner.commands.filter { $0.hasPrefix("/usr/bin/xcrun") }.allSatisfy {
+        $0.contains("simctl --set \(world.config.deviceMount) ")
+    })
+}
+
+@Test func phaseSixPowerEventsAcknowledgeOnlySleepAndWaitUntilWakeCompletes() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let syncer = RecordingSyncer()
+    let context = MountAgentContext(actions: world.actions, config: world.config, effectiveRoot: EffectiveRootCache(),
+                                    flusher: MountFlusher(state: world.state, syncer: syncer))
+    var acknowledgements = 0
+    context.powerEvent(0xe0000270) { acknowledgements += 1 }
+    #expect(acknowledgements == 1 && syncer.synced.isEmpty)
+    context.powerEvent(0xe0000280) { acknowledgements += 1 }
+    #expect(acknowledgements == 2 && !syncer.synced.isEmpty)
+    #expect(world.attached.isEmpty)
+    context.powerEvent(0xe0000320) { acknowledgements += 1 }
+    #expect(world.attached.isEmpty)
+    context.powerEvent(0xe0000300) { acknowledgements += 1 }
+    let deadline = Date().addingTimeInterval(2)
+    while world.attached.isEmpty && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+    #expect(world.attached == ["archives"])
+    #expect(acknowledgements == 2)
+}
+
+@Test func phaseSixDetectsLocalFilesWrittenAfterDisconnectionWithoutDiskEvents() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let agent = world.lifecycle()
+    world.detachAll()
+    let path = world.config.mountArchivesMount
+    let disk = world.config.root + ".offline"
+    try FileManager.default.moveItem(atPath: world.config.root, toPath: disk)
+    defer { try? FileManager.default.moveItem(atPath: disk, toPath: world.config.root) }
+    #expect(throws: CommandError.self) { try agent.reconcile() }
+    #expect(!world.runner.commands.contains { $0.contains("osascript") })
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    try "local".write(toFile: path + "/marker", atomically: true, encoding: .utf8)
+    try agent.poll()
+    try agent.poll()
+    #expect(world.runner.commands.filter { $0.contains("osascript") }.count == 1)
+    #expect(try String(contentsOfFile: path + "/marker", encoding: .utf8) == "local")
+    #expect(!FileManager.default.fileExists(atPath: world.config.root))
+}
+
+@Test func phaseSixPollingDoesNotReconcileHealthyMountsOrQueryUnselectedDeviceSets() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let agent = world.lifecycle()
+    try agent.reconcile()
+    let before = world.snapshot()
+    try agent.poll()
+    #expect(world.snapshot() == before)
+    #expect(!world.runner.commands.contains { $0.contains("simctl") })
+}
+
+@Test func phaseSixSleepLeavesBootedSimulatorsRunning() throws {
+    let world = try ComponentWorld { exe, _ in
+        if exe == "/usr/bin/xcrun" {
+            return ProcessResult(exitCode: 0, stdout: #"{"devices":{"ios":[{"udid":"A","state":"Booted"}]}}"#, stderr: "")
+        }
+        return nil
+    }
+    _ = try world.install(ComponentRequest(only: ["devices", "archives"]))
+    try world.makeDeviceSet()
+    let agent = world.lifecycle()
+    try agent.sleep()
+    #expect(world.attached == ["devices"])
+    #expect(!world.runner.commands.contains { $0.contains("shutdown") || $0.contains("force") })
+    try agent.wake()
+    #expect(world.attached == ["devices", "archives"])
+}
+
+@Test func phaseSixExpiredSleepRequestDoesNotStartLaterIO() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let syncer = RecordingSyncer()
+    let agent = world.lifecycle(syncer: syncer)
+    try agent.sleep(deadline: .now)
+    #expect(syncer.synced.isEmpty)
+    #expect(world.attached == ["archives"])
+    #expect(world.snapshot()?.state == .ready)
+}
+
+@Test func phaseSixRuntimeMustStillBeAvailableWhenTheSetBecomesIdle() throws {
+    let runtime = LockedBox(true)
+    let booted = LockedBox(true)
+    let world = try ComponentWorld { exe, args in
+        guard exe == "/usr/bin/xcrun" else { return nil }
+        if args.contains("runtimes") {
+            return ProcessResult(exitCode: 0, stdout: #"{"runtimes":[{"identifier":"ios1","isAvailable":\#(runtime.value)}]}"#, stderr: "")
+        }
+        let state = booted.value ? "Booted" : "Shutdown"
+        return ProcessResult(exitCode: 0, stdout: #"{"devices":{"ios1":[{"udid":"A","state":"\#(state)"}]}}"#, stderr: "")
+    }
+    _ = try world.install(ComponentRequest(only: ["devices"]))
+    try world.makeDeviceSet()
+    let agent = world.lifecycle()
+    try agent.reconcile()
+    for available in [false, true, false] {
+        runtime.update { $0 = available }
+        try agent.poll()
+    }
+    booted.update { $0 = false }
+    try agent.poll()
+    #expect(!world.runner.commands.contains { $0.contains("eject") })
+}
+
+@Test func phaseSixStatusDoesNotChangeTheManagedDirectoryModificationTime() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let path = world.config.mountArchivesMount
+    let time = Date(timeIntervalSince1970: 1_600_000_000)
+    try FileManager.default.setAttributes([.modificationDate: time], ofItemAtPath: path)
+    let actions = MountActions(runner: world.runner, state: world.state, probe: SystemMountProbe())
+    #expect(actions.status(config: world.config, scope: .user).passed)
+    #expect(try FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date == time)
+}
+
+@Test func phaseSixMissingMountCannotReportCachedReadyAfterDisappearance() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    world.detachAll()
+    let report = world.status()
+    #expect(!report.passed)
+    #expect(report.lifecycle?.state == .failed)
+    #expect(report.lifecycle?.mountedIDs.isEmpty == true)
 }

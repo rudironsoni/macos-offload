@@ -139,3 +139,36 @@ func phaseFiveRealImagePreservesBothVersionsAcrossRestore() throws {
     #expect(try String(contentsOfFile: marker, encoding: .utf8) == "changed")
     #expect(!FileManager.default.fileExists(atPath: MountOperation.path(config)))
 }
+
+/// Deliver the power messages to the production handler without sleeping the host.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func phaseSixRealImageDetachesForSleepAndReattachesOnWake() throws {
+    let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    let actions = MountActions(reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    let mount = try #require(Components.mounts(ids: ["device-support"], config: config).first)
+    let marker = mount.mountPoint + "/sleep-marker"
+    defer {
+        if (try? actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint)) == true {
+            _ = try? actions.unmount(managedMount: mount, dryRun: false)
+        }
+    }
+    _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false,
+                            dryRun: false, components: ComponentRequest(only: [mount.id]))
+    try "survives sleep".write(toFile: marker, atomically: true, encoding: .utf8)
+    let context = MountAgentContext(actions: actions, config: config, effectiveRoot: EffectiveRootCache(), flusher: MountFlusher())
+    var acknowledged = false
+    context.powerEvent(0xe0000280) { acknowledged = true }
+    #expect(acknowledged)
+    #expect(try actions.state.attachments().attachments(of: mount.imagePath).isEmpty)
+    #expect(try enginePermissions(mount.mountPoint) == 0o555)
+    #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.state == .sleeping)
+    context.trigger() // Disk Arbitration reports the agent's own detach.
+    context.powerEvent(0xe0000300) { Issue.record("unexpected power acknowledgement") }
+    let deadline = Date().addingTimeInterval(30)
+    while MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.state != .ready && Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    #expect(try actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint))
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "survives sleep")
+    _ = try actions.uninstall(config: config, scope: .user, unload: false, dryRun: false)
+}

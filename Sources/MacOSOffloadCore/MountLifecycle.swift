@@ -3,6 +3,7 @@ import Foundation
 
 public enum MountLifecycleState: String, Codable, Sendable {
     case waitingForVolume
+    case sleeping
     case reconciling
     case ready
     case blockedWrongVolume

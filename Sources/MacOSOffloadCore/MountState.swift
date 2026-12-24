@@ -290,7 +290,7 @@ public enum MountStateFactory {
 ///
 /// A missing image file is not proof: the volume may have been renamed while its images stay
 /// mounted and alive. Reads are no proof either: they are answered from memory. Seen on a
-/// disposable image: changing the root folder's time and forcing a full sync succeeds on a live
+/// disposable image: setting the root folder's timestamps and forcing a full sync succeeds on a live
 /// mount and fails with ENXIO on a mount whose disk was pulled.
 public protocol MountProbing: Sendable {
     func isDead(mountPoint: String) -> Bool
@@ -300,14 +300,19 @@ public struct SystemMountProbe: MountProbing {
     public init() {}
 
     public func isDead(mountPoint: String) -> Bool {
-        if utimes(mountPoint, nil) != 0, Self.meansDead(errno) {
-            return true
-        }
-        let descriptor = open(mountPoint, O_RDONLY)
+        let descriptor = open(mountPoint, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard descriptor >= 0 else {
             return Self.meansDead(errno)
         }
         defer { close(descriptor) }
+        // A clean full sync can succeed from cache even on a dead attachment.
+        // Set the existing timestamps via the same descriptor to force metadata
+        // through the device without moving the directory's modification time.
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0 else { return Self.meansDead(errno) }
+        if futimens(descriptor, [metadata.st_atimespec, metadata.st_mtimespec]) != 0, Self.meansDead(errno) {
+            return true
+        }
         return fcntl(descriptor, F_FULLFSYNC) == -1 && Self.meansDead(errno)
     }
 

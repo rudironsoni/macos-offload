@@ -12,7 +12,7 @@ struct EjectPreparation {
     }
 
     private func checked(_ executable: String, _ arguments: [String]) throws -> String {
-        let result = try runner.run(executable, arguments: arguments, environment: [:], timeoutSeconds: 30)
+        let result = try runner.run(executable, arguments: arguments, environment: [:], timeoutSeconds: min(30, max(1, timeout)))
         guard result.succeeded else { throw CommandError("\(executable) failed: \(result.stderr)", exitCode: 69) }
         return result.stdout
     }

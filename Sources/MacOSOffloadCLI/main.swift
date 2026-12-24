@@ -903,6 +903,8 @@ struct CLI {
             or --backup-only (keep the verified backup without importing it).
             Restore copies mounted data back to empty internal folders. Recover reverses
             an interrupted operation. Eject stops tools and ejects the external disk.
+            The agent flushes before sleep and reconnects on wake. If local files block
+            a mount, review the notified repair command with --dry-run first.
 
             A first install moves every component of the default profile. Later installs keep
             what is installed and add what --profile or --only names. LIST is separated by commas.
