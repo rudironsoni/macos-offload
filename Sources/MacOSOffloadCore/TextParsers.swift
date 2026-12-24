@@ -84,6 +84,11 @@ public enum TextParsers {
         value(forDiskutilKey: "Mount Point", in: output)
     }
 
+    static func volumeLocked(fromDiskutilInfo output: String) -> Bool {
+        value(forDiskutilKey: "Locked", in: output) == "Yes"
+            || value(forDiskutilKey: "FileVault", in: output)?.contains("(Locked)") == true
+    }
+
     public static func volumeUUID(fromDiskutilInfo output: String) -> String? {
         value(forDiskutilKey: "Volume UUID", in: output)
     }

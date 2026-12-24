@@ -1,3 +1,13 @@
+## 1.0.0 (unreleased)
+
+- Protect user data and existing agents during verification. Keep scratch storage when cleanup cannot be verified.
+- Track the SSD by UUID, lock bare mount folders, flush images, reserve free space and recover on wake or reconnect. Report encrypted volumes that need unlocking.
+- Save component profiles, preserve existing selections on upgrade and support verified migration, restore, recovery and safe eject.
+- Pass through Apple tool queries and streams. Respect project build paths and explicit overrides.
+- Add optional Xcode, runtime and developer tool stores, including Homebrew and npm launchers. Request backup and Spotlight exclusions only for new rebuildable tool caches.
+- Check installed components in doctor, report macOS requirements and compact detached sparsebundles. Verify user mounts on a disposable APFS image in CI.
+- Create replacement simulators and complete requested checks before deleting the original by UDID.
+
 ## [0.3.3](https://github.com/rudironsoni/macos-offload/compare/v0.3.2...v0.3.3) (2026-07-26)
 
 

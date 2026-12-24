@@ -25,7 +25,7 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
     public let components: [String]?
     /// The profile that was asked for last, for display only.
     public let profile: String?
-    /// Explicitly adopted tool directories, relative to the verified root.
+    /// Non-default tool directories, relative to the verified root.
     var toolDirectories: [String: String]?
 
     public static let supportedSchemaVersions = 1...2

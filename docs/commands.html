@@ -55,9 +55,9 @@
         </p>
 
         <h2>Health checks</h2>
-        <pre><code>macos-offload doctor [--root PATH] [--require-shims] [--skip-simctl] [--strict] [--json]</code></pre>
+        <pre><code>macos-offload doctor [--root PATH] [--home PATH] [--require-shims] [--skip-simctl] [--strict] [--json]</code></pre>
         <p>
-          <code>doctor</code> checks directories, sparsebundles, mounts, launchd jobs, and optional shims. <code>--strict</code> also checks APFS state, backend provenance, plist validity, and launchd exit status.
+          With a saved selection, <code>doctor</code> checks the installed stores, mounted images, APFS state and backing paths. A mount-only install does not require the auxiliary folders created by <code>init</code>. Use <code>--strict</code> for launchd checks or <code>--skip-simctl</code> to skip simulator queries.
         </p>
 
         <h2>Repair</h2>
@@ -109,6 +109,7 @@ macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload
 macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
 macos-offload eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
 macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
+macos-offload mounts compact [--only LIST] [--root PATH] [--home PATH] [--dry-run]
 macos-offload mounts flush [--root PATH] [--home PATH]
 macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
 macos-offload components [--home PATH] [--json]</code></pre>
@@ -124,6 +125,7 @@ macos-offload components [--home PATH] [--json]</code></pre>
           Use <code>mounts uninstall --scope user --unload</code> to remove the whole user install and its saved list.
         </p>
         <p>
+          <code>mounts compact</code> reclaims space in detached, writable sparsebundles. Use <code>--only</code> to select installed images and <code>--dry-run</code> to check them without making changes. No image is ejected.
           <code>mounts flush</code> writes pending data in every mounted image to the external disk now. The agent does the same every 5 seconds.
           <code>mounts reserve</code> shows the free space of the external disk. <code>--release</code> deletes the reserve file to get room back on a full disk, and <code>--restore</code> creates it again.
         </p>
@@ -131,7 +133,7 @@ macos-offload components [--home PATH] [--json]</code></pre>
         <h2>Tool storage</h2>
         <pre><code>macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
 macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]</code></pre>
-        <p>Use <code>components</code> to list the IDs. Select <code>homebrew</code> or <code>npm</code> to install launchers for brew or npm and npx in <code>~/.local/bin</code>. This directory must precede the tools on PATH. With the disk absent, brew falls back to its normal cache. npm and npx stop. The launchers leave user configuration files alone.</p>
+        <p>Use <code>components</code> to list the IDs and macOS requirements. The JSON fields <code>minimumMacOS</code> and <code>supported</code> describe the OS version check. Select <code>homebrew</code> or <code>npm</code> to install launchers for brew or npm and npx in <code>~/.local/bin</code>. This directory must precede the tools on PATH. With the disk absent, brew falls back to its normal cache. npm and npx stop. The launchers leave user configuration files alone.</p>
         <p>For other commands, use <code>tools run</code> to set storage for the child process. For example, <code>macos-offload tools run go -- go env GOCACHE</code> prints the chosen build cache. A missing store blocks the command. Use <code>adopt</code> for an existing directory under the root. Import and export verify copies and preserve originals. Export first if you need a local copy before uninstall.</p>
         <p>Use each VM product to move its own disks. Stop virtual machines before adopting their directories or ejecting. A managed Docker Desktop or OrbStack launch checks the configured path and disk file. Direct GUI launches bypass these checks.</p>
 
@@ -160,8 +162,8 @@ macos-offload sim reset --name NAME --device-type TYPE --runtime RUNTIME [--boot
 macos-offload sim verify (--name NAME | --udid UDID) [--boot-timeout SECONDS] [--screenshot PATH]
 macos-offload sim open (--name NAME | --udid UDID) [--boot-timeout SECONDS]</code></pre>
         <p>
-          <code>sim recreate</code> deletes an existing simulator with the same name, creates a fresh one, and can boot it. First boot can be slow on recent iOS runtimes, so the boot timeout is intentionally long.
-          <code>sim reset --verify</code> recreates a named simulator, boots it, waits for bootstatus, runs a command inside it, and writes a screenshot.
+          <code>sim recreate</code> and <code>sim reset</code> reject ambiguous names. They create a replacement and finish any requested checks before deleting the original by UDID.
+          <code>sim reset --verify</code> boots the replacement, waits for bootstatus, runs a command inside it and captures a screenshot. If a check fails, inspect both devices with <code>sim devices --all</code>.
           <code>sim verify</code> performs the same usability proof for an existing simulator by name or UDID.
           <code>sim open</code> is idempotent: a simulator that is already booted is treated as ready, then Simulator is opened for that device.
         </p>

@@ -78,6 +78,7 @@ public struct MountActions {
         let work = {
             try MountOperation.requireClear(config)
             let plan = try componentPlan(request, config: config)
+            try Components.requireSupported(plan.target)
             let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
             let launchers = ToolLaunchers(config: config, ids: plan.target)
             var undo: [() throws -> Void] = []
@@ -181,9 +182,10 @@ public struct MountActions {
         selection: Selection?,
         finish: () throws -> [String] = { [] }
     ) throws -> [String] {
+        let ids = try selection?.ids
+            ?? Components.installedIDs(saved: MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager))
+        try Components.requireSupported(ids)
         if dryRun {
-            let ids = try selection?.ids
-                ?? Components.installedIDs(saved: MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager))
             var actions = try reconcileUnlocked(
                 config: config,
                 mounts: Components.mounts(ids: ids, config: config),
@@ -202,7 +204,6 @@ public struct MountActions {
         do {
             let volume = try resolveVolume(config: config, initialSelection: selection)
             let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
-            let ids = try selection?.ids ?? Components.installedIDs(saved: saved)
             if let selection, let saved {
                 let current = try Components.installedIDs(saved: saved)
                 let additions = Set(ids).subtracting(current)
@@ -291,7 +292,9 @@ public struct MountActions {
                 }
             }
             let state: MountLifecycleState
-            if message.hasPrefix(Self.rootUnavailable) {
+            if message.hasPrefix(Self.lockedVolume) {
+                state = .waitingForVolume
+            } else if message.hasPrefix(Self.rootUnavailable) {
                 state = .waitingForVolume
                 // The disk is gone. Images that are still attached are dead weight: an idle
                 // mount can stay listed, accept writes that are lost, and block the next
@@ -327,6 +330,7 @@ public struct MountActions {
         }
     }
 
+    private static let lockedVolume = rootUnavailable + " (encrypted SSD locked)"
     static let rootUnavailable = "configured external root is not available"
 
     /// The configuration with the root where the volume is mounted right now. The volume is
@@ -334,9 +338,13 @@ public struct MountActions {
     /// Returns the given configuration when there is no saved identity, when the given root is
     /// not the saved one, or when the volume is absent. Checks nothing: see `resolvedConfig`.
     public func effectiveConfig(_ config: StorageConfig) -> StorageConfig {
+        (try? currentLocation(config)) ?? config
+    }
+
+    private func currentLocation(_ config: StorageConfig) throws -> StorageConfig {
         guard let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
               PathMatching.same(saved.rootPath, config.root),
-              let root = try? relocatedRoot(saved: saved),
+              let root = try relocatedRoot(saved: saved),
               fileManager.fileExists(atPath: root) else {
             return config
         }
@@ -350,7 +358,7 @@ public struct MountActions {
         guard try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) != nil else {
             return config
         }
-        return try resolveVolume(config: config).config
+        return try resolveVolume(config: config, persistRelocation: false).config
     }
 
     /// Releases what an unplugged disk leaves behind, and nothing else.
@@ -666,8 +674,18 @@ public struct MountActions {
             try MountOperation.requireClear(config)
             let statuses = try componentStatuses(config: config)
             var unavailable: [String] = []
-            let checks = mountChecks(config: effectiveConfig(config), scope: scope, includeLaunchd: true, unavailable: &unavailable)
             var lifecycle = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
+            let current: StorageConfig
+            do {
+                current = try currentLocation(config)
+            } catch let error as CommandError where error.message.hasPrefix(Self.lockedVolume) {
+                var waiting = MountLifecycleSnapshot(state: .waitingForVolume, rootPath: config.root,
+                    volumeUUID: lifecycle?.volumeUUID, mountedIDs: [], lastError: error.message)
+                waiting.lastSleep = lifecycle?.lastSleep
+                return MountStatusReport(checks: [DoctorCheck(.fail, "Encrypted SSD", detail: error.message)],
+                                         lifecycle: waiting, components: statuses)
+            }
+            let checks = mountChecks(config: current, scope: scope, includeLaunchd: true, unavailable: &unavailable)
             if let saved = lifecycle, saved.state == .ready, !unavailable.isEmpty {
                 // Report current evidence without racing the agent's on-disk snapshot.
                 lifecycle = MountLifecycleSnapshot(state: .failed, rootPath: saved.rootPath, volumeUUID: saved.volumeUUID,
@@ -693,7 +711,9 @@ public struct MountActions {
                 tier: component.tier,
                 installed: installed.contains(component.id),
                 whenUnplugged: component.whenUnplugged,
-                mountPoints: mounts.map(\.mountPoint)
+                mountPoints: mounts.map(\.mountPoint),
+                minimumMacOS: component.minimumMacOS,
+                supported: component.minimumMacOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion
             )
         }
     }
@@ -897,7 +917,7 @@ public struct MountActions {
 
     /// Checks that the root is on the volume this install belongs to, and finds that volume by
     /// UUID when it is mounted somewhere else than last time.
-    private func resolveVolume(config: StorageConfig, initialSelection: Selection? = nil) throws -> ResolvedVolume {
+    private func resolveVolume(config: StorageConfig, initialSelection: Selection? = nil, persistRelocation: Bool = true) throws -> ResolvedVolume {
         guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) else {
             guard fileManager.fileExists(atPath: config.root) else {
                 throw CommandError("\(Self.rootUnavailable): \(config.root)", exitCode: 69)
@@ -962,7 +982,7 @@ public struct MountActions {
                 exitCode: 78
             )
         }
-        if saved.volumeRelativePath == nil, let relativePath = detected.relativePath {
+        if persistRelocation, saved.volumeRelativePath == nil, let relativePath = detected.relativePath {
             // Written by 0.3.3 or earlier: add what is needed to find the volume by UUID later.
             try MountLifecycleFiles.write(
                 configuration: saved.with(volumeRelativePath: relativePath),
@@ -987,8 +1007,13 @@ public struct MountActions {
             timeoutSeconds: 30
         )
         guard result.succeeded,
-              TextParsers.volumeUUID(fromDiskutilInfo: result.stdout)?.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame,
-              let mountPoint = TextParsers.volumeMountPoint(fromDiskutilInfo: result.stdout),
+              TextParsers.volumeUUID(fromDiskutilInfo: result.stdout)?.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame else {
+            return nil
+        }
+        if TextParsers.volumeLocked(fromDiskutilInfo: result.stdout) {
+            throw CommandError("\(Self.lockedVolume): unlock the encrypted SSD in Finder or Disk Utility", exitCode: 69)
+        }
+        guard let mountPoint = TextParsers.volumeMountPoint(fromDiskutilInfo: result.stdout),
               mountPoint.hasPrefix("/") else {
             return nil
         }

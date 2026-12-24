@@ -257,6 +257,12 @@ struct CLI {
             try mountsAgent(arguments: &arguments)
         case "verify":
             try mountsVerify(arguments: &arguments)
+        case "compact":
+            let only = try ComponentRequest.parse(profile: nil, only: arguments.popOption("--only"), except: nil).only
+            let dryRun = arguments.popFlag("--dry-run")
+            let config = try makeConfig(arguments: &arguments)
+            try arguments.rejectUnknown()
+            for line in try MountActions().compact(config: config, only: only, dryRun: dryRun) { print(line) }
         case "flush":
             try mountsFlush(arguments: &arguments)
         case "reserve":
@@ -377,6 +383,7 @@ struct CLI {
         for status in statuses {
             print("\(status.id)  [\(status.tier.rawValue)]  \(status.installed ? "installed" : "not installed")")
             print("    \(status.title): \(status.mountPoints.joined(separator: ", "))")
+            print("    Requires macOS \(status.minimumMacOS) or later\(status.supported ? "" : " (unsupported)")")
             print("    Disk unplugged: \(status.whenUnplugged)")
         }
     }
@@ -891,7 +898,7 @@ struct CLI {
             macos-offload manages external Xcode and CoreSimulator storage.
 
             Usage:
-              macos-offload doctor [--root PATH] [--require-shims] [--skip-simctl] [--strict] [--json]
+              macos-offload doctor [--root PATH] [--home PATH] [--require-shims] [--skip-simctl] [--strict] [--json]
               macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]
               macos-offload init [--root PATH] [--dry-run] [--no-create-images] [--verbose]
               macos-offload mount devices [--root PATH] [--dry-run] [--verbose]
@@ -908,6 +915,7 @@ struct CLI {
               macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
+              macos-offload mounts compact [--only ID,...] [--root PATH] [--home PATH] [--dry-run]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
               macos-offload components [--home PATH] [--json]
@@ -970,8 +978,14 @@ struct CLI {
               macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
+              macos-offload mounts compact [--only ID,...] [--root PATH] [--home PATH] [--dry-run]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
+
+            Compact reclaims unused space in detached, writable sparsebundles only.
+            It never ejects an image. Use --dry-run to check the selection first.
+            Unlock encrypted volumes in Finder or Disk Utility before mounting.
+            New disposable tool caches use .noindex and request backup exclusion.
 
             Existing local data requires --migrate (verify a copy inside an empty image)
             or --backup-only (keep the verified backup without importing it).
@@ -989,7 +1003,7 @@ struct CLI {
             On an existing install, --except alone adds nothing. Uninstall --only LIST removes
             the named components. Uninstall --except LIST keeps those and removes the rest.
             To remove the entire user install, run macos-offload mounts uninstall --scope user --unload.
-            Run macos-offload components for the list. Only user-owned paths are mounted.
+            Run macos-offload components for macOS requirements. Only user-owned paths are mounted.
             CoreSimulator system paths remain on the internal volume.
             """
         )
@@ -999,6 +1013,9 @@ struct CLI {
         print(
             """
             macos-offload sim manages CoreSimulator devices through standard simctl.
+            Reset and recreate delete the original by UDID after creation and any requested
+            checks succeed. Duplicate names stop replacement. Use reset --verify to test
+            the new device before removing the old one.
 
             Usage:
               macos-offload sim runtimes

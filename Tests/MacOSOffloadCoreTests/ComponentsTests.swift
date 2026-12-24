@@ -1578,7 +1578,7 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
 @Test func phaseEightAdoptsPlainFoldersAndGuardsSelection() throws {
     let w = try ComponentWorld()
     _ = try w.install(ComponentRequest(only: ["pip","go"]))
-    let path = w.config.root + "/Tools/go"
+    let path = w.config.root + "/Tools/go.noindex"
     #expect(FileManager.default.fileExists(atPath: path))
     #expect(w.attached.isEmpty)
     #expect(w.status().checks.contains { $0.label.contains("go storage") && $0.status == .pass })
@@ -1629,4 +1629,43 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     try "my own script".write(toFile: path, atomically: true, encoding: .utf8)
     _ = try w.actions.uninstall(components: ComponentRequest(only: ["homebrew"]), config: w.config, dryRun: false)
     #expect(try String(contentsOfFile: path, encoding: .utf8) == "my own script")
+}
+
+@Test func phaseNinePlainInstallDoctorChecksOnlyInstalledStorage() throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["archives"]))
+    let doctor = Doctor(runner: w.runner)
+    for strict in [false,true] {
+        let report = doctor.run(config: w.config, requireShims: false, validateSimctl: false, strict: strict)
+        #expect(!report.checks.contains { $0.label.contains("DeviceSet") || $0.label.contains("DerivedData root") })
+        #expect(report.checks.contains { $0.label.contains("archives") })
+    }
+}
+
+@Test func phaseNineExclusionsOnlyMarkFreshDisposableCaches() throws {
+    let w = try ComponentWorld()
+    let base = w.config.root + "/Tools"
+    try FileManager.default.createDirectory(atPath: base + "/go", withIntermediateDirectories: true)
+    _ = try w.install(ComponentRequest(only: ["go","pip","gradle","cargo"]))
+    let url = URL(fileURLWithPath: base + "/pip.noindex")
+    #expect(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+    #expect(w.saved()?.toolDirectories?["pip"] == "Tools/pip.noindex")
+    for id in ["go","gradle","cargo"] {
+        #expect(FileManager.default.fileExists(atPath: base + "/" + id))
+        #expect(w.saved()?.toolDirectories?[id] == nil)
+    }
+    _ = try w.install()
+    #expect(w.saved()?.toolDirectories?["pip"] == "Tools/pip.noindex")
+}
+
+@Test func phaseNineCacheCannotTakeOverAnotherStoresPath() throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["cargo"]))
+    let path = w.config.root + "/Tools/go.noindex"
+    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+    _ = try w.actions.transferTool("cargo", action: "adopt", path: path, config: w.config, dryRun: false)
+    _ = try w.install(ComponentRequest(only: ["go"]))
+    #expect(w.saved()?.toolDirectories?["cargo"] == "Tools/go.noindex")
+    #expect(w.saved()?.toolDirectories?["go"] == nil)
+    #expect(FileManager.default.fileExists(atPath: w.config.root + "/Tools/go"))
 }

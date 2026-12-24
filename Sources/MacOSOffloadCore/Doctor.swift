@@ -56,34 +56,45 @@ public struct Doctor {
     }
 
     public func run(
-        config: StorageConfig,
+        config given: StorageConfig,
         requireShims: Bool,
         validateSimctl: Bool,
         strict: Bool = false
     ) -> DoctorReport {
         var checks: [DoctorCheck] = []
 
-        let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+        let actions = MountActions(runner: runner, fileManager: fileManager)
+        let saved: MountConfiguration?
+        do {
+            try MountOperation.requireClear(given)
+            saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager)
+        } catch {
+            return DoctorReport(checks: [DoctorCheck(.fail, "Saved installation", detail: actions.describe(error))])
+        }
         let toolIDs = Set(ToolStorage.all.map(\.id))
         let onlyTools = saved?.components?.allSatisfy(toolIDs.contains) == true
-        if !onlyTools {
-            if let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(config) { checks.append(warning) }
-            checks.append(pathExists(config.root, label: "External SSD exists"))
+        if !onlyTools, let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(given) { checks.append(warning) }
+        let config: StorageConfig
+        do {
+            config = try actions.resolvedConfig(given)
+        } catch {
+            return DoctorReport(checks: checks + [DoctorCheck(.fail, "External SSD identity", detail: actions.describe(error))])
+        }
+        checks.append(pathExists(config.root, label: "External SSD exists"))
+        if saved == nil {
+            // Legacy init creates these auxiliary paths. A mount-only install does not.
             checks.append(pathExists(config.xcodeRoot, label: "External Xcode root exists"))
             checks.append(pathExists(config.derivedData, label: "DerivedData root exists"))
             checks.append(pathExists(config.packageCache, label: "Package cache root exists"))
             checks.append(pathExists(config.tmp, label: "External tmp root exists"))
             checks.append(tmpWritable(config.tmp))
-            checks.append(contentsOf: deviceMountChecks(config: config))
+            checks += deviceMountChecks(config: config)
+            if strict { checks += strictStorageChecks(config: config) }
+        } else if saved?.components?.contains("devices") == false {
+            checks.append(DoctorCheck(.pass, "CoreSimulator Devices is not managed by this install"))
         }
-
-        if !strict { checks += MountActions(runner: runner).toolChecks(config) }
-        if strict {
-            if !onlyTools { checks.append(contentsOf: strictStorageChecks(config: config)) }
-            checks.append(
-                contentsOf: MountActions(runner: runner, fileManager: fileManager)
-                    .mountChecks(config: config, scope: .all, includeLaunchd: true)
-            )
+        if saved != nil || strict {
+            checks += actions.mountChecks(config: config, scope: strict ? .all : .user, includeLaunchd: strict)
         }
 
         if requireShims {

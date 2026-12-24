@@ -16,6 +16,7 @@ public struct Component: Sendable {
     public let tier: ComponentTier
     /// What the user sees while the disk is unplugged.
     public let whenUnplugged: String
+    public let minimumMacOS: Int
     private let makeMounts: @Sendable (StorageConfig) -> [ManagedMount]
 
     public init(
@@ -23,12 +24,14 @@ public struct Component: Sendable {
         title: String,
         tier: ComponentTier,
         whenUnplugged: String,
+        minimumMacOS: Int = 13,
         mounts: @escaping @Sendable (StorageConfig) -> [ManagedMount]
     ) {
         self.id = id
         self.title = title
         self.tier = tier
         self.whenUnplugged = whenUnplugged
+        self.minimumMacOS = minimumMacOS
         self.makeMounts = mounts
     }
 
@@ -79,6 +82,15 @@ public struct ComponentRequest: Equatable, Sendable {
 }
 
 public enum Components {
+    static func requireSupported(
+        _ ids: [String], catalogue: [Component] = all,
+        major: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+    ) throws {
+        for component in catalogue where ids.contains(component.id) && component.minimumMacOS > major {
+            throw CommandError("\(component.id) requires macOS \(component.minimumMacOS) or later", exitCode: 69)
+        }
+    }
+
     /// What 0.3.3 and earlier always installed. An install without a saved list has these.
     public static let classicIDs = ["devices", "derived-data", "archives"]
 
@@ -263,4 +275,6 @@ public struct ComponentStatus: Codable, Equatable, Sendable {
     public let installed: Bool
     public let whenUnplugged: String
     public let mountPoints: [String]
+    public var minimumMacOS: Int = 13
+    public var supported: Bool = true
 }

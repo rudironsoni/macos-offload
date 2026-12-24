@@ -18,6 +18,10 @@ import Testing
 
     #expect(runner.calls.map(\.arguments).contains { $0.starts(with: ["mounts", "install"]) && $0.contains("--dry-run") })
     #expect(runner.calls.map(\.arguments).contains { $0.starts(with: ["mounts", "install"]) && !$0.contains("--dry-run") })
+    #expect(runner.calls.map(\.arguments).contains {
+        $0.first == "doctor" && $0.contains("--skip-simctl")
+            && value(after: "--home", in: $0) == value(after: "--root", in: $0).map { $0 + "/home" }
+    })
     #expect(runner.calls.map(\.arguments).contains { $0.starts(with: ["mounts", "status"]) && $0.contains("--json") })
     #expect(runner.calls.map(\.arguments).contains { $0.starts(with: ["mounts", "uninstall"]) })
     #expect(events.contains("==> mount verification passed"))

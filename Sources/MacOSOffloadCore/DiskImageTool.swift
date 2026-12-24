@@ -26,6 +26,11 @@ public struct DiskImageTool: Sendable {
 
     // MARK: attach / eject
 
+    // diskutil image resize changes capacity. Only compact reclaims unused bands.
+    static func compactCommand(imagePath: String) -> [String] {
+        ["/usr/bin/hdiutil", "compact", imagePath]
+    }
+
     public func attachCommand(imagePath: String, mountPoint: String, readOnly: Bool = false) -> [String] {
         switch backend {
         case .diskutil:

@@ -96,6 +96,7 @@ public struct MountVerification {
                 pendingUninstall = ["mounts", "uninstall", "--root", root, "--home", home, "--scope", "user"]
                 try runTool(["mounts", "install", "--root", root, "--home", home, "--scope", "user"], toolPath: options.toolPath, event: event)
                 try runTool(["mounts", "status", "--root", root, "--home", home, "--scope", "user", "--json"], toolPath: options.toolPath, event: event)
+                try runTool(["doctor", "--root", root, "--home", home, "--skip-simctl"], toolPath: options.toolPath, event: event)
                 try uninstall()
 
             case .system:

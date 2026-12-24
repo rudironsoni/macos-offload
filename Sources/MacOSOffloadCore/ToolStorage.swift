@@ -69,8 +69,30 @@ struct ToolStorage: Sendable {
     static func prepare(_ ids: [String], _ config: StorageConfig, _ saved: MountConfiguration?,
                         create: Bool, dryRun: Bool) throws -> [String] {
         var plans: [String] = []
+        var paths = saved?.toolDirectories ?? [:]
+        let caches: Set<String> = ["homebrew","go","pip","uv","swiftpm","bun"]
+        func overlapsStore(_ path: String, excluding id: String) -> Bool {
+            paths.contains { key, relative in
+                guard key != id else { return false }
+                let other = config.root + "/" + relative
+                return PathMatching.same(path, other) || PathMatching.isDescendant(path, of: other)
+                    || PathMatching.isDescendant(other, of: path)
+            }
+        }
         for tool in all where ids.contains(tool.id) {
-            let path = try tool.directory(config, saved)
+            var path = try tool.directory(config, saved)
+            // Preserve populated, adopted and previously configured paths. A new
+            // cache can use Spotlight's suffix without renaming anything.
+            let fresh = try create && paths[tool.id] == nil && caches.contains(tool.id)
+                && StorageTransfer.info(path) == nil && !overlapsStore(path + ".noindex", excluding: tool.id)
+            if fresh {
+                path += ".noindex"
+                try StorageTransfer.checkPath(path, below: config.root)
+                paths[tool.id] = "Tools/" + tool.id + ".noindex"
+            }
+            guard !overlapsStore(path, excluding: tool.id) else {
+                throw CommandError("overlapping storage at \(path)", exitCode: 78)
+            }
             if create { plans.append("Use \(tool.id) storage at \(path)") }
             if dryRun { continue }
             if create && saved?.toolDirectories?[tool.id] == nil {
@@ -82,11 +104,26 @@ struct ToolStorage: Sendable {
                     if try StorageTransfer.info(dir) == nil {
                         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: false,
                                                                 attributes: [.posixPermissions: 0o700])
+                        if fresh && dir == path {
+                            var url = URL(fileURLWithPath: dir)
+                            var values = URLResourceValues()
+                            values.isExcludedFromBackup = true
+                            do {
+                                try url.setResourceValues(values)
+                                guard try URL(fileURLWithPath: dir).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+                                else { throw CommandError("backup exclusion was not set") }
+                            } catch { plans.append("Warning: could not verify backup exclusion for \(dir)") }
+                        }
                     }
                     try tool.verify(dir, config)
                 }
             }
             try tool.verify(path, config)
+        }
+        if !dryRun, var current = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default),
+           paths != (current.toolDirectories ?? [:]) {
+            current.toolDirectories = paths
+            try MountLifecycleFiles.write(configuration: current, config: config, fileManager: .default)
         }
         return plans
     }

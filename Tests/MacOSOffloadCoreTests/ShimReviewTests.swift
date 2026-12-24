@@ -725,3 +725,24 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
         #expect(result.stdout == "-Didea.system.path=" + c.root + "/Tools/jetbrains/" + name)
     }
 }
+
+@Test func phaseNineCompactRejectsUnselectedAndLinkedImages() throws {
+    let (tool,c) = try selectedTool(["device-support"])
+    let opt = ["mounts","compact","--root",c.root,"--home",c.home,"--dry-run"]
+    let mount = try #require(Components.mounts(ids:["device-support"],config:c).first)
+    try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true)
+    let plan = try run(tool, opt)
+    #expect(plan.exitCode == 0 && plan.stdout.contains(mount.imagePath))
+    #expect(try run(tool, opt + ["--only","archives"]).exitCode == 64)
+    try FileManager.default.moveItem(atPath: mount.imagePath, toPath: mount.imagePath + ".old")
+    try FileManager.default.createSymbolicLink(atPath: mount.imagePath, withDestinationPath: c.home)
+    #expect(try run(tool,opt).exitCode == 78)
+}
+
+@Test func phaseNineComponentsReportTheirPlatformRequirements() throws {
+    let (tool,c) = try selectedTool(["go"])
+    let result = try run(tool, ["components","--home",c.home,"--json"])
+    let records = try #require(JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [[String:Any]])
+    #expect(records.count == Components.all.count)
+    #expect(records.allSatisfy { $0["minimumMacOS"] as? Int == 13 && $0["supported"] as? Bool == true })
+}

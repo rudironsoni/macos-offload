@@ -42,7 +42,7 @@ public enum MountStatusFormatter {
         }
         func line(_ tier: ComponentTier, _ label: String, _ extra: String) -> String? {
             let hasRuntime = components.contains { $0.installed && $0.id == "runtime-image" }
-            let ids = components.filter { !$0.installed && $0.tier == tier && $0.id != "runtime-image" && !(hasRuntime && $0.id == "runtimes") }.map(\.id)
+            let ids = components.filter { !$0.installed && $0.supported && $0.tier == tier && $0.id != "runtime-image" && !(hasRuntime && $0.id == "runtimes") }.map(\.id)
             return ids.isEmpty ? nil
                 : "\(label): \(ids.joined(separator: ", ")). To add: macos-offload mounts install\(extra) --only \(ids.joined(separator: ","))"
         }

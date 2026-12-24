@@ -8,6 +8,8 @@ Docs: https://rudironsoni.github.io/macos-offload/
 
 ## Install
 
+The CLI requires macOS 13 or later. Run `macos-offload components --json` to see each component's `minimumMacOS` and whether this Mac meets it (`supported`). Xcode and individual tools can have additional requirements.
+
 ```sh
 brew install rudironsoni/tap/macos-offload
 ```
@@ -162,7 +164,9 @@ Homebrew, npm and npx keep their usual command names. Selecting `homebrew` insta
 - With the SSD absent, brew warns and uses its normal cache. The npm and npx launchers stop with exit code 69. A running server started through npx may still need files in that cache. Stop it before ejecting.
 - Installation refuses to overwrite an unrelated launcher. Uninstall removes only unchanged launchers. If the offload binary is missing, the launchers pass through to the underlying programs.
 
-Tool stores are ordinary directories under `$MACOS_OFFLOAD_ROOT/Tools/ID`. Select them using the same profile and component flags as mounts. For the other tools, use `tools run` to apply settings to one command and its children. The command stops before starting the child if a selected store is unavailable. Commands launched separately keep their own settings.
+Tool stores are ordinary directories under `$MACOS_OFFLOAD_ROOT/Tools`. Select them using the same profile and component flags as mounts. For the other tools, use `tools run` to apply settings to one command and its children. The command stops before starting the child if a selected store is unavailable. Commands launched separately keep their own settings.
+
+New Homebrew, Go, pip, uv, SwiftPM and Bun cache folders use `ID.noindex` as a Spotlight hint. The tool asks macOS to exclude these folders from backups and warns if it cannot verify the flag. Existing and adopted folders keep their names and settings. The tool leaves Spotlight privacy settings, the volume itself, Archives, devices, models, VM disks and `UserBackups` alone. Check your backup coverage separately before trusting the SSD with irreplaceable files.
 
 | Tier | IDs | Scope |
 | --- | --- | --- |
@@ -291,7 +295,23 @@ An existing reserve keeps its size. For another size, release it and run `--rest
 
 Images are created and attached with `diskutil image` where macOS has it, and with `hdiutil` on older systems.
 
+### Compact detached images
+
+Keep the SSD connected. Quit tools using the image and make sure it is detached. An active agent can remount it. Preview the selected images first.
+
+```sh
+macos-offload mounts compact --only device-support --root "$MACOS_OFFLOAD_ROOT" --dry-run
+```
+
+Omit `--dry-run` to reclaim unused bands with `hdiutil compact`. Without `--only`, the command checks every installed writable sparsebundle. It refuses to start if a selected image is attached, missing, linked or on a different volume. It never forces a detach. Free space recovered varies, and a failure on a later image leaves earlier compactions in place.
+
+### Encrypted volumes
+
+If the saved SSD is locked, unlock it in Finder or Disk Utility. The agent waits for the volume and checks its UUID again. The CLI never requests or stores a passphrase.
+
 ## Verification
+
+For a saved installation, `doctor` checks the selected storage even if you never ran `init`. Add `--strict` to check launchd and legacy system jobs. CI runs user verification on a disposable APFS image, including `doctor --skip-simctl`, then verifies cleanup and detaches the image.
 
 `mounts verify --mode user` runs the mount flow inside a scratch folder, with its own temporary home. It does not touch your real home:
 
@@ -351,7 +371,7 @@ macos-offload sim reset \
   --screenshot /tmp/orlix-verify.png
 ```
 
-`sim reset --verify` deletes the simulator with that name, creates a fresh one, boots it, waits for bootstatus, runs a command inside the simulator, and captures a screenshot. That is the proof that the simulator is usable, not just listed.
+Both `sim recreate` and `sim reset` replace a simulator by exact name. Multiple matches stop the command. The new device gets a fresh UDID before the original is removed. With `sim reset --verify`, the replacement must boot, return a response and complete a screenshot command first. If a check fails, the original stays and the replacement can remain too. Inspect both UDIDs with `sim devices --all` before retrying. A successful reset deletes the original device and its data.
 
 ## Command Groups
 
@@ -362,7 +382,7 @@ macos-offload init
 macos-offload mount devices
 macos-offload unmount devices
 macos-offload install-shims
-macos-offload mounts install|repair|status|verify|uninstall|restore|recover|eject
+macos-offload mounts install|repair|status|verify|uninstall|restore|recover|eject|compact|flush|reserve
 macos-offload xcodes install-profile|uninstall-profile|doctor|env|install|adopt|run|runtime-download|runtime-import
 macos-offload sim runtimes|devices|recreate|reset|verify|open
 ```

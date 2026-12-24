@@ -19,6 +19,8 @@ test:
 	@swift test
 
 check-makefile:
+	@# CI generates metadata in the working tree. The committed fallback must remain unstamped.
+	@git show ":$(METADATA)" | grep -Fx '    public static let commit = ""' >/dev/null || { echo "stale build stamp in $(METADATA)" >&2; exit 1; }
 	@$(MAKE) --no-print-directory --dry-run generate-version-source check-docs check-no-machine-defaults smoke-cli >/dev/null
 
 generate-version-source:

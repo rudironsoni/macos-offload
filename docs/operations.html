@@ -99,12 +99,18 @@ macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore</code></pre>
           Delete what you do not need between the repair and the restore.
         </p>
 
+        <h2>Maintain storage</h2>
+        <p>Unlock an encrypted SSD in Finder or Disk Utility. The agent waits for the configured volume UUID and never needs your password.</p>
+        <p>For a detached image, keep the SSD connected and preview compaction. Omit <code>--dry-run</code> to reclaim unused space. If the agent has remounted the image the command stops. It never detaches a busy image.</p>
+        <pre><code>macos-offload mounts compact --only device-support --dry-run</code></pre>
+        <p>New Homebrew, Go, pip, uv, SwiftPM and Bun caches request backup exclusion and use a <code>.noindex</code> suffix to discourage Spotlight indexing. Existing and adopted directories keep their settings. Check your backup plan for Archives, devices, models, VM disks and UserBackups. No volume-wide settings change.</p>
+
         <h2>Verify in a scratch root</h2>
         <pre><code>macos-offload mounts verify \
   --scratch-root "/Volumes/YourExternalVolume/macos-offload-verify" \
   --mode user</code></pre>
         <p>
-          The command creates disposable sparsebundles, mounts them, checks status, unmounts them, and removes the scratch run directory.
+          The command creates disposable sparsebundles, mounts them, checks status, runs <code>doctor --skip-simctl</code>, unmounts them, and removes the scratch run directory.
           It keeps that directory, prints its path, and exits non-zero when uninstall fails, when the directory holds backed-up user data, or when one of its images is still attached.
         </p>
         <p>
