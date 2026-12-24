@@ -27,7 +27,8 @@ brew install macos-offload
 - `~/Library/Developer/Xcode/iOS DeviceSupport`
 - `~/Library/Developer/Xcode/UserData/Previews`
 - `~/Library/Developer/XCTestDevices`
-- Xcode applications stored directly under the external Xcode root
+- Xcode applications in the external Xcode folder or a user-owned app image
+- Runtime installer downloads and optional external simulator runtimes
 - optional `xcrun`, `simctl`, and `xcodebuild` shims that check the external disk before a command runs
 
 The storage root is your choice:
@@ -138,8 +139,12 @@ Each managed folder is a component. `macos-offload components` lists them, says 
 | `device-support` | `~/Library/Developer/Xcode/iOS DeviceSupport` |
 | `previews` | `~/Library/Developer/Xcode/UserData/Previews` |
 | `test-devices` | `~/Library/Developer/XCTestDevices` |
+| `runtime-installers` | `$MACOS_OFFLOAD_ROOT/Xcode/RuntimeInstallers` (plain files) |
+| `xcode-apps` (yolo) | `~/Library/Developer/Offload/Xcodes` |
+| `runtimes` (yolo) | `~/Library/Developer/CoreSimulator/Profiles/Runtimes` |
+| `runtime-image` (explicit yolo choice) | `~/Library/Developer/Offload/RuntimeImage` |
 
-A first `mounts install` selects all six components by default. To start with fewer folders, use `--only devices,derived-data` or exclude folders with `--except archives`. The `yolo` profile also allows components that can break running tools when unplugged. This version has no such components yet.
+A first `mounts install` selects the six standard mounts and the installer directory. To start with fewer folders, use `--only devices,derived-data` or exclude folders with `--except archives`. The `yolo` profile also allows components that can break running tools when unplugged. An explicit `mounts install --profile yolo` adds any missing standard components, the Xcode image and the writable runtime image. If you already chose the read-only runtime it keeps that variant. A plain repeat install keeps the saved selection. Existing local data still requires a migration choice.
 
 The agent, status, flush, doctor and shims read the selection from `mounts.json`. An install from 0.3.3 keeps its three mounts (`devices`, `derived-data`, `archives`). Install or repair upgrades the file to schema version 2, which 0.3.3 refuses to read.
 
@@ -162,6 +167,45 @@ The tool is built for a disk that can disappear at any time:
 
 Use `macos-offload eject` before disconnecting. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
 
+### Xcodes and Xcode applications
+
+Xcodes owns installation, listing, selection and removal. To keep applications in a sparsebundle, install `xcode-apps` before setting up the profile. Otherwise Xcodes uses the external Xcode folder directly. Unplugging a running Xcode image can hang a compiler or crash a build. Close Xcode and eject first.
+
+```sh
+macos-offload mounts install --profile yolo --only xcode-apps --dry-run
+macos-offload xcodes install-profile --shell --app --dry-run
+macos-offload xcodes doctor
+macos-offload xcodes install 27.0 --dry-run
+macos-offload xcodes adopt "/Applications/Xcode.app" --dry-run
+macos-offload xcodes run Xcode.app -- xcodebuild -version
+```
+
+Remove `--dry-run` to apply a previewed command. The profile installs the user mount agent and sets `XCODES_DIRECTORY`. A running agent refreshes it at login. The optional `--shell` flag manages a marked block in a regular, user-owned `~/.zshrc`. The optional `--app` flag sets Xcodes.app's `installPath` and `localPath` preferences. Quit Xcodes.app first. Use `xcodes uninstall-profile` to restore prior settings independently of mounts. Full user uninstall does this too. If you change application storage or the SSD mount path, remove and reapply the settings to update fixed shell and app paths.
+
+The install command runs `xcodes download` followed by `xcodes install --path`. It sets the child process home to `Xcode/XcodesCLI` on the SSD so Xcodes can stage its archive and configuration there. It also sets a temporary directory on the SSD for extraction. Xcodes may prompt for sign-in again. Leave at least 40 GiB free for Xcode or 16 GiB for a runtime download. These are preflight estimates. Actual requirements vary.
+
+Adoption copies an existing Xcode, verifies the Apple signature and version and refuses to overwrite a destination. It keeps the original unless you confirm moving it to Trash in a terminal. It keeps the selected Xcode in place. Use the actual installed app name with `xcodes run` to set `DEVELOPER_DIR` for one command. If the selected external Xcode disappears, reconnect the disk or switch back to installed Command Line Tools yourself with `sudo xcode-select -s /Library/Developer/CommandLineTools`. The agent never runs that command.
+
+### External simulator runtimes
+
+Apple's system runtimes and `/Library/Developer/CoreSimulator` stay internal. Use `macos-offload xcodes runtime-download "iOS 27.0"` to download an installer using Xcodes. This alone does not install a runtime. Use trusted Apple files. Choose one of these two modes.
+
+**Writable runtimes** use an APFS sparsebundle. Existing user runtime folders require an explicit migration choice. To import an additional unpacked bundle, point to the actual `.simruntime` folder, for example on a mounted installer.
+
+```sh
+macos-offload mounts install --profile yolo --only runtimes --dry-run
+macos-offload xcodes runtime-import "/path/to/iOS.simruntime" --dry-run
+```
+
+**Read-only runtime** uses one Apple DMG containing `Library/Developer/CoreSimulator/Profiles/Runtimes`. Import it first, then attach it. The import copies the file to `Xcode/RuntimeInstallers/Runtime.dmg` and verifies the copy. Existing files are never replaced.
+
+```sh
+macos-offload xcodes runtime-import "/path/to/Runtime.dmg" --dry-run
+macos-offload mounts install --profile yolo --only runtime-image --dry-run
+```
+
+Apply each step before previewing the next. The simulator commands and managed simctl shims supply the image's `--profiles` path. Explicit profiles take precedence. Other applications, including Xcode's GUI, may not see this custom profile. To change variants, shut down simulators and uninstall the current runtime component first. The images and downloads stay on the SSD. Restore detaches a read-only image and leaves the installer on the SSD.
+
 ### Sleep, wake and recovery notifications
 
 For ordinary sleep the agent has a ten-second preparation budget. It flushes managed images and the SSD, tries to detach idle images without force, checks that their attachments disappeared and flushes the SSD again. Active sessions and busy images can stay mounted. If a sync stalls, the Mac can sleep before it completes. **Sleep alone never means the SSD is safe to unplug.**
@@ -180,13 +224,13 @@ macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope 
 
 Remove `--dry-run` to preserve the local files in a separate verified backup and reconnect the existing image. Nothing is merged. If a notification is hidden, the same command is in the agent log.
 
-For a mounted simulator device set, the agent watches runtime availability. If a previously available runtime disappears and returns, the agent attempts a normal remount of the device image once the set is idle. It skips busy sets and retries later. Runtime files and system mount paths stay in place.
+For a mounted simulator device set, the agent watches runtime availability. If a previously available runtime disappears and returns, the agent attempts a normal remount of the device image once the set is idle. It skips busy sets and retries later. The agent attaches runtime storage before device sets, and preserves it when a dependent simulator is busy.
 
 ### What the shims do
 
 The shims decide first what a command needs, then run the real tool in place of themselves, so input, signals, live output and exit codes are the tool's own.
 
-- Commands that never touch the managed folders run exactly as typed and never look at the disk: `xcodebuild -version`, `-license`, `-runFirstLaunch`, `-downloadPlatform`, `-create-xcframework`, `xcrun --find`, `simctl help`, `simctl list runtimes`, and others. So does every tool that is run through `xcrun`, such as `xcrun clang` or `xcrun swift`.
+- Commands that never touch the managed folders run exactly as typed and never look at the disk: `xcodebuild -version`, `-license`, `-runFirstLaunch`, `-downloadPlatform`, `-create-xcframework`, `xcrun --find`, `simctl help`, `simctl list runtimes`, and others. The optional runtime images require the SSD for runtime queries through the shims. Unrelated tools pass through `xcrun`, such as `xcrun clang` or `xcrun swift`.
 - Queries and exports such as `xcodebuild -list`, `-showBuildSettings` or `-exportArchive` use the disk when it is there. Without it they still run, after one warning line on stderr.
 - Builds and simulator commands that need a selected folder require the disk. When it is absent, the shim prints the reason and exits with code 69. A build that names its own `-derivedDataPath` on the Mac still runs, unless it uses a simulator. An archive also needs its own `-archivePath`.
 - When the disk is connected but its storage cannot be made ready, the shim says so, points to `macos-offload mounts status`, and exits with the code of that error.
@@ -282,7 +326,7 @@ macos-offload mount devices
 macos-offload unmount devices
 macos-offload install-shims
 macos-offload mounts install|repair|status|verify|uninstall|restore|recover|eject
-macos-offload xcodes install-profile|doctor|env
+macos-offload xcodes install-profile|uninstall-profile|doctor|env|install|adopt|run|runtime-download|runtime-import
 macos-offload sim runtimes|devices|recreate|reset|verify|open
 ```
 

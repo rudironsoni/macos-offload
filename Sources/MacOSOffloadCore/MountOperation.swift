@@ -17,13 +17,13 @@ struct MountOperation: Codable {
     var completed: [String] = []
 
     init(kind: Kind, config: StorageConfig, uuid: String, previous: MountConfiguration?,
-         mounts: [ManagedMount], table: [MountEntry]) throws {
+         mounts: [ManagedMount], table: [MountEntry], components: [String]? = nil) throws {
         self.kind = kind
         self.token = UUID()
         self.root = config.root
         self.volumeUUID = uuid
         self.previous = previous
-        self.ids = mounts.map(\.id)
+        self.ids = components ?? mounts.map(\.id)
         self.priorMounts = mounts.filter { table.entry(at: $0.mountPoint) != nil }.map(\.id)
         let path = config.mountUserLaunchAgentPath
         if let node = try StorageTransfer.info(path) {

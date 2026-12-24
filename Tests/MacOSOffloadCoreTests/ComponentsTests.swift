@@ -23,7 +23,7 @@ private let defaults = ["devices", "derived-data", "archives", "device-support",
         // Only folders of the user, only images on the disk.
         #expect(mount.scope == .user, "\(mount.id)")
         #expect(mount.mountPoint.hasPrefix("/Users/someone/Library/Developer/"), "\(mount.id)")
-        #expect(mount.imagePath.hasPrefix("/Volumes/Disk/Xcode/") && mount.imagePath.hasSuffix(".sparsebundle"), "\(mount.id)")
+        #expect(mount.imagePath.hasPrefix("/Volumes/Disk/Xcode/") && mount.imagePath.hasSuffix(mount.readOnlyRuntime ? ".dmg" : ".sparsebundle"), "\(mount.id)")
         // No mount inside another mount: the outer one would hide or trap the inner one.
         for other in mounts where other.id != mount.id {
             #expect(!PathMatching.isDescendant(mount.mountPoint, of: other.mountPoint), "\(mount.id) in \(other.id)")
@@ -33,7 +33,7 @@ private let defaults = ["devices", "derived-data", "archives", "device-support",
     for forbidden in ["/Library/Developer/CommandLineTools", "/Library/Developer/CoreSimulator", "/Applications"] {
         #expect(!mounts.contains { $0.mountPoint.hasPrefix(forbidden) })
     }
-    #expect(Components.all.filter { $0.tier == .yolo }.isEmpty, "a risky component needs its own unplug test before it is listed")
+    #expect(Components.all.filter { $0.tier == .yolo }.map(\.id) == ["xcode-apps", "runtimes", "runtime-image"])
 }
 
 // MARK: - choosing
@@ -95,7 +95,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
     let actions = try world.install()
 
     #expect(world.attached == defaults)
-    #expect(world.saved()?.components == defaults)
+    #expect(world.saved()?.components == defaults + ["runtime-installers"])
     #expect(world.saved()?.schemaVersion == 2)
     #expect(world.snapshot()?.mountedIDs == defaults)
     #expect(world.snapshot()?.state == .ready)
@@ -167,7 +167,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
     // More is added only when it is asked for.
     _ = try world.install(ComponentRequest(profile: .standard))
     #expect(world.attached == defaults)
-    #expect(world.saved()?.components == defaults)
+    #expect(world.saved()?.components == defaults + ["runtime-installers"])
 }
 
 @Test func installNeverRemovesAComponentItOnlySaysHowTo() throws {
@@ -305,7 +305,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
 
     let report = world.status()
 
-    #expect(report.components?.map(\.id) == defaults)
+    #expect(report.components?.map(\.id) == Components.all.map(\.id))
     #expect(report.components?.filter(\.installed).map(\.id) == ["derived-data"])
     #expect(!report.checks.contains { $0.label.contains("Mount devices") || $0.label.contains("Mount archives") })
     #expect(report.checks.contains { $0.label.hasPrefix("Mount derived-data is mounted at") && $0.status == .pass })
@@ -313,7 +313,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
     let healthy = MountStatusReport(checks: [DoctorCheck(.pass, "Mount derived-data is mounted at /x")], components: report.components)
     let lines = MountStatusFormatter.messages(for: healthy)
     #expect(lines.first == "OK Xcode DerivedData is mounted")
-    #expect(lines.contains("NOTE not installed: devices, archives, device-support, previews, test-devices. To add: macos-offload mounts install --only devices,archives,device-support,previews,test-devices"))
+    #expect(lines.contains("NOTE not installed: devices, archives, device-support, previews, test-devices, runtime-installers. To add: macos-offload mounts install --only devices,archives,device-support,previews,test-devices,runtime-installers"))
     // Nothing installed at all: no advice about adding.
     let none = MountStatusReport(checks: [], components: report.components?.map {
         ComponentStatus(id: $0.id, title: $0.title, tier: $0.tier, installed: false, whenUnplugged: "", mountPoints: [])
@@ -324,7 +324,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
 @Test func statusOfAMachineWithoutAnInstallCallsNothingInstalled() throws {
     let world = try ComponentWorld()
     #expect(world.status().components?.contains(where: \.installed) == false)
-    #expect(try world.actions.componentStatuses(config: world.config).map(\.id) == defaults)
+    #expect(try world.actions.componentStatuses(config: world.config).map(\.id) == Components.all.map(\.id))
 }
 
 @Test func flushAndDoctorLeaveOutWhatIsNotInstalled() throws {
@@ -1446,4 +1446,130 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     #expect(done.wait(timeout: .now() + 2) == .success)
     #expect(pause.calls.value == [world.config.mountArchivesMount])
     #expect(world.attached.isEmpty)
+}
+
+@Test func phaseSevenRepeatedYoloAddsMissingStoresAndPreservesBusyDependencies() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices"]))
+    _ = try world.install()
+    #expect(world.attached == ["devices"])
+    _ = try world.install(ComponentRequest(profile: .yolo))
+    #expect(world.attached == ["xcode-apps","runtimes"] + defaults)
+    let before = world.runner.commands.filter { $0.contains("image attach") }.count
+    _ = try world.install(ComponentRequest(profile: .yolo))
+    #expect(world.runner.commands.filter { $0.contains("image attach") }.count == before)
+    world.failEject = ["devices"]
+    let agent = world.lifecycle()
+    try agent.sleep()
+    #expect(world.attached.contains("runtimes"))
+    #expect(world.attached.contains("xcode-apps"))
+    try agent.wake()
+    world.failEject = []
+    try agent.sleep()
+    let last = world.runner.commands.filter { $0.contains("diskutil eject") }.suffix(2)
+    #expect(last.first?.contains("Profiles/Runtimes") == true)
+    #expect(last.last?.contains("Offload/Xcodes") == true)
+}
+
+@Test func phaseSevenLoginEnvironmentRestoredAtUninstallAndOnAgentRestart() throws {
+    let env = LockedBox("/Prior")
+    let world = try ComponentWorld { exe, args in
+        if exe == "/bin/launchctl", args.first == "getenv" {
+            return ProcessResult(exitCode: 0, stdout: env.value, stderr: "")
+        }
+        if exe == "/bin/launchctl", args.first == "setenv" { env.update { $0 = args.last! } }
+        return nil
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    _ = try XcodesSettings(config: world.config, runner: world.runner).configure(shell: true, app: false, dryRun: false)
+    env.update { $0 = "" }
+    try world.lifecycle().reconcile()
+    #expect(env.value == world.config.xcodeRoot)
+    _ = try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    #expect(env.value == "/Prior")
+    #expect(!FileManager.default.fileExists(atPath: world.config.home + "/.zshrc"))
+}
+
+@Test func phaseSevenRuntimeRemovalWaitsForActiveDeviceSet() throws {
+    let world = try ComponentWorld { exe, args in
+        if exe == "/usr/bin/xcrun", args.contains("devices") {
+            return ProcessResult(exitCode: 0, stdout: #"{"devices":{"iOS":[{"udid":"A","state":"Booted"}]}}"#, stderr: "")
+        }
+        return nil
+    }
+    _ = try world.install(ComponentRequest(profile: .yolo, only: ["runtimes","devices"]))
+    try world.makeDeviceSet()
+    #expect(throws: CommandError.self) {
+        try world.actions.uninstall(components: ComponentRequest(only: ["runtimes"]), config: world.config, dryRun: false)
+    }
+    #expect(world.attached == ["runtimes","devices"])
+    #expect(!world.runner.commands.contains { $0.contains("shutdown") || $0.contains("eject") })
+}
+
+@Test func phaseSevenYoloWithExistingRuntimeRequiresConsentBeforeAddingAnything() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["devices"]))
+    let path = world.config.userProfiles + "/Runtimes"
+    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    try "existing".write(toFile: path + "/marker", atomically: true, encoding: .utf8)
+    let error = #expect(throws: CommandError.self) { try world.install(ComponentRequest(profile: .yolo)) }
+    #expect(error?.message.contains("--migrate") == true)
+    #expect(world.saved()?.components == ["devices"])
+    #expect(world.attached == ["devices"])
+    #expect(try String(contentsOfFile: path + "/marker", encoding: .utf8) == "existing")
+}
+
+@Test func phaseSevenOfflineSelectionNotificationShowsRecoveryWithoutRunningIt() throws {
+    let selected = LockedBox("")
+    let world = try ComponentWorld { exe, _ in
+        if exe == "/usr/bin/xcode-select" { return ProcessResult(exitCode: 0, stdout: selected.value, stderr: "") }
+        return nil
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    selected.update { $0 = world.config.xcodeRoot + "/Xcode.app/Contents/Developer" }
+    world.detachAll()
+    try FileManager.default.moveItem(atPath: world.config.root, toPath: world.config.root + ".offline")
+    let agent = world.lifecycle()
+    for _ in 0..<2 { #expect(throws: CommandError.self) { try agent.reconcile() } }
+    #expect(world.runner.commands.filter { $0.hasPrefix("/usr/bin/osascript") && $0.contains(XcodesCompatibilityActions.recovery) }.count == 1)
+    #expect(!world.runner.commands.contains { $0.hasPrefix("sudo") || $0.hasPrefix("/usr/bin/sudo") })
+}
+
+@Test func phaseSevenDoctorDistinguishesAnInstalledAgentFromALoadedAgent() throws {
+    let variable = LockedBox("")
+    let world = try ComponentWorld { exe, args in
+        if exe == "/bin/launchctl", args.first == "getenv" {
+            return ProcessResult(exitCode: 0, stdout: variable.value, stderr: "")
+        }
+        if exe == "/bin/launchctl", args.first == "setenv" { variable.update { $0 = args.last! } }
+        return nil
+    }
+    _ = try world.install(ComponentRequest(only: ["runtime-installers"]))
+    _ = try XcodesSettings(config: world.config, runner: world.runner).configure(shell: false, app: false, dryRun: false)
+    let checks = XcodesCompatibilityActions(runner: world.runner).doctor(config: world.config, requireXcodes: false, strict: true).checks
+    #expect(checks.contains { $0.status == .fail && $0.label.contains("login") })
+    #expect(world.attached.isEmpty)
+    _ = try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    #expect(FileManager.default.fileExists(atPath: world.config.runtimeInstallers))
+}
+
+@Test func phaseSevenProfileRollsBackWhenLaunchAgentValidationFails() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["runtime-installers"]))
+    let variable = LockedBox("/Prior")
+    let runner = EngineRunner { exe, args in
+        if exe == "/usr/bin/plutil" { return ProcessResult(exitCode: 1, stdout: "", stderr: "invalid agent") }
+        if exe == "/bin/launchctl", args.first == "getenv" {
+            return ProcessResult(exitCode: 0, stdout: variable.value, stderr: "")
+        }
+        if exe == "/bin/launchctl", args.first == "setenv" { variable.update { $0 = args.last! } }
+        return nil
+    }
+    let failure = #expect(throws: CommandError.self) {
+        try XcodesCompatibilityActions(runner: runner).installProfile(config: world.config, toolPath: "/tmp/offload",
+            load: false, dryRun: false, shell: true)
+    }
+    #expect(failure?.message.contains("validation failed") == true)
+    #expect(variable.value == "/Prior")
+    #expect(!FileManager.default.fileExists(atPath: world.config.home + "/.zshrc"))
 }

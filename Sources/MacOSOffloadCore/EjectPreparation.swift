@@ -4,6 +4,7 @@ import Foundation
 struct EjectPreparation {
     let runner: CommandRunning
     var timeout: TimeInterval = 60
+    var profiles: [String] = []
 
     struct Tool: Equatable {
         let uid: uid_t
@@ -50,6 +51,9 @@ struct EjectPreparation {
             }
             for id in ids { busy[id] = "\(tool.path) (PID \(tool.pid))" }
         }
+        if let app = busy["derived-data"] ?? busy["previews"] ?? busy["device-support"] {
+            busy["xcode-apps"] = app
+        }
         return busy
     }
 
@@ -78,7 +82,7 @@ struct EjectPreparation {
     }
 
     private func active(at path: String) throws -> [Listing.Device] {
-        let output = try checked("/usr/bin/xcrun", ["simctl", "--set", path, "list", "devices", "-j"])
+        let output = try checked("/usr/bin/xcrun", ["simctl"] + profiles + ["--set", path, "list", "devices", "-j"])
         return try JSONDecoder().decode(Listing.self, from: Data(output.utf8)).devices.values.flatMap { $0 }
             .filter { $0.state != "Shutdown" }
     }
@@ -90,7 +94,7 @@ struct EjectPreparation {
     }
 
     func stopSimulators(at path: String) throws {
-        let prefix = ["simctl", "--set", path]
+        let prefix = ["simctl"] + profiles + ["--set", path]
         let devices = try active(at: path)
         guard !devices.isEmpty else { return }
         for device in devices where device.state != "Shutting Down" {
@@ -183,20 +187,27 @@ extension MountActions {
                 plans.append("Confirm ejection and request system sleep")
             }
             if dryRun { return plans }
-            let prep = EjectPreparation(runner: runner)
+            let prep = EjectPreparation(runner: runner, profiles: installed.profileArguments(config))
             if sleep { try prep.requireIdleSessions() }
             for mount in sets where fileManager.fileExists(atPath: mount.mountPoint + "/device_set.plist") {
                 try prep.stopSimulators(at: mount.mountPoint)
             }
             if sleep { try prep.requireIdleSessions() }
+            if mounts.contains(where: \.isRuntime) {
+                for set in Components.mounts(ids: ["devices", "test-devices"], config: config) where !sets.contains(set) {
+                    try StorageTransfer.checkPath(set.mountPoint, below: config.home)
+                    try prep.requireShutdown(at: set.mountPoint)
+                }
+            }
+            for app in mounts where app.id == "xcode-apps" { try prep.stopTools(in: app.mountPoint) }
             try prep.stopTools(in: volume.MountPoint)
             let current = try state.mounts()
             guard mounts.allSatisfy({ current.nested(under: $0.mountPoint).isEmpty }) else {
                 throw CommandError("nested mounts are still active", exitCode: 75)
             }
             _ = try verifiedMountedIDs(mounts: mounts)
-            for mount in mounts {
-                try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
+            for mount in mounts.detachOrder {
+                if !mount.readOnlyRuntime { try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint) }
                 _ = try unmount(managedMount: mount, dryRun: false, unlock: false)
             }
             let remaining = try state.attachments()

@@ -60,7 +60,8 @@ public struct MountActions {
         dryRun: Bool,
         components request: ComponentRequest = .none,
         localData: LocalDataPolicy = .requireChoice,
-        beforeCommit: @escaping () throws -> [String] = { [] }
+        beforeCommit: @escaping () throws -> [String] = { [] },
+        rollbackSetup: (() throws -> Void)? = nil
     ) throws -> [String] {
         if scope == .system {
             throw CommandError(
@@ -78,9 +79,16 @@ public struct MountActions {
             try MountOperation.requireClear(config)
             let plan = try componentPlan(request, config: config)
             let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
-            return try plan.notes + installWithData(config: config, selection: selection, policy: localData, dryRun: dryRun) {
-                let setup = try beforeCommit()
-                return try setup + installLaunchd(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
+            do {
+                return try plan.notes + installWithData(config: config, selection: selection, policy: localData, dryRun: dryRun) {
+                    let setup = try beforeCommit()
+                    return try setup + installLaunchd(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
+                }
+            } catch {
+                let failure = error
+                do { try rollbackSetup?() }
+                catch { throw CommandError("\(describe(failure)). Settings rollback failed: \(describe(error)). Run xcodes uninstall-profile.") }
+                throw failure
             }
         }
         // Plan and publish under the same lock as agent reconciliation and removal.
@@ -114,11 +122,16 @@ public struct MountActions {
         guard !request.isEmpty else {
             return (current, [])
         }
-        let requested = try Components.select(request)
+        var requested = try Components.select(request)
+        // Both runtime variants fill the same profile slot.
+        if current.contains("runtime-image"), request.only == nil {
+            requested.removeAll { $0 == "runtimes" }
+        }
         if request.profile == nil, request.only == nil {
             return (current, ["--except alone leaves an existing install unchanged. Use --profile default to add components."])
         }
         let target = Components.all.map(\.id).filter { current.contains($0) || requested.contains($0) }
+        try Components.validateVariants(target)
         let kept = current.filter { !requested.contains($0) }
         let notes = kept.isEmpty ? [] : [
             "\(kept.joined(separator: ", ")) stays installed. To remove it: macos-offload mounts uninstall --only \(kept.joined(separator: ","))"
@@ -208,6 +221,14 @@ public struct MountActions {
                 ),
                 config: config
             )
+            if ids.contains("runtime-installers") {
+                let folder = volume.config.runtimeInstallers
+                try StorageTransfer.checkPath(folder, below: volume.config.root)
+                if createImages { try fileManager.createDirectory(atPath: folder, withIntermediateDirectories: true) }
+                guard fileManager.fileExists(atPath: folder) else {
+                    throw CommandError("missing runtime download folder, run mounts repair", exitCode: 78)
+                }
+            }
             var reattached: [String] = []
             var actions = volume.notes
             let mounts = Components.mounts(ids: ids, config: volume.config)
@@ -461,7 +482,9 @@ public struct MountActions {
             var actions: [String] = []
             var removed: [String] = []
             var firstFailure: Error?
-            for id in named {
+            let order = Components.mounts(ids: named, config: config).detachOrder.map(\.id)
+            for id in order + named.filter({ !order.contains($0) }) {
+                if firstFailure != nil && ["xcode-apps","runtimes","runtime-image"].contains(id) { continue }
                 do {
                     for managedMount in Components.mounts(ids: [id], config: config) {
                         actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
@@ -564,7 +587,8 @@ public struct MountActions {
             }
             // Attempt every mount, but keep the agent and records if any eject fails.
             var firstFailure: Error?
-            for managedMount in try ManagedMounts.installed(config: config, fileManager: fileManager) where !alreadyDetached {
+            for managedMount in try ManagedMounts.installed(config: config, fileManager: fileManager).detachOrder where !alreadyDetached {
+                if firstFailure != nil && (managedMount.isRuntime || managedMount.id == "xcode-apps") { continue }
                 do {
                     actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
                     try didDetach(managedMount.id)
@@ -585,6 +609,7 @@ public struct MountActions {
             if !dryRun, try agentIsLoaded(config: config) {
                 throw CommandError("mount agent is still loaded. Keeping the configuration.", exitCode: 78)
             }
+            actions += try XcodesSettings(config: config, runner: runner).remove(dryRun: dryRun)
             actions.append("rm -f \(config.mountUserLaunchAgentPath.shellQuoted)")
             if !dryRun {
                 try unlinkRecord(config.mountUserLaunchAgentPath)
@@ -694,9 +719,20 @@ public struct MountActions {
             checks.append(DoctorCheck(.fail, "Attached disk images are listable", detail: describe(error)))
         }
 
+        if let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
+           saved.components?.contains("runtime-installers") == true, scope != .system {
+            checks.append(pathExists(config.runtimeInstallers, label: "Runtime installer directory exists"))
+        }
         for managedMount in mounts {
             checks.append(symlinkCheck(managedMount))
             checks.append(imageCheck(managedMount))
+            if managedMount.readOnlyRuntime {
+                do { _ = try verifiedMountedIDs(mounts: [managedMount]) }
+                catch {
+                    unavailable.append(managedMount.id)
+                    checks.append(DoctorCheck(.fail, "Read-only runtime image", detail: describe(error)))
+                }
+            }
             guard let mountEntries, let attachments else {
                 unavailable.append(managedMount.id)
                 continue
@@ -779,7 +815,7 @@ public struct MountActions {
 
     private func createSparsebundles(mounts: [ManagedMount], dryRun: Bool) throws -> [String] {
         var actions: [String] = []
-        for managedMount in mounts {
+        for managedMount in mounts where !managedMount.readOnlyRuntime {
             let parent = URL(fileURLWithPath: managedMount.imagePath).deletingLastPathComponent().path
             actions.append("mkdir -p \(parent.shellQuoted)")
             if !dryRun {
@@ -1014,6 +1050,17 @@ public struct MountActions {
                     exitCode: 78
                 )
             }
+            if managedMount.readOnlyRuntime {
+                var info = statfs()
+                guard statfs(managedMount.mountPoint, &info) == 0, info.f_flags & UInt32(MNT_RDONLY) != 0 else {
+                    throw CommandError("expected a read-only runtime mount", exitCode: 78)
+                }
+                let profiles = managedMount.mountPoint + "/Library/Developer/CoreSimulator/Profiles/Runtimes"
+                try StorageTransfer.checkPath(profiles, below: managedMount.mountPoint)
+                guard try StorageTransfer.entries(profiles).contains(where: { $0.hasSuffix(".simruntime") }) else {
+                    throw CommandError("expected an Apple runtime image containing Profiles/Runtimes", exitCode: 78)
+                }
+            }
             mountedIDs.append(managedMount.id)
         }
         return mountedIDs
@@ -1070,6 +1117,13 @@ public struct MountActions {
         onAttach: (String) -> Void = { _ in }
     ) throws -> [String] {
         try rejectSymlink(managedMount.mountPoint)
+        if managedMount.readOnlyRuntime {
+            let root = root(of: managedMount)
+            try StorageTransfer.checkPath((managedMount.imagePath as NSString).deletingLastPathComponent, below: root)
+            guard try StorageTransfer.info(managedMount.imagePath).map({ $0.st_mode & S_IFMT == S_IFREG }) == true else {
+                throw CommandError("missing or linked runtime image", exitCode: 78)
+            }
+        }
 
         let mounts = try state.mounts()
         let attachments = try state.attachments()
@@ -1137,10 +1191,17 @@ public struct MountActions {
                 rollback: rollback
             )
         )
-        let command = images.attachCommand(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint)
+        let command = images.attachCommand(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime)
         actions.append(command.map(\.shellQuoted).joined(separator: " "))
         if !dryRun {
             try runOrThrow(command)
+            if managedMount.readOnlyRuntime {
+                do { _ = try verifiedMountedIDs(mounts: [managedMount]) }
+                catch {
+                    _ = try unmount(managedMount: managedMount, dryRun: false, unlock: false)
+                    throw error
+                }
+            }
             onAttach(managedMount.id)
         }
         return actions
@@ -1385,6 +1446,7 @@ public struct MountActions {
     }
 
     private func imageCheck(_ managedMount: ManagedMount) -> DoctorCheck {
+        if managedMount.readOnlyRuntime { return pathExists(managedMount.imagePath, label: "Apple runtime DMG exists") }
         if fileManager.fileExists(atPath: managedMount.imagePath) {
             return DoctorCheck(.pass, "Mount \(managedMount.id) sparsebundle exists", detail: managedMount.imagePath)
         }

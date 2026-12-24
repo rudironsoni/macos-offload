@@ -4,7 +4,7 @@ import Foundation
 extension MountActions {
     private func requireIdle(_ config: StorageConfig) throws {
         try StorageTransfer.requireIdle(runner)
-        let prep = EjectPreparation(runner: runner)
+        let prep = EjectPreparation(runner: runner, profiles: try ManagedMounts.installed(config: config).profileArguments(config))
         for set in Components.mounts(ids: ["devices", "test-devices"], config: config) {
             try StorageTransfer.checkPath(set.mountPoint, below: config.home)
             try prep.requireShutdown(at: set.mountPoint)
@@ -25,7 +25,14 @@ extension MountActions {
         for mount in mounts {
             let path = mount.mountPoint
             try StorageTransfer.checkPath(path, below: config.home)
-            try StorageTransfer.checkPath(mount.imagePath, below: config.root)
+            if mount.readOnlyRuntime {
+                try StorageTransfer.checkPath(config.runtimeInstallers, below: config.root)
+                guard try StorageTransfer.info(mount.imagePath).map({ $0.st_mode & S_IFMT == S_IFREG }) == true else {
+                    throw CommandError("supply the Apple runtime DMG at \(mount.imagePath) first", exitCode: 78)
+                }
+            } else {
+                try StorageTransfer.checkPath(mount.imagePath, below: config.root)
+            }
             guard !PathMatching.isDescendant(config.root, of: path), !PathMatching.same(config.root, path),
                   !PathMatching.isDescendant(path, of: config.xcodeRoot) else {
                 throw CommandError("managed folder overlaps storage: \(path)")
@@ -38,6 +45,7 @@ extension MountActions {
                 throw CommandError("nested mounts: \(path)", exitCode: 78)
             }
             if try StorageTransfer.info(path) != nil, try !StorageTransfer.entries(path).isEmpty {
+                guard !mount.readOnlyRuntime else { throw CommandError("runtime image mount folder must be empty", exitCode: 78) }
                 sources.append(mount)
             }
         }
@@ -128,8 +136,15 @@ extension MountActions {
         let verified = try uninstallConfig(config, dryRun: false)
         let selected = try ids ?? Components.installedIDs(saved: saved)
         let mounts = Components.mounts(ids: selected, config: verified)
+        if mounts.contains(where: \.isRuntime) {
+            let prep = EjectPreparation(runner: runner, profiles: mounts.profileArguments(verified))
+            for set in Components.mounts(ids: ["devices", "test-devices"], config: verified) {
+                try StorageTransfer.checkPath(set.mountPoint, below: verified.home)
+                try prep.requireShutdown(at: set.mountPoint)
+            }
+        }
         let journal = try MountOperation(kind: .uninstall, config: verified, uuid: saved.volumeUUID,
-                                         previous: saved, mounts: mounts, table: state.mounts())
+                                         previous: saved, mounts: mounts, table: state.mounts(), components: selected)
         try journal.save(config)
         return journal
     }
@@ -155,7 +170,7 @@ extension MountActions {
             if remaining.isEmpty, !unload, try agentIsLoaded(config: config) {
                 throw CommandError("use mounts restore --unload to stop the installed agent", exitCode: 78)
             }
-            let mounts = Components.mounts(ids: ids, config: config)
+            let mounts = Components.mounts(ids: ids, config: config).detachOrder
             let table = try state.mounts()
             _ = try verifiedMountedIDs(mounts: mounts)
             try requireIdle(config)
@@ -164,6 +179,7 @@ extension MountActions {
             for mount in mounts {
                 try StorageTransfer.checkPath(mount.mountPoint, below: config.home)
                 guard table.nested(under: mount.mountPoint).isEmpty else { throw CommandError("nested mount: \(mount.mountPoint)") }
+                if mount.readOnlyRuntime { plans.append("Detach the read-only runtime and keep its installer on the SSD"); continue }
                 required += try StorageTransfer.bytes(mount.mountPoint, image: true)
                 plans.append("Verify restored copy of \(mount.id) before replacing the empty local folder at \(mount.mountPoint)")
             }
@@ -171,10 +187,10 @@ extension MountActions {
             plans.insert("Restore requires \(required) bytes including headroom", at: 0)
             if dryRun { return plans }
             var journal = try MountOperation(kind: .restore, config: config, uuid: saved.volumeUUID,
-                                             previous: saved, mounts: mounts, table: table)
+                                             previous: saved, mounts: mounts, table: table, components: ids)
             try journal.save(config)
             do {
-                for mount in mounts {
+                for mount in mounts where !mount.readOnlyRuntime {
                     let stage = journal.stage(mount)
                     try fileManager.createDirectory(atPath: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                     journal.staged[mount.id] = try StorageTransfer.info(stage)?.st_ino
@@ -184,6 +200,11 @@ extension MountActions {
                 try requireIdle(config)
                 _ = try verifiedMountedIDs(mounts: mounts)
                 for mount in mounts {
+                    if mount.readOnlyRuntime {
+                        plans += try unmount(managedMount: mount, dryRun: false)
+                        try journal.record(mount.id, config: config)
+                        continue
+                    }
                     let path = mount.mountPoint
                     let stage = journal.stage(mount)
                     try StorageTransfer.verify(path, stage, fromImage: true)

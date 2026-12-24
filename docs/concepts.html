@@ -77,7 +77,7 @@
         <h2>Components and profiles</h2>
         <p>
           Each managed path is a component: <code>devices</code>, <code>derived-data</code>, <code>archives</code>, <code>device-support</code>, <code>previews</code> and <code>test-devices</code>.
-          The default profile includes six Xcode folders. The yolo profile adds components that can break running tools when the disk is unplugged. This version has none yet.
+          The default profile includes six Xcode folders and plain runtime installer downloads. The yolo profile adds Xcode applications and writable simulator runtimes. An explicit <code>--only runtime-image</code> with yolo selects a read-only DMG instead. Disconnecting active images can crash running tools.
           The installed list is saved in <code>mounts.json</code>, and the agent, the status check, the doctor and the shims work on that list only.
           An install from 0.3.3 keeps its three mounts until you ask for more.
         </p>
@@ -99,7 +99,7 @@
 
         <h2>xcodes compatibility</h2>
         <p>
-          The <code>xcodes</code> profile keeps installed Xcode apps directly under the external Xcode root. It sets <code>XCODES_DIRECTORY</code> to that directory, then uses <code>xcode-select</code> as usual.
+          The profile sets <code>XCODES_DIRECTORY</code> to the external Xcode folder or the managed app image. A running agent restores it at login. Use <code>xcodes run Xcode.app -- COMMAND</code> to choose Xcode for a single command and keep the system selection intact.
         </p>
 
         <h2>Shims are optional</h2>

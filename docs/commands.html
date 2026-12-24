@@ -129,11 +129,20 @@ macos-offload components [--home PATH] [--json]</code></pre>
         </p>
 
         <h2>xcodes compatibility</h2>
-        <pre><code>macos-offload xcodes install-profile [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
+        <pre><code>macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
+macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]
+macos-offload xcodes run Xcode.app [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+macos-offload xcodes runtime-download VERSION [--root PATH] [--home PATH] [--dry-run]
+macos-offload xcodes runtime-import PATH [--root PATH] [--home PATH] [--dry-run]
+macos-offload xcodes uninstall-profile [--root PATH] [--home PATH] [--dry-run]
+macos-offload xcodes install-profile [--shell] [--app] [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
 macos-offload xcodes doctor [--root PATH] [--home PATH] [--require-xcodes] [--strict] [--json]
 macos-offload xcodes env install [--root PATH] [--home PATH] [--directory PATH] [--dry-run] [--verbose]</code></pre>
         <p>
-          <code>xcodes install-profile</code> prepares APFS-backed Apple paths for xcodes and standard Xcode tools. It does not require command shims.
+          <code>xcodes install-profile</code> prepares APFS-backed Apple paths for xcodes and standard Xcode tools. The agent refreshes the install directory at login. Use <code>--shell</code> for a removable .zshrc block or <code>--app</code> for Xcodes.app preferences while the app is closed. Use <code>xcodes uninstall-profile</code> to restore previous settings. Adoption keeps the original unless you explicitly confirm moving it to Trash.
+        </p>
+        <p>
+          A plain repeat install keeps the saved components. An explicit <code>--profile yolo</code> adds missing components including <code>xcode-apps</code> and <code>runtimes</code>. Import a trusted unpacked .simruntime into the writable mount. To use one read-only Apple DMG instead, import the DMG first and request <code>--profile yolo --only runtime-image</code>. The simulator commands and shims supply the custom profiles path. The system runtime folder stays internal. Repeating yolo keeps the chosen runtime variant.
         </p>
 
         <h2>Simulator helpers</h2>

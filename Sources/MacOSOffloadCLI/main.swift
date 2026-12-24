@@ -536,6 +536,42 @@ struct CLI {
         let subcommand = arguments.popCommand() ?? "help"
 
         switch subcommand {
+        case "install", "runtime-download", "runtime-import", "adopt", "run":
+            guard let value = arguments.popCommand(), !value.hasPrefix("-") else {
+                throw CommandError("xcodes \(subcommand) requires a version or path", exitCode: 64)
+            }
+            let tool = XcodesCompatibilityActions()
+            if subcommand == "run" {
+                let rest = arguments.remaining
+                guard let separator = rest.firstIndex(of: "--"), separator + 1 < rest.count else {
+                    throw CommandError("expected -- COMMAND", exitCode: 64)
+                }
+                var options = Arguments(Array(rest[..<separator]))
+                let config = try makeConfig(arguments: &options)
+                try options.rejectUnknown()
+                try tool.run(value, command: Array(rest.dropFirst(separator + 1)), config: config)
+                return
+            }
+            let dry = arguments.popFlag("--dry-run")
+            let config = try makeConfig(arguments: &arguments)
+            try arguments.rejectUnknown()
+            if subcommand == "runtime-import" {
+                printActions(try tool.importRuntime(value, config: config, dryRun: dry), verbose: false)
+            } else if subcommand == "adopt" {
+                let plan = try tool.adopt(value, config: config, dryRun: dry) { path in
+                    guard isatty(STDIN_FILENO) == 1 else { return false }
+                    print("Verified the copy. Move \(path) to Trash? Type YES to confirm.")
+                    return readLine() == "YES"
+                }
+                printActions(plan, verbose: false)
+            } else {
+                printActions(try tool.download(value, config: config, runtime: subcommand == "runtime-download", dryRun: dry), verbose: false)
+            }
+        case "uninstall-profile":
+            let dry = arguments.popFlag("--dry-run")
+            let config = try makeConfig(arguments: &arguments)
+            try arguments.rejectUnknown()
+            printActions(try XcodesCompatibilityActions().removeSettings(config: config, dryRun: dry), verbose: false)
         case "install-profile":
             try xcodesInstallProfile(arguments: &arguments)
         case "doctor":
@@ -555,6 +591,8 @@ struct CLI {
         let policy = try dataPolicy(&arguments)
         let load = arguments.popFlag("--load")
         let verbose = arguments.popFlag("--verbose")
+        let shell = arguments.popFlag("--shell")
+        let app = arguments.popFlag("--app")
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
@@ -563,7 +601,7 @@ struct CLI {
             toolPath: toolPath,
             load: load,
             dryRun: dryRun,
-            localData: policy
+            localData: policy, shell: shell, app: app
         )
         printActions(actions, verbose: verbose)
     }
@@ -617,7 +655,7 @@ struct CLI {
             } else {
                 let config = try makeConfig(arguments: &arguments)
                 try arguments.rejectUnknown()
-                resolvedDirectory = config.mountXcodeAppsMount
+                resolvedDirectory = try config.appsDirectory()
             }
 
             let actions = try XcodesCompatibilityActions().installEnvironment(
@@ -652,16 +690,16 @@ struct CLI {
 
     private func sim(arguments: inout Arguments) throws {
         let subcommand = arguments.popCommand() ?? "help"
-        let simulator = SimulatorActions()
+        func simulator() throws -> SimulatorActions { try SimulatorActions.installed(home: NSHomeDirectory()) }
 
         switch subcommand {
         case "runtimes":
             try arguments.rejectUnknown()
-            print(try simulator.listRuntimes(), terminator: "")
+            print(try simulator().listRuntimes(), terminator: "")
         case "devices":
             let availableOnly = !arguments.popFlag("--all")
             try arguments.rejectUnknown()
-            print(try simulator.listDevices(availableOnly: availableOnly), terminator: "")
+            print(try simulator().listDevices(availableOnly: availableOnly), terminator: "")
         case "recreate":
             let name = try arguments.requireOption("--name")
             let deviceType = try arguments.requireOption("--device-type")
@@ -670,7 +708,7 @@ struct CLI {
             let timeout = Int(arguments.popOption("--boot-timeout") ?? "1800") ?? 1800
             try arguments.rejectUnknown()
 
-            let actions = try simulator.recreate(
+            let actions = try simulator().recreate(
                 name: name,
                 deviceType: deviceType,
                 runtime: runtime,
@@ -688,7 +726,7 @@ struct CLI {
             let screenshot = arguments.popOption("--screenshot")
             try arguments.rejectUnknown()
 
-            let actions = try simulator.reset(
+            let actions = try simulator().reset(
                 name: name,
                 deviceType: deviceType,
                 runtime: runtime,
@@ -705,7 +743,7 @@ struct CLI {
             let screenshot = arguments.popOption("--screenshot")
             try arguments.rejectUnknown()
 
-            let actions = try simulator.verify(
+            let actions = try simulator().verify(
                 name: name,
                 udid: udid,
                 bootTimeoutSeconds: timeout,
@@ -718,7 +756,7 @@ struct CLI {
             let timeout = Int(arguments.popOption("--boot-timeout") ?? "1800") ?? 1800
             try arguments.rejectUnknown()
 
-            let actions = try simulator.open(
+            let actions = try simulator().open(
                 name: name,
                 udid: udid,
                 bootTimeoutSeconds: timeout
@@ -846,7 +884,13 @@ struct CLI {
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
               macos-offload components [--home PATH] [--json]
-              macos-offload xcodes install-profile [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
+              macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes run Xcode.app [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+              macos-offload xcodes runtime-download VERSION [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes runtime-import PATH [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes uninstall-profile [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes install-profile [--shell] [--app] [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
               macos-offload xcodes doctor [--root PATH] [--home PATH] [--require-xcodes] [--strict] [--json]
               macos-offload xcodes env install [--root PATH] [--home PATH] [--directory PATH] [--dry-run] [--verbose]
               macos-offload install-launchd [--root PATH] [--home PATH] [--scope user|system|all] [--load] [--dry-run] [--verbose]
@@ -908,6 +952,9 @@ struct CLI {
             block this request. The agent checks the SSD again on wake. If local files block
             a mount, review the notified repair command with --dry-run first.
 
+            The default includes runtime installer downloads. The yolo profile adds
+            xcode-apps and writable runtimes. Choose --profile yolo --only runtime-image
+            for the read-only alternative. An unplug can crash running tools.
             A first install moves every component of the default profile. Later installs keep
             what is installed and add what --profile or --only names. LIST is separated by commas.
             On an existing install, --except alone adds nothing. Uninstall --only LIST removes
@@ -941,11 +988,21 @@ struct CLI {
             macos-offload xcodes configures transparent storage for xcodes and Apple tools.
 
             Usage:
-              macos-offload xcodes install-profile [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
+              macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes run Xcode.app [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+              macos-offload xcodes runtime-download VERSION [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes runtime-import PATH [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes uninstall-profile [--root PATH] [--home PATH] [--dry-run]
+              macos-offload xcodes install-profile [--shell] [--app] [--root PATH] [--home PATH] [--migrate|--backup-only] [--load] [--dry-run] [--verbose]
               macos-offload xcodes doctor [--root PATH] [--home PATH] [--require-xcodes] [--strict] [--json]
               macos-offload xcodes env install [--root PATH] [--home PATH] [--directory PATH] [--dry-run] [--verbose]
 
-            The profile mounts user-owned APFS sparsebundles and sets XCODES_DIRECTORY to the external Xcode root.
+            The profile refreshes XCODES_DIRECTORY at login. --shell manages a .zshrc block.
+            --app sets installPath and localPath while Xcodes.app is closed. uninstall-profile
+            restores previous settings. Use run to set DEVELOPER_DIR for just one command.
+            runtime-import accepts a .simruntime for the writable runtimes mount or a DMG
+            for the explicit runtime-image mount. Save work before disconnecting the SSD.
             It does not install xcrun, simctl, or xcodebuild shims.
             """
         )

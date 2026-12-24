@@ -7,6 +7,7 @@ final class AgentLifecycle {
     private let actions: MountActions
     private let flusher: MountFlusher
     private let logger = Logger(subsystem: "io.github.rudironsoni.macos-offload", category: "mount-agent")
+    private var warnedSelection = false
     private var warnedWrongDisk = false
     private var notified: Set<String> = []
     private var runtimes: [String: Set<String>] = [:]
@@ -33,6 +34,9 @@ final class AgentLifecycle {
                 notified.removeAll()
                 identity = saved.volumeUUID
             }
+            let settings = XcodesSettings(config: actions.effectiveConfig(config), runner: actions.runner)
+            do { try settings.refresh() }
+            catch { logger.error("login environment refresh failed: \(String(describing: error), privacy: .public)") }
             let mounts = try ManagedMounts.installed(config: config)
             let sets = mounts.filter(\.isDeviceSet)
             let before = try actions.state.mounts()
@@ -40,6 +44,9 @@ final class AgentLifecycle {
                 _ = try actions.reconcileLocked(config: config, dryRun: false, createImages: false, selection: nil)
             } catch {
                 try PowerWindow.check()
+                if !warnedSelection, let warning = XcodesCompatibilityActions(runner: actions.runner).selectionWarning(config) {
+                    warnedSelection = notify(warning.humanLine)
+                }
                 if actions.describe(error).contains("volume UUID mismatch") {
                     if !warnedWrongDisk {
                         warnedWrongDisk = notify("Unexpected disk at the configured path. Connect the original SSD and check mounts status.")
@@ -49,6 +56,7 @@ final class AgentLifecycle {
                 }
                 throw error
             }
+            warnedSelection = false
             warnedWrongDisk = false
             notified.removeAll()
             guard !sets.isEmpty else { return }
@@ -162,24 +170,40 @@ final class AgentLifecycle {
                         report.summary = issues.isEmpty ? "no mounted images" : "partial, images still attached"
                         return try record(issues.isEmpty ? nil : issues.joined(separator: ", "))
                     }
-                    for id in ids { report.components[id] = "flush unconfirmed" }
+                    for mount in active {
+                        report.components[mount.id] = mount.readOnlyRuntime ? "read-only, detach unconfirmed" : "flush unconfirmed"
+                    }
                     try record()
                     let results = try flusher.flush(config: current)
-                    for mount in active {
+                    for mount in active where !mount.readOnlyRuntime {
                         guard let result = results.first(where: { $0.path == mount.mountPoint }), result.error == nil else {
                             throw CommandError("sleep flush failed for \(mount.id)")
                         }
                         report.components[mount.id] = "flushed, detach unconfirmed"
                     }
-                    guard results.contains(where: { $0.path == current.root && $0.error == nil }) else {
+                    guard active.allSatisfy(\.readOnlyRuntime) || results.contains(where: { $0.path == current.root && $0.error == nil }) else {
                         throw CommandError("sleep flush failed for \(current.root)")
                     }
                     try record()
-                    let prep = EjectPreparation(runner: actions.runner)
+                    let prep = EjectPreparation(runner: actions.runner, profiles: mounts.profileArguments(current))
                     let busy = try prep.busyComponents()
-                    for mount in active {
+                    for mount in active.detachOrder {
                         try PowerWindow.check()
+                        let prefix = mount.readOnlyRuntime ? "read-only" : "flushed"
                         do {
+                            if mount.isRuntime || mount.id == "xcode-apps" {
+                                guard !active.contains(where: { $0.isDeviceSet && ids.contains($0.id) }) else {
+                                    throw CommandError("a dependent simulator store is still busy")
+                                }
+                                for set in Components.mounts(ids: ["devices","test-devices"], config: current)
+                                    where !active.contains(set) {
+                                    try StorageTransfer.checkPath(set.mountPoint, below: current.home)
+                                    try prep.requireShutdown(at: set.mountPoint)
+                                }
+                            }
+                            if mount.id == "xcode-apps", let tool = try prep.processes().first(where: {
+                                PathMatching.isDescendant($0.path, of: mount.mountPoint)
+                            }) { throw CommandError("running from Xcode image: \(tool.path)") }
                             if let tool = busy[mount.id] {
                                 throw CommandError("active session \(tool)")
                             }
@@ -192,10 +216,10 @@ final class AgentLifecycle {
                                 throw CommandError("image still attached")
                             }
                             ids.removeAll { $0 == mount.id }
-                            report.components[mount.id] = "flushed and detached"
+                            report.components[mount.id] = prefix + " and detached"
                         } catch {
                             let issue = actions.describe(error)
-                            report.components[mount.id] = "flushed, detach unconfirmed (\(issue))"
+                            report.components[mount.id] = prefix + ", detach unconfirmed (\(issue))"
                             issues.append("\(mount.id) \(issue)")
                         }
                         try record()
@@ -243,27 +267,28 @@ final class AgentLifecycle {
         let runtimes: [Runtime]
     }
 
-    private func available(at path: String) throws -> Set<String> {
+    private func available(at path: String, profiles: [String]) throws -> Set<String> {
         let result = try actions.runner.run("/usr/bin/xcrun",
-            arguments: ["simctl", "--set", path, "list", "runtimes", "-j"], environment: [:], timeoutSeconds: 10)
+            arguments: ["simctl"] + profiles + ["--set", path, "list", "runtimes", "-j"], environment: [:], timeoutSeconds: 10)
         guard result.succeeded else { throw CommandError(result.stderr) }
         let listing = try JSONDecoder().decode(Listing.self, from: Data(result.stdout.utf8))
         return Set(listing.runtimes.filter(\.isAvailable).map(\.identifier))
     }
 
     private func checkRuntimes(_ sets: [ManagedMount], current: StorageConfig, saved: MountConfiguration) throws {
+        let profiles = try ManagedMounts.installed(config: current).profileArguments(current)
         for mount in sets {
             let id = mount.id
             let path = mount.mountPoint
             guard FileManager.default.fileExists(atPath: path + "/device_set.plist") else { continue }
             // A failed listing is not evidence that a runtime disappeared.
-            guard let live = try? available(at: path) else { continue }
+            guard let live = try? available(at: path, profiles: profiles) else { continue }
             if let prior = runtimes[id] { missing[id, default: []].formUnion(prior.subtracting(live)) }
             runtimes[id] = live
             // Keep a return pending while the set is busy, but recheck that
             // the same runtime is still available before detaching anything.
             guard !missing[id, default: []].isDisjoint(with: live) else { continue }
-            let prep = EjectPreparation(runner: actions.runner)
+            let prep = EjectPreparation(runner: actions.runner, profiles: profiles)
             guard (try? prep.requireShutdown(at: path)) != nil,
                   try actions.state.mounts().nested(under: path).isEmpty else { continue }
             _ = try actions.verifiedMountedIDs(mounts: [mount])

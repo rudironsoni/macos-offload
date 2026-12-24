@@ -2,6 +2,21 @@ import Foundation
 
 public struct SimulatorActions {
     private let runner: CommandRunning
+    private var simctl = ["simctl"]
+
+    public static func installed(home: String) throws -> SimulatorActions {
+        var actions = SimulatorActions()
+        let lookup = StorageConfig(root: "/", home: home)
+        guard let saved = try MountLifecycleFiles.loadConfiguration(config: lookup, fileManager: .default),
+              try Components.installedIDs(saved: saved).contains("runtime-image") else { return actions }
+        let config = StorageConfig(root: saved.rootPath, home: home)
+        let mounts = MountActions()
+        let current = try mounts.resolvedConfig(config)
+        let runtime = Components.mounts(ids: ["runtime-image"], config: current)
+        _ = try mounts.verifiedMountedIDs(mounts: runtime)
+        actions.simctl += runtime.profileArguments(current)
+        return actions
+    }
 
     public init(runner: CommandRunning = SystemCommandRunner()) {
         self.runner = runner
@@ -30,13 +45,13 @@ public struct SimulatorActions {
 
         _ = try? runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "shutdown", name],
+            arguments: simctl + ["shutdown", name],
             environment: [:],
             timeoutSeconds: 60
         )
         _ = try? runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "delete", name],
+            arguments: simctl + ["delete", name],
             environment: [:],
             timeoutSeconds: 60
         )
@@ -44,7 +59,7 @@ public struct SimulatorActions {
 
         let createResult = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "create", name, deviceType, runtime],
+            arguments: simctl + ["create", name, deviceType, runtime],
             environment: [:],
             timeoutSeconds: 60
         )
@@ -120,7 +135,7 @@ public struct SimulatorActions {
 
         let spawnResult = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "spawn", udid, "/bin/echo", "responsive"],
+            arguments: simctl + ["spawn", udid, "/bin/echo", "responsive"],
             environment: [:],
             timeoutSeconds: TimeInterval(timeoutSeconds)
         )
@@ -136,7 +151,7 @@ public struct SimulatorActions {
         let screenshot = screenshotPath ?? "\(NSTemporaryDirectory())macos-offload-\(udid)-screenshot.png"
         let screenshotResult = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "io", udid, "screenshot", screenshot],
+            arguments: simctl + ["io", udid, "screenshot", screenshot],
             environment: [:],
             timeoutSeconds: TimeInterval(timeoutSeconds)
         )
@@ -173,7 +188,7 @@ public struct SimulatorActions {
         if isKnownBooted {
             let bootStatus = try runner.run(
                 "/usr/bin/xcrun",
-                arguments: ["simctl", "bootstatus", device.udid, "-b"],
+                arguments: simctl + ["bootstatus", device.udid, "-b"],
                 environment: ["SIMCTL_CHILD_BOOTSTATUS_TIMEOUT": "\(bootTimeoutSeconds)"],
                 timeoutSeconds: TimeInterval(bootTimeoutSeconds)
             )
@@ -212,7 +227,7 @@ public struct SimulatorActions {
         var actions: [String] = []
         let bootResult = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "boot", udid],
+            arguments: simctl + ["boot", udid],
             environment: [:],
             timeoutSeconds: TimeInterval(bootTimeoutSeconds)
         )
@@ -223,7 +238,7 @@ public struct SimulatorActions {
 
         let bootStatus = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl", "bootstatus", udid, "-b"],
+            arguments: simctl + ["bootstatus", udid, "-b"],
             environment: ["SIMCTL_CHILD_BOOTSTATUS_TIMEOUT": "\(bootTimeoutSeconds)"],
             timeoutSeconds: TimeInterval(bootTimeoutSeconds)
         )
@@ -249,7 +264,7 @@ public struct SimulatorActions {
     private func runSimctl(_ arguments: [String]) throws -> String {
         let result = try runner.run(
             "/usr/bin/xcrun",
-            arguments: ["simctl"] + arguments,
+            arguments: simctl + arguments,
             environment: [:],
             timeoutSeconds: 30
         )

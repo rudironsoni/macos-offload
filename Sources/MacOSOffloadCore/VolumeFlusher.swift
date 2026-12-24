@@ -47,7 +47,7 @@ public struct MountFlusher: Sendable {
         var outcomes: [FlushOutcome] = []
 
         for managedMount in try ManagedMounts.installed(config: config, fileManager: fileManager) {
-            guard mounts.entry(at: managedMount.mountPoint) != nil,
+            guard !managedMount.readOnlyRuntime, mounts.entry(at: managedMount.mountPoint) != nil,
                   attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint),
                   fileManager.fileExists(atPath: managedMount.imagePath) else {
                 continue

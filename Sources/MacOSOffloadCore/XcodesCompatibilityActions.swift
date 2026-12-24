@@ -2,9 +2,9 @@ import Darwin
 import Foundation
 
 public struct XcodesCompatibilityActions {
-    private let runner: CommandRunning
-    private let fileManager: FileManager
-    private let environment: [String: String]
+    let runner: CommandRunning
+    let fileManager: FileManager
+    let environment: [String: String]
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),
@@ -21,29 +21,31 @@ public struct XcodesCompatibilityActions {
         toolPath: String,
         load: Bool,
         dryRun: Bool,
-        localData: LocalDataPolicy = .requireChoice
+        localData: LocalDataPolicy = .requireChoice,
+        shell: Bool = false, app: Bool = false
     ) throws -> [String] {
+        if app && !dryRun { try XcodesSettings(config: config, runner: runner).closed() }
+        var undo: (() throws -> Void)?
         return try MountActions(runner: runner, fileManager: fileManager).install(
             config: config,
             toolPath: toolPath,
             scope: .user,
             load: load,
             dryRun: dryRun,
-            localData: localData
-        ) {
-            let actions = try self.installEnvironment(directory: config.xcodeRoot, dryRun: dryRun)
-            if !dryRun {
-                let report = self.doctor(config: config, requireXcodes: false, strict: false)
-                guard report.passed else {
-                    let detail = report.checks
-                        .filter { $0.status == .fail }
-                        .map(\.humanLine)
-                        .joined(separator: "\n")
-                    throw CommandError(detail.isEmpty ? "xcodes compatibility profile verification failed" : detail)
-                }
-            }
+            localData: localData,
+            beforeCommit: {
+                let current = try dryRun ? config : MountActions(runner: runner).resolvedConfig(config)
+                return try XcodesSettings(config: current, runner: runner).configure(shell: shell, app: app, dryRun: dryRun) { undo = $0 }
+            },
+            rollbackSetup: { try undo?() }
+        )
+    }
 
-            return actions
+    public func removeSettings(config: StorageConfig, dryRun: Bool) throws -> [String] {
+        let settings = XcodesSettings(config: config, runner: runner)
+        if dryRun { return try settings.remove(dryRun: true) }
+        return try MountLifecycleFiles.withLock(config: config, fileManager: fileManager) {
+            try settings.remove(dryRun: false)
         }
     }
 
@@ -60,14 +62,18 @@ public struct XcodesCompatibilityActions {
     }
 
     public func doctor(config: StorageConfig, requireXcodes: Bool, strict: Bool) -> DoctorReport {
-        var checks = [pathExists(config.xcodeRoot, label: "External Xcode applications directory exists")]
+        let config = MountActions(runner: runner).effectiveConfig(config)
+        let directory = (try? config.appsDirectory()) ?? config.xcodeRoot
+        var checks = [pathExists(directory, label: "External Xcode applications directory exists")]
         checks.append(xcodesExecutableCheck(requireXcodes: requireXcodes))
-        checks.append(xcodesDirectoryEnvironmentCheck(expectedDirectory: config.xcodeRoot, strict: strict))
-        checks.append(xcodeSelectCheck(expectedDirectory: config.xcodeRoot, strict: strict))
+        checks += XcodesSettings(config: config, runner: runner).checks(strict: strict)
+        checks.append(xcodesDirectoryEnvironmentCheck(expectedDirectory: directory, strict: strict))
+        checks.append(xcodeSelectCheck(expectedDirectory: directory, strict: strict))
         checks.append(appleToolCheck(executable: "/usr/bin/xcrun", arguments: ["-f", "xcodebuild"], label: "xcrun resolves xcodebuild"))
         checks.append(appleToolCheck(executable: "/usr/bin/xcodebuild", arguments: ["-version"], label: "xcodebuild responds"))
-        checks.append(simctlRuntimeCheck())
-        checks.append(appleToolCheck(executable: "/usr/bin/xcrun", arguments: ["simctl", "list", "devices", "available"], label: "simctl devices responds"))
+        let profiles = (try? ManagedMounts.installed(config: config).profileArguments(config)) ?? []
+        checks.append(simctlRuntimeCheck(profiles: profiles))
+        checks.append(appleToolCheck(executable: "/usr/bin/xcrun", arguments: ["simctl"] + profiles + ["list", "devices", "available"], label: "simctl devices responds"))
         return DoctorReport(checks: checks)
     }
 
@@ -105,11 +111,18 @@ public struct XcodesCompatibilityActions {
         return DoctorCheck(.fail, "XCODES_DIRECTORY points at managed Xcode apps", detail: "\(normalizedActual), expected \(normalizedExpected)")
     }
 
+    static let recovery = "sudo xcode-select -s /Library/Developer/CommandLineTools"
+
+    func selectionWarning(_ config: StorageConfig) -> DoctorCheck? {
+        let result = xcodeSelectCheck(expectedDirectory: (try? config.appsDirectory()) ?? config.xcodeRoot, strict: false)
+        return result.detail?.contains(Self.recovery) == true ? result : nil
+    }
+
     private func xcodeSelectCheck(expectedDirectory: String, strict: Bool) -> DoctorCheck {
         do {
             let result = try runner.run("/usr/bin/xcode-select", arguments: ["-p"], environment: appleToolEnvironment)
             guard result.succeeded else {
-                return DoctorCheck(.fail, "xcode-select reports selected developer directory", detail: commandDetail(result))
+                return DoctorCheck(.fail, "xcode-select reports selected developer directory", detail: commandDetail(result) + "\nIf the external Xcode is missing, run " + Self.recovery)
             }
 
             let selected = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -117,8 +130,14 @@ public struct XcodesCompatibilityActions {
                 return DoctorCheck(.fail, "xcode-select reports selected developer directory")
             }
 
+            if selected == "/Library/Developer/CommandLineTools" || selected.hasPrefix("/Applications/") && fileManager.fileExists(atPath: selected) {
+                return DoctorCheck(.pass, "xcode-select keeps internal tools available", detail: selected)
+            }
             let expectedPrefix = URL(fileURLWithPath: expectedDirectory).standardizedFileURL.path + "/"
             if selected.hasPrefix(expectedPrefix) {
+                guard fileManager.fileExists(atPath: selected) else {
+                    return DoctorCheck(.fail, "Selected Xcode is unavailable", detail: "Reconnect the SSD or run " + Self.recovery)
+                }
                 return DoctorCheck(.pass, "xcode-select uses managed Xcode apps", detail: selected)
             }
 
@@ -144,9 +163,9 @@ public struct XcodesCompatibilityActions {
         }
     }
 
-    private func simctlRuntimeCheck() -> DoctorCheck {
+    private func simctlRuntimeCheck(profiles: [String]) -> DoctorCheck {
         do {
-            let result = try runner.run("/usr/bin/xcrun", arguments: ["simctl", "list", "runtimes"], environment: appleToolEnvironment)
+            let result = try runner.run("/usr/bin/xcrun", arguments: ["simctl"] + profiles + ["list", "runtimes"], environment: appleToolEnvironment)
             guard result.succeeded else {
                 return DoctorCheck(.fail, "simctl runtimes responds", detail: commandDetail(result))
             }
@@ -189,7 +208,7 @@ public struct XcodesCompatibilityActions {
         }
     }
 
-    private func findExecutable(_ name: String) -> String? {
+    func findExecutable(_ name: String) -> String? {
         guard let path = environment["PATH"] else {
             return nil
         }

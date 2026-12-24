@@ -63,6 +63,7 @@ public struct Doctor {
     ) -> DoctorReport {
         var checks: [DoctorCheck] = []
 
+        if let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(config) { checks.append(warning) }
         checks.append(pathExists(config.root, label: "External SSD exists"))
         checks.append(pathExists(config.xcodeRoot, label: "External Xcode root exists"))
         checks.append(pathExists(config.derivedData, label: "DerivedData root exists"))
@@ -89,8 +90,9 @@ public struct Doctor {
         }
 
         if validateSimctl {
-            checks.append(simctlCheck(arguments: ["list", "runtimes"], label: "simctl runtimes responds"))
-            checks.append(simctlCheck(arguments: ["list", "devices", "available"], label: "simctl devices responds"))
+            let profiles = (try? ManagedMounts.installed(config: config).profileArguments(config)) ?? []
+            checks.append(simctlCheck(profiles: profiles, arguments: ["list", "runtimes"], label: "simctl runtimes responds"))
+            checks.append(simctlCheck(profiles: profiles, arguments: ["list", "devices", "available"], label: "simctl devices responds"))
         }
 
         return DoctorReport(checks: checks)
@@ -322,12 +324,12 @@ public struct Doctor {
             .joined(separator: "\n")
     }
 
-    private func simctlCheck(arguments: [String], label: String) -> DoctorCheck {
+    private func simctlCheck(profiles: [String], arguments: [String], label: String) -> DoctorCheck {
         let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
         let environment = ["PATH": "\(NSHomeDirectory())/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(path)"]
 
         do {
-            let result = try runner.run("/usr/bin/xcrun", arguments: ["simctl"] + arguments, environment: environment)
+            let result = try runner.run("/usr/bin/xcrun", arguments: ["simctl"] + profiles + arguments, environment: environment)
             if result.succeeded {
                 if arguments == ["list", "runtimes"],
                    !result.stdout.contains("com.apple.CoreSimulator.SimRuntime") {

@@ -459,3 +459,56 @@ private func reviewTemporaryDirectory() throws -> String {
     #expect(try run(tool, ["mounts", "restore"] + paths).exitCode == 64)
     #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty)
 }
+
+@Test func phaseSevenXcodesWrapperUsesExternalStagingAndPropagatesExit() throws {
+    let tool = try #require(builtTool())
+    let folder = try reviewTemporaryDirectory()
+    let root = folder + "/external root"
+    try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+    let fake = folder + "/xcodes"
+    let script = #"""
+    #!/bin/sh
+    printf '%s|%s|%s\n' "$*" "$HOME" "$TMPDIR" >> "$LOG"
+    if [ "$1" = download ]; then
+      [ "$FAIL" != yes ] || exit 47
+      touch "$4/Xcode 27.aea"
+    else
+      exit 37
+    fi
+    """#
+    try script.write(toFile: fake, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake)
+    let args = ["xcodes","install","27.0","--root",root,"--home",folder + "/home"]
+    let log = folder + "/calls"
+    var env = ["PATH": folder + ":/usr/bin:/bin", "LOG": log, "FAIL": "yes"]
+    if try SpaceReserve.volumeFreeBytes(at: root) < 40 * 1024 * 1024 * 1024 {
+        let refusal = try run(tool, args, environment: env)
+        #expect(refusal.exitCode == 73)
+        #expect(refusal.stderr.contains("insufficient free space"))
+        #expect(!FileManager.default.fileExists(atPath: log))
+        return
+    }
+    #expect(try run(tool, args, environment: env).exitCode == 47)
+    env["FAIL"] = "no"
+    #expect(try run(tool, args, environment: env).exitCode == 37)
+    let calls = try String(contentsOfFile: log, encoding: .utf8).split(separator: "\n")
+    #expect(calls.count == 3)
+    #expect(calls.last?.contains("install 27.0 --path ") == true)
+    #expect(calls.last?.contains("Xcode 27.aea --directory " + root + "/Xcode") == true)
+    #expect(calls.allSatisfy { $0.split(separator: "|").dropFirst().allSatisfy { $0.hasPrefix(root + "/") } })
+}
+
+@Test func phaseSevenEnvironmentAndDryRunUseActualExternalDirectory() throws {
+    let tool = try #require(builtTool())
+    let folder = try reviewTemporaryDirectory()
+    let paths = ["--root",folder,"--home",folder + "/TempHome","--dry-run"]
+    let result = try run(tool, ["xcodes","env","install"] + paths)
+    #expect(result.exitCode == 0)
+    #expect(result.stdout.contains(folder + "/Xcode"))
+    #expect(!result.stdout.contains("/Applications/Xcodes"))
+    let enoughSpace = try SpaceReserve.volumeFreeBytes(at: folder) >= 16 * 1024 * 1024 * 1024
+    let preview = try run(tool, ["xcodes","runtime-download","iOS 27"] + paths)
+    #expect(preview.exitCode == (enoughSpace ? 0 : 73))
+    if !enoughSpace { #expect(preview.stderr.contains("insufficient free space")) }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty)
+}

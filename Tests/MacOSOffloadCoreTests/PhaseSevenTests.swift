@@ -1,0 +1,327 @@
+import Foundation
+import Testing
+@testable import MacOSOffloadCore
+
+private func sevenConfig() throws -> StorageConfig {
+    StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+}
+
+@Test func phaseSevenComponentsKeepRuntimeAlternativesExclusive() throws {
+    let c = try sevenConfig()
+    #expect(try Components.select(.none).contains("runtime-installers"))
+    let yolo = try Components.select(ComponentRequest(profile: .yolo))
+    #expect(yolo.contains("xcode-apps") && yolo.contains("runtimes"))
+    #expect(!yolo.contains("runtime-image"))
+    #expect(throws: CommandError.self) { try Components.select(ComponentRequest(only: ["xcode-apps"])) }
+    #expect(throws: CommandError.self) { try Components.select(ComponentRequest(profile: .yolo, only: ["runtimes","runtime-image"])) }
+    let mounts = Components.mounts(ids: ["devices","runtimes","xcode-apps"], config: c)
+    #expect(mounts.map(\.id) == ["xcode-apps","runtimes","devices"])
+    #expect(mounts.allSatisfy { $0.mountPoint.hasPrefix(c.home + "/") })
+    let readOnly = try #require(Components.mounts(ids: ["runtime-image"], config: c).first)
+    #expect(readOnly.imagePath.hasSuffix("/RuntimeInstallers/Runtime.dmg"))
+    #expect(throws: CommandError.self) {
+        try MountActions(runner: EngineRunner(), state: FakeMountState()).install(config: c, toolPath: "/tmp/offload",
+            scope: .user, load: false, dryRun: false, components: ComponentRequest(profile: .yolo, only: ["runtime-image"]))
+    }
+    #expect(!FileManager.default.fileExists(atPath: c.mountConfigurationPath))
+}
+
+@Test func phaseSevenAbsentDiskRefusesManagedBuildAndRuntimeBootButLeavesGitAlone() throws {
+    let c = try sevenConfig()
+    for (id,kind,args) in [("xcode-apps",WrapperKind.xcodebuild,["build"]),("runtimes",.simctl,["boot","A"]),("runtime-image",.simctl,["boot","A"])] {
+        let mounts = Components.mounts(ids: [id], config: c)
+        let plan = WrapperRunner.plan(kind, arguments: args, config: c, environment: [:], mounts: mounts) {
+            throw CommandError(MountActions.rootUnavailable)
+        }
+        guard case .refuse = plan else { Issue.record("unexpected fallback for \(id)"); continue }
+    }
+    let git = WrapperRunner.plan(.xcrun, arguments: ["git","status"], config: c, environment: [:],
+        mounts: Components.mounts(ids: ["xcode-apps"], config: c)) { Issue.record("git accessed storage"); return c }
+    #expect(git == .exec(executable: "/usr/bin/xcrun", arguments: ["git","status"], environment: [:], warning: nil))
+}
+
+@Test func phaseSevenDoctorExplainsBrokenExternalSelection() throws {
+    let c = try sevenConfig()
+    let runner = EngineRunner { exe, _ in
+        if exe == "/usr/bin/xcode-select" {
+            return ProcessResult(exitCode: 0, stdout: c.xcodeRoot + "/Xcode.app/Contents/Developer\n", stderr: "")
+        }
+        return nil
+    }
+    let checks = XcodesCompatibilityActions(runner: runner).doctor(config: c, requireXcodes: false, strict: false).checks
+    #expect(checks.contains { $0.status == .fail && $0.humanLine.contains("sudo xcode-select -s /Library/Developer/CommandLineTools") })
+    #expect(checks.contains { $0.label.contains("Xcodes.app") })
+    #expect(checks.contains { $0.label.contains("login") })
+    #expect(!runner.commands.contains { $0.contains("sudo") })
+}
+
+@Test func phaseSevenLoginAndAppSettingsAreOptInReversibleAndIdempotent() throws {
+    let c = try sevenConfig()
+    let fm = FileManager.default
+    let rc = c.home + "/.zshrc"
+    try "export KEEP=1".write(toFile: rc, atomically: true, encoding: .utf8)
+    let app = LockedBox(["installPath": "/Old", "unrelated": "yes"])
+    let launch = LockedBox("/Prior")
+    let running = LockedBox(false)
+    let runner = EngineRunner { exe, args in
+        if exe == "/bin/ps", running.value { return ProcessResult(exitCode: 0, stdout: "\(getuid()) 432 /Applications/Xcodes.app/Contents/MacOS/Xcodes", stderr: "") }
+        if exe == "/bin/launchctl" {
+            if args.first == "getenv" { return ProcessResult(exitCode: 0, stdout: launch.value, stderr: "") }
+            if args.first == "setenv" { launch.update { $0 = args.last! } }
+        }
+        if exe == "/usr/bin/defaults" {
+            if args.first == "export" {
+                let data = try! PropertyListSerialization.data(fromPropertyList: app.value, format: .xml, options: 0)
+                return ProcessResult(exitCode: 0, stdout: String(decoding: data, as: UTF8.self), stderr: "")
+            }
+            if args.first == "write" { app.update { $0[args[2]] = args.last } }
+            if args.first == "delete" { app.update { $0[args[2]] = nil } }
+        }
+        return nil
+    }
+    let settings = XcodesSettings(config: c, runner: runner)
+    running.update { $0 = true }
+    #expect(throws: CommandError.self) { try settings.configure(shell: true, app: true, dryRun: false) }
+    #expect(launch.value == "/Prior")
+    running.update { $0 = false }
+    for _ in 0..<2 { _ = try settings.configure(shell: true, app: true, dryRun: false) }
+    #expect(try String(contentsOfFile: rc, encoding: .utf8).components(separatedBy: "export XCODES_DIRECTORY=").count == 2)
+    #expect(app.value["installPath"] == c.xcodeRoot)
+    #expect(app.value["localPath"]?.hasPrefix(c.root + "/") == true)
+    launch.update { $0 = "" }
+    try settings.refresh()
+    #expect(launch.value == c.xcodeRoot)
+    _ = try settings.remove(dryRun: false)
+    #expect(app.value == ["installPath": "/Old", "unrelated": "yes"])
+    #expect(launch.value == "/Prior")
+    #expect(try String(contentsOfFile: rc, encoding: .utf8) == "export KEEP=1")
+    #expect(fm.fileExists(atPath: rc))
+}
+
+@Test func phaseSevenAdoptionVerifiesSignatureAndKeepsOriginal() throws {
+    let c = try sevenConfig()
+    let source = c.home + "/Xcode 27.app"
+    try FileManager.default.createDirectory(atPath: source + "/Contents/Developer", withIntermediateDirectories: true)
+    let info = ["CFBundleIdentifier": "com.apple.dt.Xcode", "CFBundleShortVersionString": "27.0", "CFBundleVersion": "27000"]
+    try PropertyListEncoder().encode(info).write(to: URL(fileURLWithPath: source + "/Contents/Info.plist"))
+    let valid = LockedBox(false)
+    let runner = EngineRunner { exe, _ in
+        if exe == "/usr/bin/codesign", !valid.value { return ProcessResult(exitCode: 1, stdout: "", stderr: "bad signature") }
+        return nil
+    }
+    let tool = XcodesCompatibilityActions(runner: runner)
+    let dest = c.xcodeRoot + "/Xcode 27.app"
+    _ = try tool.adopt(source, config: c, dryRun: true)
+    #expect(!FileManager.default.fileExists(atPath: dest))
+    #expect(throws: CommandError.self) { try tool.adopt(source, config: c, dryRun: false) }
+    valid.update { $0 = true }
+    _ = try tool.adopt(source, config: c, dryRun: false)
+    #expect(FileManager.default.fileExists(atPath: source) && FileManager.default.fileExists(atPath: dest))
+    #expect(throws: CommandError.self) { try tool.adopt(source, config: c, dryRun: false) }
+    #expect(runner.commands.filter { $0.contains("codesign") }.count >= 3)
+}
+
+@Test func phaseSevenReadOnlyRuntimeProfilesAndExplicitOverrides() throws {
+    let c = try sevenConfig()
+    let mounts = Components.mounts(ids: ["runtime-image"], config: c)
+    for (kind, args) in [(WrapperKind.simctl, ["list","runtimes"]), (.xcrun, ["simctl","list","runtimes"])] {
+        let plan = WrapperRunner.plan(kind, arguments: args, config: c, environment: [:], mounts: mounts) { c }
+        guard case .exec(_, let command, _, _) = plan else { Issue.record("missing simctl plan"); continue }
+        #expect(command == ["simctl","--profiles",c.imageProfiles,"list","runtimes"])
+    }
+    let override = ["--profiles","/other","list","runtimes"]
+    let plan = WrapperRunner.plan(.simctl, arguments: override, config: c, environment: [:], mounts: mounts) { c }
+    #expect(plan == .exec(executable: "/usr/bin/xcrun", arguments: ["simctl"] + override, environment: [:], warning: nil))
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func phaseSevenRealImageReadOnlyRuntimeSleepAndWake() throws {
+    let c = try sevenConfig()
+    let fm = FileManager.default
+    let mount = try #require(Components.mounts(ids: ["runtime-image"], config: c).first)
+    let fixture = try engineTemporaryDirectory()
+    let bundle = fixture + "/Library/Developer/CoreSimulator/Profiles/Runtimes/Fixture.simruntime"
+    try fm.createDirectory(atPath: bundle, withIntermediateDirectories: true)
+    try "fixture".write(toFile: bundle + "/marker", atomically: true, encoding: .utf8)
+    try fm.createDirectory(atPath: c.runtimeInstallers, withIntermediateDirectories: true)
+    let result = try SystemCommandRunner().run("/usr/bin/hdiutil",
+        arguments: ["create","-fs","APFS","-format","UDZO","-srcfolder",fixture,mount.imagePath])
+    try #require(result.succeeded, "\(result.stderr)")
+    let actions = MountActions(reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    defer {
+        if (try? actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint)) == true {
+            _ = try? actions.unmount(managedMount: mount, dryRun: false)
+        }
+    }
+    _ = try actions.install(config: c, toolPath: "/tmp/offload", scope: .user, load: false,
+        dryRun: false, components: ComponentRequest(profile: .yolo, only: ["runtime-image"]))
+    let marker = c.imageProfiles + "/Runtimes/Fixture.simruntime/marker"
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "fixture")
+    #expect(throws: (any Error).self) { try "change".write(toFile: marker, atomically: false, encoding: .utf8) }
+    let syncer = RecordingSyncer()
+    let agent = AgentLifecycle(config: c, actions: actions, flusher: MountFlusher(syncer: syncer))
+    try agent.sleep()
+    #expect(!syncer.synced.contains(mount.mountPoint))
+    #expect(try actions.state.attachments().attachments(of: mount.imagePath).isEmpty)
+    try agent.wake()
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "fixture")
+    _ = try actions.uninstall(config: c, scope: .user, unload: false, dryRun: false)
+    #expect(fm.fileExists(atPath: mount.imagePath))
+}
+
+@Test func phaseSevenSettingsRefuseLinkedShellAndKeepIndependentEdits() throws {
+    let c = try sevenConfig()
+    let fm = FileManager.default
+    let rc = c.home + "/.zshrc"
+    let other = c.home + "/other"
+    try "keep".write(toFile: other, atomically: true, encoding: .utf8)
+    try fm.createSymbolicLink(atPath: rc, withDestinationPath: other)
+    let runner = EngineRunner()
+    let settings = XcodesSettings(config: c, runner: runner)
+    #expect(throws: CommandError.self) { try settings.configure(shell: true, app: false, dryRun: false) }
+    #expect(try String(contentsOfFile: other, encoding: .utf8) == "keep")
+    #expect(!runner.commands.contains { $0.contains("setenv") })
+}
+
+@Test func phaseSevenMissingDiskCanNeverFallBackToInternalDownloads() throws {
+    let c = try sevenConfig()
+    try FileManager.default.moveItem(atPath: c.root, toPath: c.root + ".offline")
+    let tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: [:])
+    for runtime in [false,true] {
+        let error = #expect(throws: CommandError.self) { try tool.download("27", config: c, runtime: runtime, dryRun: false) }
+        #expect(error?.message.contains("SSD") == true)
+    }
+    #expect(!FileManager.default.fileExists(atPath: c.root))
+}
+
+@Test func phaseSevenKeepCustomRuntimeWhenDeviceSelectionIsExplicit() throws {
+    let config = try sevenConfig()
+    let mounts = Components.mounts(ids: ["runtime-image"], config: config)
+    let plan = WrapperRunner.plan(.xcrun, arguments: ["--sdk","iphonesimulator","simctl","--set","/tmp/test","boot","A"],
+                                  config: config, environment: [:], mounts: mounts) { config }
+    guard case .exec(_,let args,_,_) = plan else { Issue.record("unexpected refusal"); return }
+    #expect(args == ["--sdk","iphonesimulator","simctl","--profiles",config.imageProfiles,"--set","/tmp/test","boot","A"])
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func phaseSevenRealImageWritableRuntimeAndXcodeStorage() throws {
+    let c = try sevenConfig()
+    let actions = MountActions(reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    let mounts = Components.mounts(ids: ["runtimes","xcode-apps"], config: c)
+    defer {
+        for mount in mounts.detachOrder where (try? actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint)) == true {
+            _ = try? actions.unmount(managedMount: mount, dryRun: false)
+        }
+    }
+    _ = try actions.install(config: c, toolPath: "/tmp/offload", scope: .user, load: false,
+        dryRun: false, components: ComponentRequest(profile: .yolo, only: ["runtimes","xcode-apps"]))
+    let fixture = try engineTemporaryDirectory() + "/Sample.simruntime"
+    try FileManager.default.createDirectory(atPath: fixture, withIntermediateDirectories: false)
+    try "external".write(toFile: fixture + "/marker", atomically: true, encoding: .utf8)
+    let tool = XcodesCompatibilityActions()
+    _ = try tool.importRuntime(fixture, config: c, dryRun: false)
+    #expect(throws: CommandError.self) { try tool.importRuntime(fixture, config: c, dryRun: false) }
+    let marker = c.userProfiles + "/Runtimes/Sample.simruntime/marker"
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "external")
+    #expect(try c.appsDirectory() == c.appMount)
+    try "image".write(toFile: c.appMount + "/marker", atomically: true, encoding: .utf8)
+    for mount in mounts.detachOrder { _ = try actions.unmount(managedMount: mount, dryRun: false, unlock: false) }
+    #expect(throws: CommandError.self) { try tool.importRuntime(fixture, config: c, dryRun: false) }
+    #expect(throws: CommandError.self) { try tool.download("27", config: c, runtime: false, dryRun: true) }
+    _ = try actions.reconcile(config: c, dryRun: false)
+    #expect(try String(contentsOfFile: c.appMount + "/marker", encoding: .utf8) == "image")
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "external")
+    _ = try actions.uninstall(config: c, scope: .user, unload: false, dryRun: false)
+}
+
+@Test func phaseSevenReadOnlyInstallerImportRetainsOriginalAndRefusesLinks() throws {
+    let c = try sevenConfig()
+    let source = c.home + "/fixture.dmg"
+    try "image".write(toFile: source, atomically: true, encoding: .utf8)
+    let tool = XcodesCompatibilityActions(runner: EngineRunner())
+    let link = c.home + "/link.dmg"
+    try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: source)
+    #expect(throws: CommandError.self) { try tool.importRuntime(link, config: c, dryRun: false) }
+    _ = try tool.importRuntime(source, config: c, dryRun: true)
+    #expect(!FileManager.default.fileExists(atPath: c.runtimeInstallers))
+    _ = try tool.importRuntime(source, config: c, dryRun: false)
+    #expect(FileManager.default.contentsEqual(atPath: source, andPath: c.runtimeInstallers + "/Runtime.dmg"))
+    #expect(throws: CommandError.self) { try tool.importRuntime(source, config: c, dryRun: false) }
+}
+
+@Test func phaseSevenPerCommandSelectionNeverChangesGlobalTools() throws {
+    let c = try sevenConfig()
+    let app = c.xcodeRoot + "/Xcode 27.app"
+    try FileManager.default.createDirectory(atPath: app + "/Contents/Developer", withIntermediateDirectories: true)
+    let info = ["CFBundleIdentifier": "com.apple.dt.Xcode", "CFBundleShortVersionString": "27", "CFBundleVersion": "27000"]
+    try PropertyListEncoder().encode(info).write(to: URL(fileURLWithPath: app + "/Contents/Info.plist"))
+    let prior = ProcessInfo.processInfo.environment["DEVELOPER_DIR"]
+    let runner = EngineRunner()
+    let output = c.home + "/selection"
+    let command = ["/bin/sh","-c",#"printf '%s' "$DEVELOPER_DIR" > "$1""#,"test",output]
+    try XcodesCompatibilityActions(runner: runner).run("Xcode 27.app", command: command, config: c)
+    #expect(try String(contentsOfFile: output, encoding: .utf8) == app + "/Contents/Developer")
+    #expect(ProcessInfo.processInfo.environment["DEVELOPER_DIR"] == prior)
+    #expect(!runner.commands.contains { $0.contains("xcode-select") })
+}
+
+@Test func phaseSevenDoctorAndSimulatorUseReadOnlyRuntimeProfiles() throws {
+    let c = try sevenConfig()
+    let saved = MountConfiguration(rootPath: c.root, volumeUUID: "local:" + c.root, components: ["runtime-image"])
+    try MountLifecycleFiles.write(configuration: saved, config: c, fileManager: .default)
+    let runner = EngineRunner()
+    _ = XcodesCompatibilityActions(runner: runner).doctor(config: c, requireXcodes: false, strict: false)
+    #expect(runner.commands.contains { $0.contains("simctl --profiles \(c.imageProfiles) list runtimes") })
+}
+
+@Test func phaseSevenFailedProfileDoesNotReplacePartialShellSettings() throws {
+    let c = try sevenConfig()
+    let fm = FileManager.default
+    let rc = c.home + "/.zshrc"
+    try "existing\n".write(toFile: rc, atomically: true, encoding: .utf8)
+    let runner = EngineRunner { exe, args in
+        if exe == "/usr/bin/defaults", args.first == "export" {
+            return ProcessResult(exitCode: 0, stdout: "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>", stderr: "")
+        }
+        if exe == "/usr/bin/defaults", args.first == "write" {
+            return ProcessResult(exitCode: 1, stdout: "", stderr: "write failed")
+        }
+        return nil
+    }
+    let settings = XcodesSettings(config: c, runner: runner)
+    _ = try settings.configure(shell: false, app: false, dryRun: false)
+    #expect(throws: CommandError.self) { try settings.configure(shell: true, app: true, dryRun: false) }
+    #expect(try String(contentsOfFile: rc, encoding: .utf8) == "existing\n")
+    #expect(fm.fileExists(atPath: c.applicationSupportDirectory + "/xcodes-settings.json"))
+}
+
+@Test func phaseSevenInternalCommandLineToolsAreHealthyWithManagedXcode() throws {
+    let c = try sevenConfig()
+    let runner = EngineRunner { exe, _ in
+        if exe == "/usr/bin/xcode-select" {
+            return ProcessResult(exitCode: 0, stdout: "/Library/Developer/CommandLineTools\n", stderr: "")
+        }
+        return nil
+    }
+    let checks = XcodesCompatibilityActions(runner: runner).doctor(config: c, requireXcodes: false, strict: true).checks
+    #expect(checks.contains { $0.label.contains("xcode-select") && $0.status == .pass })
+}
+
+@Test func phaseSevenAdoptionDoesNotTrashTheSelectedXcode() throws {
+    let c = try sevenConfig()
+    let app = c.home + "/Xcode.app"
+    try FileManager.default.createDirectory(atPath: app + "/Contents/Developer", withIntermediateDirectories: true)
+    let info = ["CFBundleIdentifier": "com.apple.dt.Xcode", "CFBundleShortVersionString": "27", "CFBundleVersion": "27000"]
+    try PropertyListEncoder().encode(info).write(to: URL(fileURLWithPath: app + "/Contents/Info.plist"))
+    let runner = EngineRunner { exe, _ in
+        if exe == "/usr/bin/xcode-select" {
+            return ProcessResult(exitCode: 0, stdout: app + "/Contents/Developer\n", stderr: "")
+        }
+        return nil
+    }
+    _ = try XcodesCompatibilityActions(runner: runner).adopt(app, config: c, dryRun: false) { _ in
+        Issue.record("should not offer to remove the selected Xcode")
+        return false
+    }
+    #expect(FileManager.default.fileExists(atPath: app))
+}

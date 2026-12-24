@@ -26,12 +26,12 @@ public struct DiskImageTool: Sendable {
 
     // MARK: attach / eject
 
-    public func attachCommand(imagePath: String, mountPoint: String) -> [String] {
+    public func attachCommand(imagePath: String, mountPoint: String, readOnly: Bool = false) -> [String] {
         switch backend {
         case .diskutil:
-            ["/usr/sbin/diskutil", "image", "attach", "--mountPoint", mountPoint, "--nobrowse", "--mountOptions", "owners", imagePath]
+            ["/usr/sbin/diskutil", "image", "attach", "--mountPoint", mountPoint, "--nobrowse", "--mountOptions", "owners"] + (readOnly ? ["--readOnly"] : []) + [imagePath]
         case .hdiutil:
-            ["/usr/bin/hdiutil", "attach", imagePath, "-mountpoint", mountPoint, "-nobrowse", "-owners", "on"]
+            ["/usr/bin/hdiutil", "attach", imagePath, "-mountpoint", mountPoint, "-nobrowse", "-owners", "on"] + (readOnly ? ["-readonly"] : [])
         }
     }
 

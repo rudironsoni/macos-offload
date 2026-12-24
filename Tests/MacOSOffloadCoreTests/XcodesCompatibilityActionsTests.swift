@@ -53,7 +53,7 @@ import Testing
     ).doctor(config: config, requireXcodes: false, strict: false)
 
     #expect(report.passed)
-    #expect(report.warningCount == 1)
+    #expect(report.warningCount == 2)
     #expect(report.checks.contains { $0.status == .warn && $0.label == "xcodes executable is optional" })
     #expect(report.checks.contains { $0.status == .pass && $0.label == "External Xcode applications directory exists" })
     #expect(report.checks.contains { $0.status == .pass && $0.label == "simctl runtimes has available runtimes" })
@@ -101,7 +101,7 @@ private final class XcodesCompatibilityRunner: CommandRunning, @unchecked Sendab
 }
 
 private func createXcodesFixture(config: StorageConfig) throws {
-    try FileManager.default.createDirectory(atPath: config.mountXcodeAppsImage, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(atPath: config.xcodeRoot + "/Xcode.app/Contents/Developer", withIntermediateDirectories: true)
 }
 
 private func temporaryDirectory() throws -> String {

@@ -77,7 +77,7 @@ public struct WrapperRunner {
             return untouched
         }
 
-        let need: ShimNeed
+        var need: ShimNeed
         switch kind {
         case .xcrun:
             need = ShimPolicy.xcrun(arguments, config: config, mounts: mounts)
@@ -86,11 +86,20 @@ public struct WrapperRunner {
         case .xcodebuild:
             need = ShimPolicy.xcodebuild(arguments, config: config, mounts: mounts)
         }
+        let managed = mounts ?? []
+        let tool = ShimPolicy.toolName(kind, arguments: arguments)
+        let profiles = managed.profileArguments(config)
+        if tool == "simctl", managed.contains(where: \.isRuntime), !arguments.contains("--profiles") {
+            let args = kind == .simctl ? arguments : Array(arguments.dropFirst((ShimPolicy.xcrunToolIndex(arguments) ?? 0) + 1))
+            if !args.isEmpty, !["help","--help","-h","runtime"].contains(args[0]) { need = .requiresStorage }
+        }
+        if tool == "xcodebuild", need != .passThrough, managed.contains(where: { $0.id == "xcode-apps" }) {
+            need = .requiresStorage
+        }
         guard need != .passThrough else {
             return untouched
         }
 
-        let tool = ShimPolicy.toolName(kind, arguments: arguments)
         // Where the arguments of xcodebuild begin: at the start, or after "xcrun ... xcodebuild".
         let xcodebuildStart: Int? = tool != "xcodebuild" ? nil
             : kind == .xcodebuild ? 0 : ShimPolicy.xcrunToolIndex(arguments).map { $0 + 1 }
@@ -132,6 +141,10 @@ public struct WrapperRunner {
         }
 
         var finalArguments = toolArguments
+        if tool == "simctl", !profiles.isEmpty, !arguments.contains("--profiles") {
+            let index = kind == .simctl ? 0 : (ShimPolicy.xcrunToolIndex(arguments) ?? 0)
+            finalArguments.insert(contentsOf: profiles, at: index + 1)
+        }
         if let xcodebuildStart, let xcodebuildArguments, ShimPolicy.xcodebuildLoadsProject(xcodebuildArguments) {
             finalArguments = Array(arguments[..<xcodebuildStart])
                 + XcodebuildArguments.withSharedPackageCache(xcodebuildArguments, config: ready)
