@@ -240,3 +240,23 @@ func phaseSixRealImageDetachesForSleepAndReattachesOnWake() throws {
         }
     }
 }
+
+@Test func phaseEightVMsBlockEjectBeforeStoppingTools() throws {
+    for (id,name) in [("docker","com.docker.backend"),("orbstack","OrbStack Helper"),("colima","limactl"),("android-avd","qemu-system-aarch64")] {
+        let c = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+        let uuid = "local:" + c.root
+        try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: c.root, volumeUUID: uuid, components: [id]),
+                                      config: c, fileManager: .default)
+        let info = try PropertyListSerialization.data(fromPropertyList: ["Internal": false, "VolumeUUID": uuid,
+            "MountPoint": c.root, "DeviceNode": "/dev/disk987s1"] as [String: Any], format: .xml, options: 0)
+        let runner = EngineRunner { exe, args in
+            if args.starts(with: ["info","-plist"]) { return ProcessResult(exitCode: 0, stdout: String(decoding: info, as: UTF8.self), stderr: "") }
+            if exe == "/bin/ps" { return ProcessResult(exitCode: 0, stdout: "\(getuid()) 222 /Applications/\(name)", stderr: "") }
+            return nil
+        }
+        let actions = MountActions(runner: runner, state: FakeMountState())
+        let failure = #expect(throws: CommandError.self) { try actions.eject(config: c, dryRun: false) }
+        #expect(failure?.exitCode == 75 && failure?.message.contains(name) == true)
+        #expect(!runner.commands.contains { $0.contains("kill") || $0.contains("diskutil eject") })
+    }
+}

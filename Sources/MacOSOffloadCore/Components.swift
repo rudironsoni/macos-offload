@@ -175,7 +175,7 @@ public enum Components {
         },
         Component(id: "runtime-installers", title: "Runtime installer downloads", tier: .standard,
                    whenUnplugged: "downloads wait for the SSD, installed runtimes stay available") { _ in [] }
-    ]
+    ] + ToolStorage.all.map(\.component)
 
     static func validateVariants(_ ids: [String]) throws {
         if ids.contains("runtime-image") && ids.contains("runtimes") {

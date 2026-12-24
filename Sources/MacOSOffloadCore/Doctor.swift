@@ -63,17 +63,23 @@ public struct Doctor {
     ) -> DoctorReport {
         var checks: [DoctorCheck] = []
 
-        if let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(config) { checks.append(warning) }
-        checks.append(pathExists(config.root, label: "External SSD exists"))
-        checks.append(pathExists(config.xcodeRoot, label: "External Xcode root exists"))
-        checks.append(pathExists(config.derivedData, label: "DerivedData root exists"))
-        checks.append(pathExists(config.packageCache, label: "Package cache root exists"))
-        checks.append(pathExists(config.tmp, label: "External tmp root exists"))
-        checks.append(tmpWritable(config.tmp))
-        checks.append(contentsOf: deviceMountChecks(config: config))
+        let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+        let toolIDs = Set(ToolStorage.all.map(\.id))
+        let onlyTools = saved?.components?.allSatisfy(toolIDs.contains) == true
+        if !onlyTools {
+            if let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(config) { checks.append(warning) }
+            checks.append(pathExists(config.root, label: "External SSD exists"))
+            checks.append(pathExists(config.xcodeRoot, label: "External Xcode root exists"))
+            checks.append(pathExists(config.derivedData, label: "DerivedData root exists"))
+            checks.append(pathExists(config.packageCache, label: "Package cache root exists"))
+            checks.append(pathExists(config.tmp, label: "External tmp root exists"))
+            checks.append(tmpWritable(config.tmp))
+            checks.append(contentsOf: deviceMountChecks(config: config))
+        }
 
+        if !strict { checks += MountActions(runner: runner).toolChecks(config) }
         if strict {
-            checks.append(contentsOf: strictStorageChecks(config: config))
+            if !onlyTools { checks.append(contentsOf: strictStorageChecks(config: config)) }
             checks.append(
                 contentsOf: MountActions(runner: runner, fileManager: fileManager)
                     .mountChecks(config: config, scope: .all, includeLaunchd: true)
@@ -89,7 +95,7 @@ public struct Doctor {
             }
         }
 
-        if validateSimctl {
+        if validateSimctl && !onlyTools {
             let profiles = (try? ManagedMounts.installed(config: config).profileArguments(config)) ?? []
             checks.append(simctlCheck(profiles: profiles, arguments: ["list", "runtimes"], label: "simctl runtimes responds"))
             checks.append(simctlCheck(profiles: profiles, arguments: ["list", "devices", "available"], label: "simctl devices responds"))

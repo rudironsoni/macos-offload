@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import MacOSOffloadCore
 
+private let standardStores = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle"]
 private let classic = ["devices", "derived-data", "archives"]
 private let defaults = ["devices", "derived-data", "archives", "device-support", "previews", "test-devices"]
 
@@ -33,7 +34,7 @@ private let defaults = ["devices", "derived-data", "archives", "device-support",
     for forbidden in ["/Library/Developer/CommandLineTools", "/Library/Developer/CoreSimulator", "/Applications"] {
         #expect(!mounts.contains { $0.mountPoint.hasPrefix(forbidden) })
     }
-    #expect(Components.all.filter { $0.tier == .yolo }.map(\.id) == ["xcode-apps", "runtimes", "runtime-image"])
+    #expect(Components.all.filter { $0.tier == .yolo && !$0.mounts(config: config).isEmpty }.map(\.id) == ["xcode-apps", "runtimes", "runtime-image"])
 }
 
 // MARK: - choosing
@@ -95,7 +96,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
     let actions = try world.install()
 
     #expect(world.attached == defaults)
-    #expect(world.saved()?.components == defaults + ["runtime-installers"])
+    #expect(world.saved()?.components == defaults + ["runtime-installers"] + standardStores)
     #expect(world.saved()?.schemaVersion == 2)
     #expect(world.snapshot()?.mountedIDs == defaults)
     #expect(world.snapshot()?.state == .ready)
@@ -167,7 +168,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
     // More is added only when it is asked for.
     _ = try world.install(ComponentRequest(profile: .standard))
     #expect(world.attached == defaults)
-    #expect(world.saved()?.components == defaults + ["runtime-installers"])
+    #expect(world.saved()?.components == defaults + ["runtime-installers"] + standardStores)
 }
 
 @Test func installNeverRemovesAComponentItOnlySaysHowTo() throws {
@@ -313,7 +314,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
     let healthy = MountStatusReport(checks: [DoctorCheck(.pass, "Mount derived-data is mounted at /x")], components: report.components)
     let lines = MountStatusFormatter.messages(for: healthy)
     #expect(lines.first == "OK Xcode DerivedData is mounted")
-    #expect(lines.contains("NOTE not installed: devices, archives, device-support, previews, test-devices, runtime-installers. To add: macos-offload mounts install --only devices,archives,device-support,previews,test-devices,runtime-installers"))
+    #expect(lines.contains("NOTE not installed: devices, archives, device-support, previews, test-devices, runtime-installers, homebrew, cargo, uv, go, pip, swiftpm, bun, gradle. To add: macos-offload mounts install --only devices,archives,device-support,previews,test-devices,runtime-installers,homebrew,cargo,uv,go,pip,swiftpm,bun,gradle"))
     // Nothing installed at all: no advice about adding.
     let none = MountStatusReport(checks: [], components: report.components?.map {
         ComponentStatus(id: $0.id, title: $0.title, tier: $0.tier, installed: false, whenUnplugged: "", mountPoints: [])
@@ -1572,4 +1573,60 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     #expect(failure?.message.contains("validation failed") == true)
     #expect(variable.value == "/Prior")
     #expect(!FileManager.default.fileExists(atPath: world.config.home + "/.zshrc"))
+}
+
+@Test func phaseEightAdoptsPlainFoldersAndGuardsSelection() throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["pip","go"]))
+    let path = w.config.root + "/Tools/go"
+    #expect(FileManager.default.fileExists(atPath: path))
+    #expect(w.attached.isEmpty)
+    #expect(w.status().checks.contains { $0.label.contains("go storage") && $0.status == .pass })
+    try FileManager.default.moveItem(atPath: path, toPath: path + "-moved")
+    #expect(throws: CommandError.self) { try w.actions.reconcile(config: w.config, dryRun: false) }
+    #expect(!FileManager.default.fileExists(atPath: path))
+    #expect(w.status().checks.contains { $0.label.contains("go storage") && $0.status == .fail })
+    try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: w.config.home)
+    #expect(throws: CommandError.self) { try w.install() }
+    #expect(w.saved()?.components == ["go","pip"])
+}
+
+@Test func phaseEightRejectsLinkedStorageBeforeAddingAnything() throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["archives"]))
+    try FileManager.default.createSymbolicLink(atPath: w.config.root + "/Tools", withDestinationPath: w.config.home)
+    #expect(throws: CommandError.self) { try w.install(ComponentRequest(only: ["go"])) }
+    #expect(w.saved()?.components == ["archives"])
+    #expect(!FileManager.default.fileExists(atPath: w.config.home + "/go"))
+}
+
+@Test func phaseEightToolOnlyDoctorDoesNotRequireXcodeOrReportEmptyVMReady() throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["pip"]))
+    let doctor = Doctor(runner: w.runner)
+    let report = doctor.run(config: w.config, requireShims: false, validateSimctl: false)
+    #expect(report.passed)
+    #expect(!report.checks.contains { $0.label.contains("DerivedData") })
+    _ = try w.install(ComponentRequest(profile: .yolo, only: ["docker"]))
+    #expect(w.status().checks.contains { $0.label == "docker storage" && $0.status != .pass })
+}
+
+@Test func phaseEightLauncherRollbackAndProtectedUserEdits() throws {
+    let w = try ComponentWorld()
+    _ = try w.install(ComponentRequest(only: ["go"]))
+    let path = w.config.home + "/.local/bin/brew"
+    let failure = EngineRunner { exe,_ in
+        if exe == "/usr/bin/plutil" { return ProcessResult(exitCode: 1, stdout: "", stderr: "invalid agent") }
+        return nil
+    }
+    #expect(throws: CommandError.self) {
+        try MountActions(runner: failure, state: w.state).install(config: w.config, toolPath: "/tmp/offload",
+            scope: .user, load: false, dryRun: false, components: ComponentRequest(only:["homebrew"]))
+    }
+    #expect(!FileManager.default.fileExists(atPath: path))
+    #expect(w.saved()?.components == ["go"])
+    _ = try w.install(ComponentRequest(only: ["homebrew"]))
+    try "my own script".write(toFile: path, atomically: true, encoding: .utf8)
+    _ = try w.actions.uninstall(components: ComponentRequest(only: ["homebrew"]), config: w.config, dryRun: false)
+    #expect(try String(contentsOfFile: path, encoding: .utf8) == "my own script")
 }

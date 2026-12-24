@@ -25,6 +25,8 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
     public let components: [String]?
     /// The profile that was asked for last, for display only.
     public let profile: String?
+    /// Explicitly adopted tool directories, relative to the verified root.
+    var toolDirectories: [String: String]?
 
     public static let supportedSchemaVersions = 1...2
 
@@ -34,7 +36,8 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
         volumeUUID: String,
         volumeRelativePath: String? = nil,
         components: [String]? = nil,
-        profile: String? = nil
+        profile: String? = nil,
+        toolDirectories: [String: String]? = nil
     ) {
         self.schemaVersion = schemaVersion ?? (components == nil ? 1 : 2)
         self.rootPath = rootPath
@@ -42,19 +45,21 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
         self.volumeRelativePath = volumeRelativePath
         self.components = components
         self.profile = profile
+        self.toolDirectories = toolDirectories
     }
 
     func with(volumeRelativePath: String?) -> MountConfiguration {
         MountConfiguration(
             rootPath: rootPath, volumeUUID: volumeUUID, volumeRelativePath: volumeRelativePath,
-            components: components, profile: profile
+            components: components, profile: profile, toolDirectories: toolDirectories
         )
     }
 
     func with(components: [String], profile: String?) -> MountConfiguration {
         MountConfiguration(
             rootPath: rootPath, volumeUUID: volumeUUID, volumeRelativePath: volumeRelativePath,
-            components: components, profile: profile ?? self.profile
+            components: components, profile: profile ?? self.profile,
+            toolDirectories: toolDirectories?.filter { components.contains($0.key) }
         )
     }
 }

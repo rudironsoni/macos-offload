@@ -66,3 +66,30 @@ struct ProcessRunnerTests {
         #expect(Date().timeIntervalSince(startedAt) < 2)
     }
 }
+
+@Test func phaseEightConcurrentProbesDrainBothStreams() async throws {
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for index in 0..<12 {
+            group.addTask {
+                let result = try SystemCommandRunner().run("/bin/sh",
+                    arguments: ["-c", "echo \(index); echo diagnostic >&2"], environment: [:], timeoutSeconds: 5)
+                #expect(result.exitCode == 0)
+                #expect(result.stdout == "\(index)\n")
+                #expect(result.stderr == "diagnostic\n")
+            }
+        }
+        try await group.waitForAll()
+    }
+}
+
+@Test func phaseEightProbeCannotInheritAnOpenStoreFile() throws {
+    let dir = try engineTemporaryDirectory()
+    let path = dir + "/writer"
+    let fd = open(path, O_CREAT | O_WRONLY, 0o600)
+    try #require(fd >= 0)
+    defer { close(fd) }
+    // A concurrent probe must never keep another task's open file busy during eject.
+    let result = try SystemCommandRunner().run("/bin/sh",
+        arguments: ["-c", "test ! -e /dev/fd/\(fd)"], environment: [:], timeoutSeconds: 5)
+    #expect(result.exitCode == 0)
+}

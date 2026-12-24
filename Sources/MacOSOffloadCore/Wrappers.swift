@@ -226,7 +226,7 @@ public struct WrapperRunner {
         return ready
     }
 
-    private func exec(_ executable: String, arguments: [String], environment: [String: String]) throws -> Never {
+    func exec(_ executable: String, arguments: [String], environment: [String: String]) throws -> Never {
         var env = ProcessInfo.processInfo.environment
         for (key, value) in environment {
             env[key] = value

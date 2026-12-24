@@ -174,7 +174,9 @@ extension MountActions {
             let table = try state.mounts()
             _ = try verifiedMountedIDs(mounts: mounts)
             try requireIdle(config)
-            var plans: [String] = []
+            var plans = ToolStorage.all.filter { ids.contains($0.id) }.map {
+                "Stop redirecting " + $0.id + " and leave its files on the SSD. Use tools export first to copy them back."
+            }
             var required: Int64 = 64 * 1024 * 1024
             for mount in mounts {
                 try StorageTransfer.checkPath(mount.mountPoint, below: config.home)
@@ -221,6 +223,7 @@ extension MountActions {
                         volumeUUID: saved.volumeUUID, mountedIDs: verified), config: config)
                 }
                 try journal.finish(config)
+                plans += ToolLaunchers(config: given, ids: ids).remove()
             } catch {
                 try failAndUndo(error, journal, config)
             }

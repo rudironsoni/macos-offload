@@ -54,6 +54,8 @@ struct CLI {
             try mounts(arguments: &arguments)
         case "components":
             try components(arguments: &arguments)
+        case "tools":
+            try tools(arguments: &arguments)
         case "xcodes":
             try xcodes(arguments: &arguments)
         case "sim":
@@ -532,6 +534,31 @@ struct CLI {
         }
     }
 
+    private func tools(arguments: inout Arguments) throws {
+        guard let action = arguments.popCommand(), let id = arguments.popCommand() else {
+            throw CommandError("expected tools run ID[,ID] -- COMMAND or tools adopt|import|export ID PATH", exitCode: 64)
+        }
+        let storage = MountActions()
+        if action == "run" || action == "shim" {
+            let rest = arguments.remaining
+            guard let index = rest.firstIndex(of: "--"), index + 1 < rest.count else {
+                throw CommandError("expected -- COMMAND", exitCode: 64)
+            }
+            var options = Arguments(Array(rest[..<index]))
+            let config = try makeConfig(arguments: &options)
+            try options.rejectUnknown()
+            try storage.runTools(id.components(separatedBy: ","), command: Array(rest.dropFirst(index + 1)),
+                                 config: config, shim: action == "shim")
+        }
+        guard ["adopt","import","export"].contains(action), let path = arguments.popCommand(), !path.hasPrefix("-") else {
+            throw CommandError("expected tools adopt|import|export ID PATH", exitCode: 64)
+        }
+        let dryRun = arguments.popFlag("--dry-run")
+        let config = try makeConfig(arguments: &arguments)
+        try arguments.rejectUnknown()
+        print(try storage.transferTool(id, action: action, path: path, config: config, dryRun: dryRun))
+    }
+
     private func xcodes(arguments: inout Arguments) throws {
         let subcommand = arguments.popCommand() ?? "help"
 
@@ -884,6 +911,8 @@ struct CLI {
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
               macos-offload components [--home PATH] [--json]
+              macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+              macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]
               macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
               macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]
               macos-offload xcodes run Xcode.app [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]

@@ -128,6 +128,13 @@ macos-offload components [--home PATH] [--json]</code></pre>
           <code>mounts reserve</code> shows the free space of the external disk. <code>--release</code> deletes the reserve file to get room back on a full disk, and <code>--restore</code> creates it again.
         </p>
 
+        <h2>Tool storage</h2>
+        <pre><code>macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]</code></pre>
+        <p>Use <code>components</code> to list the IDs. Select <code>homebrew</code> or <code>npm</code> to install launchers for brew or npm and npx in <code>~/.local/bin</code>. This directory must precede the tools on PATH. With the disk absent, brew falls back to its normal cache. npm and npx stop. The launchers leave user configuration files alone.</p>
+        <p>For other commands, use <code>tools run</code> to set storage for the child process. For example, <code>macos-offload tools run go -- go env GOCACHE</code> prints the chosen build cache. A missing store blocks the command. Use <code>adopt</code> for an existing directory under the root. Import and export verify copies and preserve originals. Export first if you need a local copy before uninstall.</p>
+        <p>Use each VM product to move its own disks. Stop virtual machines before adopting their directories or ejecting. A managed Docker Desktop or OrbStack launch checks the configured path and disk file. Direct GUI launches bypass these checks.</p>
+
         <h2>xcodes compatibility</h2>
         <pre><code>macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
 macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]

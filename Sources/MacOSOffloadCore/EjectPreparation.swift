@@ -57,6 +57,20 @@ struct EjectPreparation {
         return busy
     }
 
+    func requireStoppedVMs(_ ids: [String]) throws {
+        let vms = Set(ids).intersection(["docker","orbstack","colima","android-avd"])
+        guard !vms.isEmpty else { return }
+        for tool in try processes() {
+            let name = (tool.path as NSString).lastPathComponent.lowercased()
+            let active = (vms.contains("docker") && (name.hasPrefix("com.docker.") || name == "docker desktop"))
+                || (vms.contains("orbstack") && (name.hasPrefix("orbstack") || name == "vmgr" || name == "orbdaemon"))
+                || (vms.contains("colima") && ["limactl","lima","colima","lima-hostagent"].contains(name))
+                || (vms.contains("android-avd") && name == "emulator")
+                || name.hasPrefix("qemu-system-")
+            if active { throw CommandError("stop \(tool.path) (PID \(tool.pid)) before moving or ejecting VM storage", exitCode: 75) }
+        }
+    }
+
     func requireIdleSessions() throws {
         if let tool = try busyComponents().values.sorted().first {
             throw CommandError("wait for \(tool) to finish or close it before ejecting for sleep", exitCode: 75)
@@ -188,6 +202,7 @@ extension MountActions {
             }
             if dryRun { return plans }
             let prep = EjectPreparation(runner: runner, profiles: installed.profileArguments(config))
+            try prep.requireStoppedVMs(saved.components ?? [])
             if sleep { try prep.requireIdleSessions() }
             for mount in sets where fileManager.fileExists(atPath: mount.mountPoint + "/device_set.plist") {
                 try prep.stopSimulators(at: mount.mountPoint)
@@ -219,6 +234,7 @@ extension MountActions {
             }
             try SystemVolumeSyncer().sync(mountPoint: config.root)
             if sleep { try prep.requireIdleSessions() }
+            try prep.requireStoppedVMs(saved.components ?? [])
             try runOrThrow(["/usr/sbin/diskutil", "eject", volume.DeviceNode])
             if sleep { try confirmEjection(volume) }
             var waiting = MountLifecycleSnapshot(state: .waitingForVolume,

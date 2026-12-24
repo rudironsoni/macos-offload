@@ -79,13 +79,18 @@ public struct MountActions {
             try MountOperation.requireClear(config)
             let plan = try componentPlan(request, config: config)
             let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
+            let launchers = ToolLaunchers(config: config, ids: plan.target)
+            var undo: [() throws -> Void] = []
             do {
+                _ = try launchers.install(toolPath, dryRun: true, undo: &undo)
                 return try plan.notes + installWithData(config: config, selection: selection, policy: localData, dryRun: dryRun) {
                     let setup = try beforeCommit()
-                    return try setup + installLaunchd(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
+                    let scripts = try launchers.install(toolPath, dryRun: dryRun, undo: &undo)
+                    return try setup + scripts + installLaunchd(config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
                 }
             } catch {
                 let failure = error
+                for revert in undo.reversed() { try? revert() }
                 do { try rollbackSetup?() }
                 catch { throw CommandError("\(describe(failure)). Settings rollback failed: \(describe(error)). Run xcodes uninstall-profile.") }
                 throw failure
@@ -185,6 +190,8 @@ public struct MountActions {
                 dryRun: true,
                 createImages: createImages
             )
+            let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+            actions += try ToolStorage.prepare(ids, config, saved, create: createImages, dryRun: true)
             if createImages {
                 actions.append(contentsOf: try reserve.ensure(config: config, dryRun: true, fileManager: fileManager))
             }
@@ -230,7 +237,7 @@ public struct MountActions {
                 }
             }
             var reattached: [String] = []
-            var actions = volume.notes
+            var actions = try volume.notes + ToolStorage.prepare(ids, volume.config, saved, create: createImages, dryRun: false)
             let mounts = Components.mounts(ids: ids, config: volume.config)
             actions.append(
                 contentsOf: try reconcileUnlocked(
@@ -515,6 +522,7 @@ public struct MountActions {
                                    exitCode: (firstFailure as? CommandError)?.exitCode ?? 74)
             }
             try journal?.finish(config)
+            if !dryRun { actions += ToolLaunchers(config: given, ids: removed).remove() }
             return actions
         }
         // Under the lock, so that the agent does not mount a folder again while it is removed.
@@ -545,10 +553,11 @@ public struct MountActions {
             }
             var journal = try scope == .system ? nil : beginRemoval(config: config, ids: nil, dryRun: dryRun)
             do {
-                let actions = try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun) { id in
+                var actions = try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun) { id in
                     try journal?.record(id, config: config)
                 }
                 try journal?.finish(config)
+                if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() }
                 return actions
             } catch {
                 guard journal != nil else { throw error }
@@ -722,6 +731,11 @@ public struct MountActions {
         if let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
            saved.components?.contains("runtime-installers") == true, scope != .system {
             checks.append(pathExists(config.runtimeInstallers, label: "Runtime installer directory exists"))
+        }
+        if scope != .system {
+            let tools = toolChecks(config)
+            checks += tools
+            unavailable += tools.filter { $0.status == .fail }.map { String($0.label.prefix { $0 != " " }) }
         }
         for managedMount in mounts {
             checks.append(symlinkCheck(managedMount))

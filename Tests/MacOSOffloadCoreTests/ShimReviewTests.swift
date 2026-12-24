@@ -512,3 +512,216 @@ private func reviewTemporaryDirectory() throws -> String {
     if !enoughSpace { #expect(preview.stderr.contains("insufficient free space")) }
     #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty)
 }
+
+private let standardTools = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle"]
+private let riskyTools = ["npm","pnpm","rustup","uv-python","mise","nvm","android-sdk","android-avd",
+                          "playwright","orbstack","ollama","huggingface","docker","colima","jetbrains"]
+
+@Test func phaseEightCatalogueSelectsToolsWithoutMountingHomeFolders() throws {
+    let common = try Components.select(.none)
+    let all = try Components.select(ComponentRequest(profile: .yolo))
+    #expect(common.filter(standardTools.contains) == standardTools)
+    #expect(common.allSatisfy { !riskyTools.contains($0) })
+    #expect(all.filter(riskyTools.contains) == riskyTools)
+    #expect(Components.mounts(ids: standardTools + riskyTools, config: config).isEmpty)
+}
+
+@Test(arguments: standardTools + riskyTools)
+func phaseEightOfflineNeverStartsChildOrRecreatesStorage(id: String) throws {
+    let tool = try #require(builtTool())
+    let folder = try reviewTemporaryDirectory()
+    let c = StorageConfig(root: folder + "/absent", home: folder + "/Home")
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: c.root, volumeUUID: "lab", components: [id]),
+                                  config: c, fileManager: .default)
+    let marker = folder + "/ran"
+    let output = try run(tool, ["tools","run",id,"--home",c.home,"--root",c.root,"--","/usr/bin/touch",marker])
+    #expect(output.exitCode == 69)
+    #expect(output.stderr.contains(id) && output.stderr.contains("offline"))
+    #expect(!FileManager.default.fileExists(atPath: marker))
+    #expect(!FileManager.default.fileExists(atPath: c.root))
+}
+
+private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
+    let dir = try reviewTemporaryDirectory()
+    let c = StorageConfig(root: dir + "/External Disk", home: dir + "/home")
+    for id in ids {
+        try FileManager.default.createDirectory(atPath: c.root + "/Tools/" + id, withIntermediateDirectories: true)
+    }
+    // Keep repeated CLI installs from allocating 2 GiB per disposable test.
+    try FileManager.default.createDirectory(atPath: c.xcodeRoot, withIntermediateDirectories: true)
+    try Data([0]).write(to: URL(fileURLWithPath: c.spaceReservePath))
+    let uuid = try MountActions().detectVolume(of: c.root).uuid
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: c.root, volumeUUID: uuid, components: ids),
+                                  config: c, fileManager: .default)
+    return (try #require(builtTool()), c)
+}
+
+@Test func phaseEightPerCommandEnvironmentAndExit() throws {
+    let (tool,c) = try selectedTool(["go","uv","pip","mise","rustup","uv-python","android-sdk","android-avd"])
+    let opt = ["--root",c.root,"--home",c.home,"--"]
+    let plan = try run(tool, ["tools","run","go,uv,pip"] + opt + ["/usr/bin/env"])
+    #expect(plan.exitCode == 0)
+    for pair in ["GOCACHE=go/build","GOMODCACHE=go/modules","UV_CACHE_DIR=uv","PIP_CACHE_DIR=pip"] {
+        #expect(plan.stdout.contains(pair.replacingOccurrences(of: "=", with: "=" + c.root + "/Tools/")))
+    }
+    let child = try run(tool, ["tools","run","pip"] + opt + ["/bin/sh","-c","exit 43"])
+    #expect(child.exitCode == 43)
+    let refused = try run(tool, ["tools","run","pip,gradle"] + opt + ["/usr/bin/true"])
+    #expect(refused.exitCode == 78)
+    let runtimes = try run(tool, ["tools","run","rustup,uv-python,mise"] + opt + ["/usr/bin/env"])
+    for value in ["MISE_AUTO_INSTALL=false","RUSTUP_AUTO_INSTALL=0","UV_PYTHON_DOWNLOADS=never"] {
+        #expect(runtimes.stdout.contains(value))
+    }
+    let sdk = try run(tool, ["tools","run","android-sdk,android-avd"] + opt + ["/usr/bin/env"])
+    #expect(sdk.stdout.contains("ANDROID_HOME=" + c.root + "/Tools/android-sdk"))
+    #expect(sdk.stdout.contains("ANDROID_AVD_HOME=" + c.root + "/Tools/android-avd"))
+}
+
+@Test func phaseEightAdoptAndCopyPreserveOriginalAndRejectOverwrites() throws {
+    let (tool,c) = try selectedTool(["gradle","pip"])
+    let opt = ["--root",c.root,"--home",c.home]
+    let existing = c.root + "/existing gradle"
+    let source = c.home + "/source"
+    for dir in [existing,source] {
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try "original".write(toFile: dir + "/marker", atomically: true, encoding: .utf8)
+    }
+    let adopt = ["tools","adopt","gradle",existing] + opt
+    #expect(try run(tool, adopt + ["--dry-run"]).exitCode == 0)
+    #expect(try run(tool, adopt).exitCode == 0)
+    let env = try run(tool, ["tools","run","gradle"] + opt + ["--","/usr/bin/env"])
+    #expect(env.stdout.contains("GRADLE_USER_HOME=" + existing))
+    #expect(try run(tool, ["tools","adopt","gradle",source] + opt).exitCode != 0)
+    let copy = ["tools","import","pip",source] + opt
+    #expect(try run(tool, copy).exitCode == 0)
+    #expect(try run(tool, copy).exitCode != 0)
+    let dest = c.home + "/restored"
+    let export = ["tools","export","pip",dest] + opt
+    #expect(try run(tool, export).exitCode == 0)
+    #expect(try run(tool, export).exitCode != 0)
+    for dir in [source,existing,dest] { #expect(try String(contentsOfFile: dir + "/marker", encoding: .utf8) == "original") }
+}
+
+@Test func phaseEightTransparentLaunchersFollowSelectionAndUnplug() throws {
+    let (tool,c) = try selectedTool(["homebrew","npm"])
+    let opt = ["--root",c.root,"--home",c.home,"--scope","user"]
+    let bin = c.home + "/bin"
+    try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+    let env = ["PATH": c.shimDirectory + ":" + bin + ":/usr/bin:/bin", "HOME":c.home,
+               "HOMEBREW_CACHE":"local","npm_config_cache":"local"]
+    for name in ["brew","npm","npx"] {
+        let path = bin + "/" + name
+        try "#!/bin/sh\nprintf '%s|%s|%s' \"$HOMEBREW_CACHE\" \"$npm_config_cache\" \"$1\"\n".write(toFile: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath: path)
+    }
+    let installed = try run(tool, ["mounts","install"] + opt, environment: env)
+    try #require(installed.exitCode == 0)
+    for name in ["brew","npm","npx"] {
+        let result = try run("/usr/bin/env", [name,"arg with spaces"], environment: env)
+        #expect(result.stdout == (name == "brew" ? c.root + "/Tools/homebrew|local" : "local|" + c.root + "/Tools/npm") + "|arg with spaces")
+    }
+    let moved = c.root + "-offline"
+    try FileManager.default.moveItem(atPath: c.root, toPath: moved)
+    #expect(try run("/usr/bin/env", ["brew","--cache"], environment: env).stdout == "local|local|--cache")
+    #expect(try run("/usr/bin/env", ["npx","serve"], environment: env).exitCode == 69)
+    #expect(!FileManager.default.fileExists(atPath: c.root))
+    try FileManager.default.moveItem(atPath: moved, toPath: c.root)
+    #expect(try run(tool, ["mounts","uninstall","--only","npm"] + opt, environment: env).exitCode == 0)
+    #expect(try run("/usr/bin/env", ["npm","test"], environment: env).stdout == "local|local|test")
+    #expect(try run(tool, ["mounts","uninstall"] + opt, environment: env).exitCode == 0)
+    for name in ["brew","npm","npx"] { #expect(!FileManager.default.fileExists(atPath: c.shimDirectory + "/" + name)) }
+}
+
+@Test func phaseEightRefusesForeignLauncher() throws {
+    let (tool,c) = try selectedTool(["npm"])
+    try FileManager.default.createDirectory(atPath: c.shimDirectory, withIntermediateDirectories: true)
+    let foreign = c.shimDirectory + "/npx"
+    try "owned".write(toFile: foreign, atomically: true, encoding: .utf8)
+    let result = try run(tool, ["mounts","install","--scope","user","--root",c.root,"--home",c.home])
+    #expect(result.exitCode != 0)
+    #expect(try String(contentsOfFile: foreign, encoding: .utf8) == "owned")
+    #expect(!FileManager.default.fileExists(atPath: c.shimDirectory + "/npm"))
+}
+
+@Test func phaseEightRejectsMissingVMDataAndChecksVMSettings() throws {
+    let (tool,c) = try selectedTool(["orbstack","docker"])
+    for (id,file,key,image) in [("orbstack","/.orbstack/vmconfig.json","data_dir","data.img.raw"),
+                                ("docker","/Library/Group Containers/group.com.docker/settings-store.json","diskImageLocation","Docker.raw")] {
+        let path = c.root + "/Tools/" + id
+        let args = ["tools","run",id,"--home",c.home,"--root",c.root,"--","/usr/bin/true"]
+        #expect(try run(tool, args).exitCode == 78)
+        let url = URL(fileURLWithPath: c.home + file)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode([key:path]).write(to: url)
+        #expect(try run(tool, args).exitCode == 78)
+        try "fixture".write(toFile: path + "/" + image, atomically: true, encoding: .utf8)
+        #expect(try run(tool, args).exitCode == 0)
+        try JSONEncoder().encode([key:c.home]).write(to: url)
+        #expect(try run(tool, args).exitCode == 78)
+    }
+}
+
+@Test func phaseEightPNPMAndSwiftPMRespectArguments() throws {
+    let (tool,c) = try selectedTool(["pnpm","swiftpm"])
+    for (id,exe,arg,flag) in [("pnpm","pnpm","store","--store-dir"),("swiftpm","swift","build","--cache-path")] {
+        let bin = c.home + "/" + exe
+        try "#!/bin/sh\nprintf '%s\\n' \"$@\"\n".write(toFile: bin, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath: bin)
+        let args = ["tools","run",id,"--home",c.home,"--root",c.root,"--",bin,arg,"--","tail"]
+        let result = try run(tool, args)
+        #expect(result.stdout.contains(flag + "\n" + c.root + "/Tools/" + id + "\n"))
+        #expect(result.stdout.hasSuffix("--\ntail\n"))
+    }
+}
+
+@Test func phaseEightExternalVariablesAndCacheSubfoldersAreChecked() throws {
+    let mapping = ["bun":"BUN_INSTALL_CACHE_DIR","cargo":"CARGO_HOME","gradle":"GRADLE_USER_HOME",
+                   "nvm":"NVM_DIR","playwright":"PLAYWRIGHT_BROWSERS_PATH","ollama":"OLLAMA_MODELS",
+                   "colima":"COLIMA_HOME","huggingface":"HF_HUB_CACHE","uv-python":"UV_PYTHON_INSTALL_DIR",
+                   "rustup":"RUSTUP_HOME","mise":"MISE_DATA_DIR"]
+    let ids = mapping.keys.sorted()
+    let (tool,c) = try selectedTool(ids + ["go"])
+    let opt = ["--root",c.root,"--home",c.home,"--"]
+    let env = try run(tool, ["tools","run",ids.joined(separator:",")] + opt + ["/usr/bin/env"])
+    for (id,key) in mapping {
+        #expect(env.stdout.contains(key + "=" + c.root + "/Tools/" + id))
+    }
+    try FileManager.default.createSymbolicLink(atPath: c.root + "/Tools/go/build", withDestinationPath: c.home)
+    #expect(try run(tool, ["tools","run","go"] + opt + ["/usr/bin/true"]).exitCode == 78)
+}
+
+@Test func phaseEightBrewConfigOverridesAreDiagnosed() throws {
+    let (tool,c) = try selectedTool(["homebrew"])
+    try FileManager.default.createDirectory(atPath: c.home + "/.homebrew", withIntermediateDirectories: true)
+    let content = "HOMEBREW_CACHE=/elsewhere\n"
+    let file = c.home + "/.homebrew/brew.env"
+    try content.write(toFile: file, atomically: true, encoding: .utf8)
+    let result = try run(tool, ["tools","run","homebrew","--root",c.root,"--home",c.home,"--","/usr/bin/true"],
+                         environment:["XDG_CONFIG_HOME":"","HOMEBREW_XDG_CONFIG_HOME":"","HOME":c.home])
+    #expect(result.stderr.contains("brew.env"))
+    #expect(try String(contentsOfFile: file, encoding: .utf8) == content)
+}
+
+@Test func phaseEightNVMUsesSelectedInstallationWithoutImplicitSwitch() throws {
+    let (tool,c) = try selectedTool(["nvm"])
+    let opt = ["tools","run","nvm","--root",c.root,"--home",c.home,"--","nvm","exec","arg with spaces"]
+    let missing = try run(tool, opt)
+    #expect(missing.exitCode == 78)
+    let script = """
+    [[ "$1" == "--no-use" ]] || exit 29
+    nvm() { printf '%s|%s' "$1" "$2"; }
+    """
+    try script.write(toFile: c.root + "/Tools/nvm/nvm.sh", atomically: true, encoding: .utf8)
+    #expect(try run(tool, opt).stdout == "exec|arg with spaces")
+}
+
+@Test func phaseEightJetBrainsSystemPathsDoNotCollide() throws {
+    let (tool,c) = try selectedTool(["jetbrains"])
+    for name in ["idea","pycharm"] {
+        let path = c.home + "/" + name
+        try "#!/bin/sh\nprintf '%s' \"$1\"\n".write(toFile: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath: path)
+        let result = try run(tool, ["tools","run","jetbrains","--root",c.root,"--home",c.home,"--",path])
+        #expect(result.stdout == "-Didea.system.path=" + c.root + "/Tools/jetbrains/" + name)
+    }
+}

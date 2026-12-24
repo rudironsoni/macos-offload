@@ -77,7 +77,7 @@
         <h2>Components and profiles</h2>
         <p>
           Each managed path is a component: <code>devices</code>, <code>derived-data</code>, <code>archives</code>, <code>device-support</code>, <code>previews</code> and <code>test-devices</code>.
-          The default profile includes six Xcode folders and plain runtime installer downloads. The yolo profile adds Xcode applications and writable simulator runtimes. An explicit <code>--only runtime-image</code> with yolo selects a read-only DMG instead. Disconnecting active images can crash running tools.
+          The default profile includes six Xcode folders, runtime installer downloads and developer tool caches. The yolo profile adds Xcode applications, writable simulator runtimes, npm, pnpm, toolchains, models and VM storage. An explicit <code>--only runtime-image</code> with yolo selects a read-only DMG instead. Disconnecting active images can crash running tools.
           The installed list is saved in <code>mounts.json</code>, and the agent, the status check, the doctor and the shims work on that list only.
           An install from 0.3.3 keeps its three mounts until you ask for more.
         </p>

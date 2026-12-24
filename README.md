@@ -144,7 +144,7 @@ Each managed folder is a component. `macos-offload components` lists them, says 
 | `runtimes` (yolo) | `~/Library/Developer/CoreSimulator/Profiles/Runtimes` |
 | `runtime-image` (explicit yolo choice) | `~/Library/Developer/Offload/RuntimeImage` |
 
-A first `mounts install` selects the six standard mounts and the installer directory. To start with fewer folders, use `--only devices,derived-data` or exclude folders with `--except archives`. The `yolo` profile also allows components that can break running tools when unplugged. An explicit `mounts install --profile yolo` adds any missing standard components, the Xcode image and the writable runtime image. If you already chose the read-only runtime it keeps that variant. A plain repeat install keeps the saved selection. Existing local data still requires a migration choice.
+A first `mounts install` selects the six standard mounts, the installer directory and the default tool stores. To start with fewer folders, use `--only devices,derived-data` or exclude folders with `--except archives`. The `yolo` profile also allows components that can break running tools when unplugged. An explicit `mounts install --profile yolo` adds any missing standard components, the Xcode image, the writable runtime image and YOLO tool stores. If you already chose the read-only runtime it keeps that variant. A plain repeat install keeps the saved selection. Existing local data still requires a migration choice.
 
 The agent, status, flush, doctor and shims read the selection from `mounts.json`. An install from 0.3.3 keeps its three mounts (`devices`, `derived-data`, `archives`). Install or repair upgrades the file to schema version 2, which 0.3.3 refuses to read.
 
@@ -153,6 +153,43 @@ The agent, status, flush, doctor and shims read the selection from `mounts.json`
 - **Remove the whole user install** with `mounts uninstall --scope user --unload`. This removes the agent and saved selection after all the mounts detach. Specify the same root and home you installed with.
 
 If adding components fails, the tool tries to detach the additions and restore the original folders and previous selection. If a mount stays busy, close the tool using it. Follow the recovery instructions when a journal remains.
+
+### Tool storage
+
+Homebrew, npm and npx keep their usual command names. Selecting `homebrew` installs a launcher at `~/.local/bin/brew`. Selecting `npm` installs `npm` and `npx` there. The launcher finds the next executable on PATH and checks the SSD identity on every invocation. It leaves the Homebrew prefix, `brew.env`, `.npmrc` and shell startup files alone.
+
+- Check `command -v brew`, `brew --cache` and `npm config get cache`. Put `~/.local/bin` before the package managers on PATH if needed. Absolute executable paths and applications with a separate PATH bypass the launchers. Homebrew settings files can override the cache location.
+- With the SSD absent, brew warns and uses its normal cache. The npm and npx launchers stop with exit code 69. A running server started through npx may still need files in that cache. Stop it before ejecting.
+- Installation refuses to overwrite an unrelated launcher. Uninstall removes only unchanged launchers. If the offload binary is missing, the launchers pass through to the underlying programs.
+
+Tool stores are ordinary directories under `$MACOS_OFFLOAD_ROOT/Tools/ID`. Select them using the same profile and component flags as mounts. For the other tools, use `tools run` to apply settings to one command and its children. The command stops before starting the child if a selected store is unavailable. Commands launched separately keep their own settings.
+
+| Tier | IDs | Scope |
+| --- | --- | --- |
+| Default | `homebrew`, `uv`, `pip`, `bun`, `go` | Downloads, package caches, Go build and module caches |
+| Default | `cargo`, `gradle` | Cargo home including its registry, Gradle user home |
+| Default | `swiftpm` | Shared SwiftPM cache for build, test, run and package commands |
+| YOLO | `npm`, `pnpm` | npm and npx cache, pnpm store |
+| YOLO | `rustup`, `uv-python`, `mise`, `nvm` | Toolchain homes, with automatic downloads disabled where supported |
+| YOLO | `android-sdk`, `android-avd`, `playwright` | SDK, virtual devices and browser binaries |
+| YOLO | `ollama`, `huggingface` | Models for the Ollama server and Hugging Face caches |
+| YOLO | `orbstack`, `docker`, `colima` | Product-owned virtual disks and Colima home |
+| YOLO | `jetbrains` | IDE system directory per executable name |
+
+```sh
+macos-offload mounts install --profile yolo --only homebrew,npm,go,gradle,android-sdk,android-avd --dry-run
+macos-offload tools run go -- go env GOCACHE GOMODCACHE
+macos-offload tools adopt gradle "$MACOS_OFFLOAD_ROOT/ExistingGradle" --dry-run
+macos-offload tools run gradle,android-sdk,android-avd -- ./gradlew tasks
+macos-offload tools import go /path/to/cache-tree --dry-run
+macos-offload tools export go "$HOME/RecoveredGoCaches" --dry-run
+```
+
+Set `MACOS_OFFLOAD_ROOT` or pass `--root PATH` before the command separator. Apply a previewed install before using its stores. Close the affected tools before transferring data. `tools adopt` records an existing directory under the storage root by relative path. `tools import` copies into a fresh directory, verifies the copy and saves its location. Neither replaces a populated store. `tools export` copies to an unused path whose parent exists. The original stays in place. Export before removing a tool selection if you want a local copy. Restore and uninstall stop redirection and leave these directories on the SSD.
+
+Review whole tool homes before copying. Cargo and Gradle homes may contain credentials, settings and executable scripts. Use only a trusted disk. Keep the same pnpm store for a project, since changing it can cause pnpm to recreate dependencies. Run `tools run nvm -- nvm exec VERSION COMMAND` with an adopted nvm installation. Use `tools run ollama -- ollama serve` for the server. Pass the IDE executable directly for JetBrains and quit existing instances first.
+
+Use the product's storage controls to relocate virtual disks. Stop the product before adopting its existing directory. Docker Desktop and OrbStack require their configured directory and a nonempty `Docker.raw` or `data.img.raw` there before a managed command starts. Colima uses `COLIMA_HOME`. Use the Android device manager to move AVDs with absolute paths. VM stores support adoption only. The eject command checks for running VM processes and asks you to stop them. Launching a GUI directly bypasses the command checks.
 
 ### When the external disk is unplugged
 
