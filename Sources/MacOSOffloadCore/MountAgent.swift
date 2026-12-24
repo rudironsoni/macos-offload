@@ -37,7 +37,7 @@ public struct MountAgent {
 
         let effectiveRoot = EffectiveRootCache()
         let context = MountAgentContext(actions: actions, config: config, effectiveRoot: effectiveRoot, flusher: flusher)
-        let flushTimer = startFlushTimer(config: config, effectiveRoot: effectiveRoot)
+        let flushTimer = startFlushTimer(config: config, effectiveRoot: effectiveRoot, context: context)
         defer { flushTimer?.cancel() }
         let opaque = Unmanaged.passRetained(context).toOpaque()
         defer {
@@ -81,8 +81,8 @@ public struct MountAgent {
 }
 
 extension MountAgent {
-    /// Runs on its own queue so that a slow reconcile never delays a flush.
-    private func startFlushTimer(config: StorageConfig, effectiveRoot: EffectiveRootCache) -> DispatchSourceTimer? {
+    /// Skip a tick when another operation owns the lifecycle lock.
+    func startFlushTimer(config: StorageConfig, effectiveRoot: EffectiveRootCache, context: MountAgentContext) -> DispatchSourceTimer? {
         guard flushInterval > 0 else {
             return nil
         }
@@ -93,13 +93,19 @@ extension MountAgent {
         )
         timer.schedule(deadline: .now() + flushInterval, repeating: flushInterval, leeway: .seconds(1))
         timer.setEventHandler { [flusher, actions] in
+            guard let window = context.awakeWindow() else { return }
             let failure: String?
             do {
-                // Where the volume is mounted is looked up once per reconcile, not on every tick.
-                let current = effectiveRoot.value { actions.effectiveConfig(config) }
-                failure = try flusher.flush(config: current)
-                    .compactMap { outcome in outcome.error.map { "\(outcome.path): \($0)" } }
-                    .first
+                failure = try PowerWindow.$current.withValue(window) {
+                    try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 0) {
+                        let current = effectiveRoot.value { actions.effectiveConfig(config) }
+                        return try flusher.flush(config: current)
+                            .compactMap { outcome in outcome.error.map { "\(outcome.path): \($0)" } }
+                            .first
+                    }
+                }
+            } catch let error as CommandError where error.exitCode == 75 {
+                return
             } catch {
                 failure = (error as? CommandError)?.message ?? error.localizedDescription
             }
@@ -156,13 +162,55 @@ private final class FlushLogState: @unchecked Sendable {
     }
 }
 
+/// Inherit the power transition across synchronous mount, disk and process calls.
+/// A system sync already in progress may return late. No subsequent step may start.
+struct PowerWindow: Sendable {
+    @TaskLocal static var current: PowerWindow?
+    let deadline: ContinuousClock.Instant?
+    let valid: @Sendable () -> Bool
+
+    static func check() throws {
+        guard let current else { return }
+        guard current.valid(), current.deadline.map({ .now < $0 }) ?? true else {
+            throw CommandError("power transition expired or superseded", exitCode: 75)
+        }
+    }
+
+    static func limit(_ timeout: TimeInterval?) throws -> TimeInterval? {
+        try check()
+        guard let deadline = current?.deadline else { return timeout }
+        let remaining = ContinuousClock.now.duration(to: deadline).components
+        return min(timeout ?? .infinity, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18)
+    }
+}
+
+/// A watchdog must be able to acknowledge sleep even if the worker is in a syscall.
+private final class SleepTicket: @unchecked Sendable {
+    let token: Int
+    private let lock = NSLock()
+    private var callback: (@Sendable () -> Void)?
+
+    init(token: Int, callback: @escaping @Sendable () -> Void) {
+        self.token = token
+        self.callback = callback
+    }
+
+    var pending: Bool { lock.withLock { callback != nil } }
+
+    func finish() {
+        let reply = lock.withLock {
+            defer { callback = nil }
+            return callback
+        }
+        reply?()
+    }
+}
+
 final class MountAgentContext: @unchecked Sendable {
-    // The power connection is used only on the main run loop. All lifecycle
-    // transitions and retry state below are confined to the serial queue.
+    // Power and Disk Arbitration events arrive on the main run loop. The lock
+    // invalidates old work immediately, even while the serial queue is busy.
     fileprivate var connection: io_connect_t = 0
     private let lifecycle: AgentLifecycle
-    private let actions: MountActions
-    private let config: StorageConfig
     private let queue = DispatchQueue(label: "io.github.rudironsoni.macos-offload.mount-agent")
     private let logger = Logger(
         subsystem: "io.github.rudironsoni.macos-offload",
@@ -171,32 +219,49 @@ final class MountAgentContext: @unchecked Sendable {
     private let eventLock = NSLock()
     private var eventQueued = false
     private var retryWorkItem: DispatchWorkItem?
-    private var retryDelay: TimeInterval = 1
+    private var generation = 0
+    private var suspended = false
+    private var ticket: SleepTicket?
+    private let sleepLimit: TimeInterval
+    private let settleDelay: TimeInterval
+    private var retryIndex = 0
+    private static let delays: [TimeInterval] = [1, 2, 4, 8, 15, 30]
     private var lastLoggedError: String?
 
     private let effectiveRoot: EffectiveRootCache
 
-    init(actions: MountActions, config: StorageConfig, effectiveRoot: EffectiveRootCache, flusher: MountFlusher) {
+    init(actions: MountActions, config: StorageConfig, effectiveRoot: EffectiveRootCache, flusher: MountFlusher,
+         sleepLimit: TimeInterval = 10, settleDelay: TimeInterval = 0.5) {
         lifecycle = AgentLifecycle(config: config, actions: actions, flusher: flusher)
-        self.actions = actions
-        self.config = config
+        self.sleepLimit = sleepLimit
+        self.settleDelay = settleDelay
         self.effectiveRoot = effectiveRoot
     }
 
+    func awakeWindow() -> PowerWindow? {
+        eventLock.withLock {
+            guard !suspended else { return nil }
+            let epoch = generation
+            return PowerWindow(deadline: nil) { [weak self] in
+                guard let self else { return false }
+                return self.eventLock.withLock { self.generation == epoch && !self.suspended }
+            }
+        }
+    }
+
     func trigger() {
-        // Many Disk Arbitration callbacks can describe one disk. Keep at most
-        // one follow-up queued while a reconcile is running.
-        guard eventLock.withLock({
+        guard let window = awakeWindow(), eventLock.withLock({
             if eventQueued { return false }
             eventQueued = true
             return true
         }) else { return }
         queue.async { [self] in
             eventLock.withLock { eventQueued = false }
-            guard !lifecycle.sleeping else { return }
+            guard window.valid() else { return }
             retryWorkItem?.cancel()
             retryWorkItem = nil
-            reconcile()
+            retryIndex = 0
+            reconcile(window)
         }
     }
 
@@ -204,48 +269,80 @@ final class MountAgentContext: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 30, repeating: 30, leeway: .seconds(2))
         timer.setEventHandler { [weak self] in
-            guard let self, !lifecycle.sleeping, retryWorkItem == nil else { return }
-            do { try lifecycle.poll() }
+            guard let self, let window = awakeWindow(), retryWorkItem == nil else { return }
+            do { try PowerWindow.$current.withValue(window) { try lifecycle.poll() } }
             catch { trigger() }
         }
         timer.resume()
         return timer
     }
 
-    func powerEvent(_ message: UInt32, acknowledge: () -> Void) {
+    func powerEvent(_ message: UInt32, token: Int = 0, acknowledge: @escaping @Sendable () -> Void) {
         // IOMessage.h uses iokit_common_msg macros that Swift cannot import.
         switch message {
         case 0xe0000270: // kIOMessageCanSystemSleep
             acknowledge()
         case 0xe0000280: // kIOMessageSystemWillSleep
-            defer { acknowledge() }
-            let done = DispatchSemaphore(value: 0)
-            let deadline = ContinuousClock.now + .seconds(15)
+            let request = SleepTicket(token: token, callback: acknowledge)
+            let deadline = ContinuousClock.now + .seconds(sleepLimit)
+            eventLock.lock()
+            if ticket?.token == token {
+                eventLock.unlock()
+                return
+            }
+            let old = ticket
+            ticket = request
+            suspended = true
+            generation += 1
+            eventLock.unlock()
+            old?.finish()
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + sleepLimit) {
+                request.finish()
+            }
             queue.async { [self] in
-                defer { done.signal() }
+                defer { request.finish() }
                 retryWorkItem?.cancel()
                 retryWorkItem = nil
                 effectiveRoot.invalidate()
-                do { try lifecycle.sleep(deadline: deadline) }
+                guard request.pending else { return }
+                do { try lifecycle.sleep(deadline: deadline) { request.pending } }
                 catch { logger.error("sleep preparation failed: \(String(describing: error), privacy: .public)") }
             }
-            if done.wait(timeout: .now() + 15) == .timedOut {
-                logger.warning("sleep preparation exceeded 15 seconds")
-            }
         case 0xe0000300: // kIOMessageSystemHasPoweredOn, after drivers have resumed
-            queue.async { [self] in reconcile(waking: true) }
+            eventLock.lock()
+            let old = ticket
+            ticket = nil
+            suspended = true
+            generation += 1
+            let epoch = generation
+            eventLock.unlock()
+            old?.finish()
+            queue.asyncAfter(deadline: .now() + settleDelay) { [self] in
+                guard eventLock.withLock({
+                    guard generation == epoch else { return false }
+                    suspended = false
+                    return true
+                }), let window = awakeWindow() else { return }
+                retryWorkItem?.cancel()
+                retryWorkItem = nil
+                retryIndex = 0
+                reconcile(window, waking: true)
+            }
         default:
             break
         }
     }
 
-    private func reconcile(waking: Bool = false) {
+    private func reconcile(_ window: PowerWindow, waking: Bool = false) {
         // Whatever happens next, the volume may have moved.
         effectiveRoot.invalidate()
         defer { effectiveRoot.invalidate() }
         do {
-            if waking { try lifecycle.wake() } else { try lifecycle.reconcile() }
-            retryDelay = 1
+            try PowerWindow.$current.withValue(window) {
+                try PowerWindow.check()
+                if waking { try lifecycle.wake() } else { try lifecycle.reconcile() }
+            }
+            retryIndex = 0
             if lastLoggedError != nil {
                 logger.info("mount lifecycle recovered")
             }
@@ -256,16 +353,16 @@ final class MountAgentContext: @unchecked Sendable {
                 logger.error("mount reconciliation failed: \(message, privacy: .public)")
                 lastLoggedError = message
             }
-            // Retry only while the volume is there. It may be mounted under another name, so
-            // ask where it is instead of testing the configured path.
-            guard FileManager.default.fileExists(atPath: actions.effectiveConfig(config).root) else {
-                retryDelay = 1
-                return
-            }
-            let delay = retryDelay
-            retryDelay = min(retryDelay * 2, 30)
+            // A locked or late volume may appear without a second event.
+            // After this bounded sequence, Disk Arbitration can restart recovery.
+            guard window.valid(), retryIndex < Self.delays.count,
+                  let failure = error as? CommandError, [69, 75].contains(failure.exitCode) else { return }
+            let delay = Self.delays[retryIndex]
+            retryIndex += 1
             let workItem = DispatchWorkItem { [weak self] in
-                self?.trigger()
+                guard let self, window.valid() else { return }
+                self.retryWorkItem = nil
+                self.reconcile(window)
             }
             retryWorkItem = workItem
             queue.asyncAfter(deadline: .now() + delay, execute: workItem)
@@ -296,7 +393,9 @@ private func mountAgentPowerEvent(
 ) {
     guard let opaque else { return }
     let context = Unmanaged<MountAgentContext>.fromOpaque(opaque).takeUnretainedValue()
-    context.powerEvent(message) {
-        IOAllowPowerChange(context.connection, Int(bitPattern: argument))
+    let token = Int(bitPattern: argument)
+    let connection = context.connection
+    context.powerEvent(message, token: token) {
+        IOAllowPowerChange(connection, token)
     }
 }

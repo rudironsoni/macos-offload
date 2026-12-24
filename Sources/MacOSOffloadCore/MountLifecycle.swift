@@ -59,6 +59,15 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
     }
 }
 
+public struct SleepReport: Codable, Equatable, Sendable {
+    public let volumeUUID: String
+    public let startedAt: Date
+    public internal(set) var components: [String: String] = [:]
+    public internal(set) var summary = "preparation incomplete, detach unconfirmed"
+    public internal(set) var wake: String?
+    public internal(set) var recoveredAt: Date?
+}
+
 public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let state: MountLifecycleState
@@ -67,6 +76,8 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     public let mountedIDs: [String]
     public let lastTransitionAt: Date
     public let lastError: String?
+    public internal(set) var lastSleep: SleepReport?
+    public internal(set) var verifiedEjectionAt: Date?
 
     public init(
         schemaVersion: Int = 1,
@@ -174,6 +185,7 @@ enum MountLifecycleFiles {
         }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            try PowerWindow.check()
             guard errno == EWOULDBLOCK, Date() < deadline else {
                 throw CommandError(
                     "timed out waiting for mount lifecycle lock: \(config.mountLockPath)",
@@ -182,6 +194,7 @@ enum MountLifecycleFiles {
             }
             Thread.sleep(forTimeInterval: 0.05)
         }
+        try PowerWindow.check()
         return try operation()
     }
 

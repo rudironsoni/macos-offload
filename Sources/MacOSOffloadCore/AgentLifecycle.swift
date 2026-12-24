@@ -7,6 +7,7 @@ final class AgentLifecycle {
     private let actions: MountActions
     private let flusher: MountFlusher
     private let logger = Logger(subsystem: "io.github.rudironsoni.macos-offload", category: "mount-agent")
+    private var warnedWrongDisk = false
     private var notified: Set<String> = []
     private var runtimes: [String: Set<String>] = [:]
     private var missing: [String: Set<String>] = [:]
@@ -38,9 +39,17 @@ final class AgentLifecycle {
             do {
                 _ = try actions.reconcileLocked(config: config, dryRun: false, createImages: false, selection: nil)
             } catch {
-                notifyConflicts(mounts)
+                try PowerWindow.check()
+                if actions.describe(error).contains("volume UUID mismatch") {
+                    if !warnedWrongDisk {
+                        warnedWrongDisk = notify("Unexpected disk at the configured path. Connect the original SSD and check mounts status.")
+                    }
+                } else {
+                    notifyConflicts(mounts)
+                }
                 throw error
             }
+            warnedWrongDisk = false
             notified.removeAll()
             guard !sets.isEmpty else { return }
             let current = try actions.resolvedConfig(config)
@@ -91,6 +100,10 @@ final class AgentLifecycle {
         notified.formIntersection(conflicts)
         guard !conflicts.isSubset(of: notified) else { return }
         let message = "Local files in \(conflicts.sorted().joined(separator: ", ")). Reconnect and keep local files in a separate backup.\n" + Self.repairCommand(config)
+        if notify(message) { notified = conflicts }
+    }
+
+    private func notify(_ message: String) -> Bool {
         logger.error("\(message, privacy: .public)")
         // User paths are an argument, never interpolated into AppleScript source.
         let script = """
@@ -102,50 +115,116 @@ final class AgentLifecycle {
             let result = try actions.runner.run("/usr/bin/osascript", arguments: ["-e", script, "--", message],
                                                 environment: [:], timeoutSeconds: 5)
             guard result.succeeded else { throw CommandError(result.stderr) }
-            notified = conflicts
+            return true
         } catch {
             logger.error("notification failed: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 
-    func sleep(deadline: ContinuousClock.Instant = .now + .seconds(15)) throws {
+    func sleep(deadline: ContinuousClock.Instant = .now + .seconds(10),
+               valid: @escaping @Sendable () -> Bool = { true }) throws {
         sleeping = true
         guard .now < deadline else { return }
-        try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 1) {
-            try MountOperation.requireClear(config)
-            guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) else { return }
-            let current = try actions.resolvedConfig(config)
-            let mounts = try ManagedMounts.installed(config: current)
-            let table = try actions.state.mounts()
-            let active = mounts.filter { table.entry(at: $0.mountPoint) != nil }
-            guard !active.isEmpty else { return }
-            _ = try actions.verifiedMountedIDs(mounts: active)
-            guard .now < deadline else { return }
-            let results = try flusher.flush(config: current)
-            for mount in active {
-                guard results.contains(where: { $0.path == mount.mountPoint && $0.error == nil }) else {
-                    throw CommandError("sleep flush failed for \(mount.mountPoint)")
+        let window = PowerWindow(deadline: deadline, valid: valid)
+        try PowerWindow.$current.withValue(window) {
+            try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 1) {
+                try MountOperation.requireClear(config)
+                guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) else { return }
+                let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)
+                var report = SleepReport(volumeUUID: saved.volumeUUID, startedAt: Date())
+                var ids: [String] = []
+                func record(_ error: String? = nil) throws {
+                    var snapshot = MountLifecycleSnapshot(state: .sleeping, rootPath: config.root,
+                        volumeUUID: saved.volumeUUID, mountedIDs: ids, lastError: error)
+                    snapshot.lastSleep = report
+                    try actions.writeLifecycleSnapshot(snapshot: snapshot, config: config)
                 }
-            }
-            guard results.contains(where: { $0.path == current.root && $0.error == nil }) else {
-                throw CommandError("sleep flush failed for \(current.root)")
-            }
-            try actions.writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: .sleeping,
-                rootPath: current.root, volumeUUID: saved.volumeUUID, mountedIDs: active.map(\.id)), config: config)
-            for mount in active {
-                guard .now < deadline else { break }
+                // A restart or stalled system call must leave an explicit incomplete result.
+                try record()
                 do {
-                    if mount.isDeviceSet { try EjectPreparation(runner: actions.runner).requireShutdown(at: mount.mountPoint) }
-                    guard .now < deadline, try actions.state.mounts().nested(under: mount.mountPoint).isEmpty else { continue }
-                    _ = try actions.unmount(managedMount: mount, dryRun: false, unlock: false)
+                    let current = try actions.resolvedConfig(config)
+                    let mounts = try ManagedMounts.installed(config: current)
+                    let table = try actions.state.mounts()
+                    let active = mounts.filter { table.entry(at: $0.mountPoint) != nil }
+                    ids = try actions.verifiedMountedIDs(mounts: active)
+                    var issues: [String] = []
+                    let attached = try actions.state.attachments()
+                    for mount in mounts where !ids.contains(mount.id) {
+                        if !attached.attachments(of: mount.imagePath).isEmpty {
+                            report.components[mount.id] = "unmounted, image still attached"
+                            issues.append("\(mount.id) still attached")
+                        } else {
+                            report.components[mount.id] = "already detached"
+                        }
+                    }
+                    guard !active.isEmpty else {
+                        report.summary = issues.isEmpty ? "no mounted images" : "partial, images still attached"
+                        return try record(issues.isEmpty ? nil : issues.joined(separator: ", "))
+                    }
+                    for id in ids { report.components[id] = "flush unconfirmed" }
+                    try record()
+                    let results = try flusher.flush(config: current)
+                    for mount in active {
+                        guard let result = results.first(where: { $0.path == mount.mountPoint }), result.error == nil else {
+                            throw CommandError("sleep flush failed for \(mount.id)")
+                        }
+                        report.components[mount.id] = "flushed, detach unconfirmed"
+                    }
+                    guard results.contains(where: { $0.path == current.root && $0.error == nil }) else {
+                        throw CommandError("sleep flush failed for \(current.root)")
+                    }
+                    try record()
+                    let prep = EjectPreparation(runner: actions.runner)
+                    let busy = try prep.busyComponents()
+                    for mount in active {
+                        try PowerWindow.check()
+                        do {
+                            if let tool = busy[mount.id] {
+                                throw CommandError("active session \(tool)")
+                            }
+                            if mount.isDeviceSet { try prep.requireShutdown(at: mount.mountPoint) }
+                            guard try actions.state.mounts().nested(under: mount.mountPoint).isEmpty else {
+                                throw CommandError("nested mounts")
+                            }
+                            _ = try actions.unmount(managedMount: mount, dryRun: false, unlock: false)
+                            guard try actions.state.attachments().attachments(of: mount.imagePath).isEmpty else {
+                                throw CommandError("image still attached")
+                            }
+                            ids.removeAll { $0 == mount.id }
+                            report.components[mount.id] = "flushed and detached"
+                        } catch {
+                            let issue = actions.describe(error)
+                            report.components[mount.id] = "flushed, detach unconfirmed (\(issue))"
+                            issues.append("\(mount.id) \(issue)")
+                        }
+                        try record()
+                    }
+                    // Detaching can write more sparsebundle metadata to the SSD.
+                    try PowerWindow.check()
+                    guard try actions.resolvedConfig(config).root == current.root else {
+                        throw CommandError("backing volume moved during sleep preparation")
+                    }
+                    try PowerWindow.check()
+                    if let error = flusher.sync(current.root).error { throw CommandError(error) }
+                    let remaining = try actions.state.mounts()
+                    ids = active.filter { remaining.entry(at: $0.mountPoint) != nil }.map(\.id)
+                    report.summary = issues.isEmpty ? "images detached, backing volume flushed" : "partial, backing volume flushed"
+                    try record(issues.isEmpty ? nil : issues.joined(separator: ", "))
                 } catch {
-                    logger.warning("sleep left \(mount.id, privacy: .public) mounted: \(String(describing: error), privacy: .public)")
+                    // Explicit eject requests sleep after the SSD has disappeared.
+                    // A missing root is expected in that case, never proof by itself.
+                    if let verified = previous?.verifiedEjectionAt, previous?.state == .waitingForVolume,
+                       previous?.volumeUUID == saved.volumeUUID,
+                       actions.describe(error).hasPrefix(MountActions.rootUnavailable) {
+                        report.summary = "SSD ejection verified at \(verified.ISO8601Format())"
+                        return try record()
+                    }
+                    report.summary = "incomplete, " + actions.describe(error)
+                    try? record(report.summary)
+                    throw error
                 }
             }
-            let remaining = try actions.state.mounts()
-            let ids = active.filter { remaining.entry(at: $0.mountPoint) != nil }.map(\.id)
-            try actions.writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: .sleeping,
-                rootPath: current.root, volumeUUID: saved.volumeUUID, mountedIDs: ids), config: config)
         }
     }
 

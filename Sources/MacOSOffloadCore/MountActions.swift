@@ -208,6 +208,7 @@ public struct MountActions {
                 ),
                 config: config
             )
+            var reattached: [String] = []
             var actions = volume.notes
             let mounts = Components.mounts(ids: ids, config: volume.config)
             actions.append(
@@ -216,10 +217,26 @@ public struct MountActions {
                     mounts: mounts,
                     dryRun: false,
                     createImages: createImages,
-                    rollback: rollback
+                    rollback: rollback,
+                    onAttach: { reattached.append($0) }
                 )
             )
             let mountedIDs = try verifiedMountedIDs(mounts: mounts)
+            var recovery = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.lastSleep
+            if var report = recovery, report.recoveredAt == nil, report.volumeUUID == volume.uuid {
+                let table = try state.mounts()
+                for mount in mounts {
+                    try PowerWindow.check()
+                    guard let entry = table.entry(at: mount.mountPoint),
+                          entry.fileSystem.lowercased() == "apfs", !entry.ownersIgnored,
+                          !probe.isDead(mountPoint: mount.mountPoint) else {
+                        throw CommandError("cannot verify APFS mount after wake for \(mount.id)", exitCode: 69)
+                    }
+                }
+                report.wake = "ready, \(reattached.count) reattached, \(mountedIDs.count - reattached.count) existing verified"
+                report.recoveredAt = Date()
+                recovery = report
+            }
             actions += try finish()
             if createImages {
                 // The reserve is a convenience. It must never fail an install whose
@@ -230,17 +247,13 @@ public struct MountActions {
                     actions.append("skipped the free-space reserve: \(describe(error))")
                 }
             }
-            try writeLifecycleSnapshot(
-                snapshot: MountLifecycleSnapshot(
-                    state: .ready,
-                    rootPath: volume.config.root,
-                    volumeUUID: volume.uuid,
-                    mountedIDs: mountedIDs
-                ),
-                config: config
-            )
+            var ready = MountLifecycleSnapshot(state: .ready, rootPath: volume.config.root,
+                                               volumeUUID: volume.uuid, mountedIDs: mountedIDs)
+            ready.lastSleep = recovery
+            try writeLifecycleSnapshot(snapshot: ready, config: config)
             return actions
         } catch {
+            try PowerWindow.check()
             var message = (error as? CommandError)?.message ?? error.localizedDescription
             if let rollback {
                 let result = rollbackAdditions(rollback, config: config)
@@ -626,6 +639,7 @@ public struct MountActions {
                 lifecycle = MountLifecycleSnapshot(state: .failed, rootPath: saved.rootPath, volumeUUID: saved.volumeUUID,
                     mountedIDs: saved.mountedIDs.filter { !unavailable.contains($0) },
                     lastError: "Check the disk and run mounts repair for " + unavailable.joined(separator: ", "))
+                lifecycle?.lastSleep = saved.lastSleep
             }
             return MountStatusReport(checks: checks, lifecycle: lifecycle, components: statuses)
         } catch {
@@ -797,7 +811,8 @@ public struct MountActions {
         mounts: [ManagedMount],
         dryRun: Bool,
         createImages: Bool,
-        rollback: AdditionRollback? = nil
+        rollback: AdditionRollback? = nil,
+        onAttach: (String) -> Void = { _ in }
     ) throws -> [String] {
         var actions: [String] = []
         if createImages {
@@ -808,10 +823,12 @@ public struct MountActions {
             }
         }
         for managedMount in mounts {
+            try PowerWindow.check()
             actions += try mount(
                 managedMount: managedMount,
                 dryRun: dryRun,
-                rollback: rollback
+                rollback: rollback,
+                onAttach: onAttach
             )
         }
         return actions
@@ -1006,7 +1023,32 @@ public struct MountActions {
         snapshot: MountLifecycleSnapshot,
         config: StorageConfig
     ) throws {
-        if let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager),
+        try PowerWindow.check()
+        var snapshot = snapshot
+        let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
+        if snapshot.lastSleep == nil, var report = previous?.lastSleep,
+           snapshot.volumeUUID == nil || snapshot.volumeUUID == report.volumeUUID {
+            if snapshot.state != .sleeping && report.recoveredAt == nil {
+                report.wake = snapshot.state == .ready
+                    ? "ready, verified " + snapshot.mountedIDs.joined(separator: ", ")
+                    : snapshot.state.rawValue
+            }
+            snapshot.lastSleep = report
+        }
+        // Disk Arbitration can report disappearance before the sleep callback.
+        // Carry confirmation only while waiting for the same missing volume.
+        if snapshot.state == .waitingForVolume, snapshot.volumeUUID == nil,
+           let previous, previous.state == .waitingForVolume, let verified = previous.verifiedEjectionAt,
+           let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
+           previous.volumeUUID == saved.volumeUUID {
+            let history = snapshot.lastSleep
+            snapshot = MountLifecycleSnapshot(state: .waitingForVolume, rootPath: previous.rootPath,
+                volumeUUID: saved.volumeUUID, mountedIDs: [], lastError: snapshot.lastError)
+            snapshot.verifiedEjectionAt = verified
+            snapshot.lastSleep = history
+        }
+        if let previous, previous.lastSleep == snapshot.lastSleep,
+           previous.verifiedEjectionAt == snapshot.verifiedEjectionAt,
            previous.state == snapshot.state,
            previous.rootPath == snapshot.rootPath,
            previous.volumeUUID == snapshot.volumeUUID,
@@ -1024,7 +1066,8 @@ public struct MountActions {
     func mount(
         managedMount: ManagedMount,
         dryRun: Bool,
-        rollback: AdditionRollback?
+        rollback: AdditionRollback?,
+        onAttach: (String) -> Void = { _ in }
     ) throws -> [String] {
         try rejectSymlink(managedMount.mountPoint)
 
@@ -1098,6 +1141,7 @@ public struct MountActions {
         actions.append(command.map(\.shellQuoted).joined(separator: " "))
         if !dryRun {
             try runOrThrow(command)
+            onAttach(managedMount.id)
         }
         return actions
     }
@@ -1176,6 +1220,7 @@ public struct MountActions {
             throw CommandError("refusing to detach mountpoint from a different backend: \(managedMount.mountPoint)", exitCode: 78)
         }
 
+        try PowerWindow.check()
         let command = images.ejectCommand(target: managedMount.mountPoint, force: false)
         if !dryRun {
             try runOrThrow(command)
@@ -1434,6 +1479,7 @@ public struct MountActions {
     }
 
     func runOrThrow(_ command: [String]) throws {
+        try PowerWindow.check()
         guard let executable = command.first else {
             throw CommandError("empty command")
         }

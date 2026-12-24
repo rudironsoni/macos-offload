@@ -81,12 +81,14 @@ public struct SystemCommandRunner: CommandRunning {
         environment: [String: String],
         timeoutSeconds: TimeInterval?
     ) throws -> ProcessResult {
+        let timeoutSeconds = try PowerWindow.limit(timeoutSeconds)
         var mergedEnvironment = ProcessInfo.processInfo.environment
         for (key, value) in environment {
             mergedEnvironment[key] = value
         }
 
         let spawned = try Self.spawnLock.withLock {
+            try PowerWindow.check()
             let stdoutPipe = Pipe()
             let stderrPipe = Pipe()
             try markCloseOnExec(stdoutPipe)
@@ -113,7 +115,8 @@ public struct SystemCommandRunner: CommandRunning {
         var timedOut = false
         if let timeoutSeconds {
             let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
-            while waitpid(processID, &status, WNOHANG) == 0, Date() < deadline {
+            while waitpid(processID, &status, WNOHANG) == 0, Date() < deadline,
+                  PowerWindow.current?.valid() != false {
                 Thread.sleep(forTimeInterval: 0.01)
             }
 

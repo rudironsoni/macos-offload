@@ -52,16 +52,18 @@ public struct MountFlusher: Sendable {
                   fileManager.fileExists(atPath: managedMount.imagePath) else {
                 continue
             }
+            try PowerWindow.check()
             outcomes.append(sync(managedMount.mountPoint))
         }
 
         if !outcomes.isEmpty, fileManager.fileExists(atPath: config.root) {
+            try PowerWindow.check()
             outcomes.append(sync(config.root))
         }
         return outcomes
     }
 
-    private func sync(_ path: String) -> FlushOutcome {
+    func sync(_ path: String) -> FlushOutcome {
         do {
             try syncer.sync(mountPoint: path)
             return FlushOutcome(path: path, error: nil)

@@ -2,13 +2,21 @@ import Foundation
 
 public enum MountStatusFormatter {
     public static func messages(for report: MountStatusReport) -> [String] {
+        var history: [String] = []
+        if let sleep = report.lifecycle?.lastSleep {
+            history.append("Last sleep \(sleep.startedAt.ISO8601Format()) - \(sleep.summary)")
+            for (id, result) in sleep.components.sorted(by: { $0.key < $1.key }) {
+                history.append("  \(id) - \(result)")
+            }
+            if let wake = sleep.wake { history.append("Last wake - \(wake)") }
+        }
         if let lifecycle = report.lifecycle, lifecycle.state != .ready {
             let detail = lifecycle.lastError.map { ": \($0)" } ?? ""
-            return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"]
+            return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"] + history
         }
         let problemChecks = report.checks.filter { $0.status != .pass }
         if !problemChecks.isEmpty {
-            return problemChecks.map(\.humanLine)
+            return problemChecks.map(\.humanLine) + history
         }
 
         var messages: [String] = []
@@ -24,7 +32,7 @@ public enum MountStatusFormatter {
         if messages.isEmpty, report.passed {
             messages = ["OK all configured mount checks passed"]
         }
-        return messages + availableMessages(for: report)
+        return messages + history + availableMessages(for: report)
     }
 
     /// One line about what this version could also move, when the install is healthy.

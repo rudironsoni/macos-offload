@@ -276,6 +276,7 @@ struct CLI {
     private func storageOperation(_ name: String, arguments: inout Arguments) throws {
         let dryRun = arguments.popFlag("--dry-run")
         let verbose = arguments.popFlag("--verbose")
+        let sleep = name == "eject" && arguments.popFlag("--sleep")
         let unload = name == "restore" && arguments.popFlag("--unload")
         let only = name == "restore" ? arguments.popOption("--only") : nil
         let request = try ComponentRequest.parse(profile: nil, only: only, except: nil)
@@ -286,7 +287,7 @@ struct CLI {
         switch name {
         case "restore": plan = try actions.restore(config: config, only: request.only, unload: unload, dryRun: dryRun)
         case "recover": plan = try actions.recover(config: config, dryRun: dryRun)
-        default: plan = try actions.eject(config: config, dryRun: dryRun)
+        default: plan = try actions.eject(config: config, dryRun: dryRun, sleep: sleep)
         }
         printActions(plan, verbose: verbose)
     }
@@ -838,8 +839,8 @@ struct CLI {
               macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
               macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
               macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
-              macos-offload eject [--root PATH] [--home PATH] [--dry-run] [--verbose]
-              macos-offload mounts eject [--root PATH] [--home PATH] [--dry-run] [--verbose]
+              macos-offload eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
+              macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
               macos-offload mounts flush [--root PATH] [--home PATH]
@@ -893,7 +894,7 @@ struct CLI {
               macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
               macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
               macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
-              macos-offload mounts eject [--root PATH] [--home PATH] [--dry-run] [--verbose]
+              macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
               macos-offload mounts flush [--root PATH] [--home PATH]
@@ -903,7 +904,8 @@ struct CLI {
             or --backup-only (keep the verified backup without importing it).
             Restore copies mounted data back to empty internal folders. Recover reverses
             an interrupted operation. Eject stops tools and ejects the external disk.
-            The agent flushes before sleep and reconnects on wake. If local files block
+            Add --sleep to request sleep only after confirming ejection. Active builds
+            block this request. The agent checks the SSD again on wake. If local files block
             a mount, review the notified repair command with --dry-run first.
 
             A first install moves every component of the default profile. Later installs keep

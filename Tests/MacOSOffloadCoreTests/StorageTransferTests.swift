@@ -156,9 +156,9 @@ func phaseSixRealImageDetachesForSleepAndReattachesOnWake() throws {
                             dryRun: false, components: ComponentRequest(only: [mount.id]))
     try "survives sleep".write(toFile: marker, atomically: true, encoding: .utf8)
     let context = MountAgentContext(actions: actions, config: config, effectiveRoot: EffectiveRootCache(), flusher: MountFlusher())
-    var acknowledged = false
-    context.powerEvent(0xe0000280) { acknowledged = true }
-    #expect(acknowledged)
+    let acknowledged = DispatchSemaphore(value: 0)
+    context.powerEvent(0xe0000280) { acknowledged.signal() }
+    #expect(acknowledged.wait(timeout: .now() + 12) == .success)
     #expect(try actions.state.attachments().attachments(of: mount.imagePath).isEmpty)
     #expect(try enginePermissions(mount.mountPoint) == 0o555)
     #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.state == .sleeping)
@@ -170,5 +170,73 @@ func phaseSixRealImageDetachesForSleepAndReattachesOnWake() throws {
     }
     #expect(try actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint))
     #expect(try String(contentsOfFile: marker, encoding: .utf8) == "survives sleep")
+    let report = try #require(MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.lastSleep)
+    #expect(report.components[mount.id] == "flushed and detached")
+    #expect(report.wake?.contains("1 reattached") == true)
+
+    // A real open writer should veto a normal detach. The second wake must
+    // verify the surviving attachment and leave the descriptor usable.
+    let writer = try FileHandle(forWritingTo: URL(fileURLWithPath: marker))
+    defer { try? writer.close() }
+    context.powerEvent(0xe0000280, token: 2) { acknowledged.signal() }
+    #expect(acknowledged.wait(timeout: .now() + 12) == .success)
+    #expect(try actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint))
+    #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.lastError?.contains(mount.id) == true)
+    context.powerEvent(0xe0000300) {}
+    let secondDeadline = Date().addingTimeInterval(30)
+    while MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.state != .ready && Date() < secondDeadline {
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.lastSleep?.wake?.contains("1 existing verified") == true)
+    try writer.seekToEnd()
+    try writer.write(contentsOf: Data(" twice".utf8))
+    try writer.close()
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "survives sleep twice")
     _ = try actions.uninstall(config: config, scope: .user, unload: false, dryRun: false)
+}
+
+@Test func phase61SleepRequestRequiresVerifiedEjection() throws {
+    for mode in ["success", "busy", "still-present", "store-present", "inventory-failed", "build", "device", "preview", "sleep-failed"] {
+        let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+        let uuid = "local:" + config.root
+        let saved = MountConfiguration(rootPath: config.root, volumeUUID: uuid, components: ["archives"])
+        try MountLifecycleFiles.write(configuration: saved, config: config, fileManager: .default)
+        let info = try PropertyListSerialization.data(fromPropertyList: ["Internal": false, "VolumeUUID": uuid,
+            "MountPoint": config.root, "DeviceNode": "/dev/disk987s1",
+            "APFSPhysicalStores": [["APFSPhysicalStore": "disk985s2"]]] as [String: Any], format: .xml, options: 0)
+        let devices = mode == "still-present" ? ["disk0", "disk987s1"] : mode == "store-present" ? ["disk0", "disk985", "disk985s2"] : ["disk0"]
+        let inventory = try PropertyListSerialization.data(fromPropertyList: ["AllDisks": devices], format: .xml, options: 0)
+        let runner = EngineRunner { exe, args in
+            if args.starts(with: ["info", "-plist"]) { return ProcessResult(exitCode: 0, stdout: String(decoding: info, as: UTF8.self), stderr: "") }
+            if exe == "/bin/ps", mode == "device" { return ProcessResult(exitCode: 0, stdout: "\(getuid()) 202 /usr/bin/devicectl", stderr: "") }
+            if exe == "/usr/bin/pmset", mode == "sleep-failed" { return ProcessResult(exitCode: 1, stdout: "", stderr: "denied") }
+            if exe == "/bin/ps", mode == "build" { return ProcessResult(exitCode: 0, stdout: "\(getuid()) 201 /usr/bin/xcodebuild", stderr: "") }
+            if args.first == "eject", mode == "busy" { return ProcessResult(exitCode: 1, stdout: "", stderr: "busy") }
+            if args == ["list", "-plist"] { return ProcessResult(exitCode: mode == "inventory-failed" ? 1 : 0, stdout: String(decoding: inventory, as: UTF8.self), stderr: "") }
+            return nil
+        }
+        let actions = MountActions(runner: runner, state: FakeMountState())
+        if mode == "success" || mode == "preview" {
+            let plan = try actions.eject(config: config, dryRun: mode == "preview", sleep: true)
+            #expect(plan.joined().lowercased().contains("sleep"))
+        } else {
+            #expect(throws: CommandError.self) { try actions.eject(config: config, dryRun: false, sleep: true) }
+        }
+        #expect(runner.commands.filter { $0 == "/usr/bin/pmset sleepnow" }.count == (["success", "sleep-failed"].contains(mode) ? 1 : 0))
+        if mode == "success" {
+            #expect(runner.commands.last == "/usr/bin/pmset sleepnow")
+            // macOS now delivers WillSleep. The SSD is already gone.
+            try FileManager.default.moveItem(atPath: config.root, toPath: config.root + ".ejected")
+            let agent = AgentLifecycle(config: config, actions: actions,
+                                       flusher: MountFlusher(state: FakeMountState(), syncer: RecordingSyncer()))
+            #expect(throws: CommandError.self) { try agent.reconcile() } // Disk Arbitration arrives first.
+            try agent.sleep()
+            let snapshot = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)
+            #expect(snapshot?.lastSleep?.summary.contains("ejection verified") == true)
+            #expect(snapshot?.lastError == nil)
+        }
+        if mode == "build" || mode == "preview" {
+            #expect(!runner.commands.contains { $0.contains("eject") || $0.contains("/bin/kill") })
+        }
+    }
 }

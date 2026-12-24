@@ -82,7 +82,9 @@ macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope 
         <pre><code>macos-offload mounts flush --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"</code></pre>
 
         <h2>Sleep and wake</h2>
-        <p>Before sleep the agent flushes mounted images and the backing volume. It tries ordinary detaches for idle images and leaves active simulator sessions alone. The wait for sleep preparation is limited to 15 seconds. After wake the agent verifies the volume identity and remounts the selected images. Sleep does not guarantee that the disk is safe to unplug.</p>
+        <p>The agent allows up to ten seconds for sleep preparation. It flushes managed images and the SSD, tries ordinary detaches for idle images, checks the attachments and flushes the SSD again. Busy images may remain attached. A stalled sync may outlast the deadline. Sleep alone never means the disk is safe to unplug.</p>
+        <p>On completed wake the agent waits half a second, finds the saved volume UUID, checks surviving images and reattaches missing ones. It verifies APFS, ownership, backing images and responsiveness before reporting ready. A delayed volume gets retries after 1, 2, 4, 8, 15 and 30 seconds. Reconnect or unlock the SSD in macOS. Disk events trigger another check. Apps and simulators stay closed if you stopped them.</p>
+        <p>Check <code>mounts status</code> for current readiness and the last sleep and wake. An incomplete result means the agent could not confirm a step before a timeout or interruption. A different disk at the configured path blocks recovery.</p>
         <p>If a runtime disappears and returns, the agent waits for the managed simulator set to become idle and remounts its image. A failed runtime query does not count as a disappearance. The agent checks disk events and polls every 30 seconds.</p>
 
         <h2>Recover from a full external disk</h2>
@@ -158,6 +160,8 @@ macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --unloa
 
         <h2>Eject the disk</h2>
         <p>Save your work. Eject waits for managed simulators to shut down and sends SIGTERM to your tools running from anywhere on this volume. It flushes and detaches the images, then ejects the disk. Leave the disk connected on failure.</p>
+        <p>To request sleep after eject, close Xcode and preview the command below. Remove <code>--dry-run</code> to proceed. Active sessions, builds, tests or device operations can block the request. Sleep is requested only after the external APFS volume and its backing devices have disappeared. If the operation stops, check the disk before retrying. Tools may already have stopped.</p>
+        <pre><code>macos-offload eject --sleep --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>
         <pre><code>macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>
 
         <h2>Back out user mount mode</h2>

@@ -164,7 +164,13 @@ Use `macos-offload eject` before disconnecting. An unplug without eject loses th
 
 ### Sleep, wake and recovery notifications
 
-The running agent flushes the images and backing volume before sleep. It tries to detach idle images without force and leaves busy images and active simulator sessions alone. It waits up to 15 seconds before acknowledging sleep. On wake it checks the saved volume identity and mounts the selected images again. Use `macos-offload eject` before unplugging even if the Mac is about to sleep.
+For ordinary sleep the agent has a ten-second preparation budget. It flushes managed images and the SSD, tries to detach idle images without force, checks that their attachments disappeared and flushes the SSD again. Active sessions and busy images can stay mounted. If a sync stalls, the Mac can sleep before it completes. **Sleep alone never means the SSD is safe to unplug.**
+
+When you intend to disconnect, save your work and close Xcode. Preview with `macos-offload eject --sleep --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run`. Remove `--dry-run` to perform the eject and request sleep. This uses the simulator shutdown and tool termination behavior described above. Detected active Xcode sessions, builds, tests and device operations block the request. The tool requests sleep only after checking that the external APFS volume and backing devices have disappeared. If a step fails, check `mounts status` before retrying. Some tools may already have stopped or the disk may already be ejected.
+
+After macOS signals that wake is complete, the agent waits half a second and looks up the SSD by its saved UUID. It checks surviving mounts, reattaches missing images and verifies the APFS mounts and their backing images before reporting ready. For a delayed SSD it retries after 1, 2, 4, 8, 15 and 30 seconds. Disk events can restart recovery. Reconnect an ejected SSD or unlock an encrypted one in macOS. The agent does not unlock disks or relaunch apps or simulators. A different volume at the same path blocks recovery.
+
+Run `macos-offload mounts status` for current readiness and the last sleep and wake results. An incomplete result means the agent could not confirm a step before the deadline or an interruption. The JSON report includes `lifecycle.lastSleep`.
 
 The agent checks for local files when reconciliation fails and every 30 seconds while a mount is absent. If a folder contains files, the agent leaves them alone and sends a macOS notification with a repair command. Reconnect the SSD, close Xcode and Simulator, shut down simulators and review the plan first.
 

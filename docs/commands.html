@@ -107,11 +107,13 @@ macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all
 macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
 macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
 macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
-macos-offload mounts eject [--root PATH] [--home PATH] [--dry-run] [--verbose]
+macos-offload eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
+macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
 macos-offload mounts flush [--root PATH] [--home PATH]
 macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
 macos-offload components [--home PATH] [--json]</code></pre>
         <p>
+          <code>eject --sleep</code> requests sleep only after verified disk ejection. Use <code>--dry-run</code> to preview it. <code>mounts status</code> includes the last sleep and wake results.
           <code>components</code> lists what can be moved, what is installed, and what happens to each component while the disk is unplugged.
           Install and repair require a choice when local data exists. Use <code>--migrate</code> to copy files into empty images or <code>--backup-only</code> to keep them only in the backup. Both verify and retain the backup. See <a href="operations.html">restore, recovery and eject</a>.
         </p>

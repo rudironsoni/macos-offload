@@ -1047,19 +1047,20 @@ private extension ComponentWorld {
     let syncer = RecordingSyncer()
     let context = MountAgentContext(actions: world.actions, config: world.config, effectiveRoot: EffectiveRootCache(),
                                     flusher: MountFlusher(state: world.state, syncer: syncer))
-    var acknowledgements = 0
-    context.powerEvent(0xe0000270) { acknowledgements += 1 }
-    #expect(acknowledgements == 1 && syncer.synced.isEmpty)
-    context.powerEvent(0xe0000280) { acknowledgements += 1 }
-    #expect(acknowledgements == 2 && !syncer.synced.isEmpty)
+    let acknowledgements = LockedBox(0)
+    context.powerEvent(0xe0000270) { acknowledgements.update { $0 += 1 } }
+    #expect(acknowledgements.value == 1 && syncer.synced.isEmpty)
+    context.powerEvent(0xe0000280) { acknowledgements.update { $0 += 1 } }
+    #expect(phase61Wait { acknowledgements.value == 2 })
+    #expect(!syncer.synced.isEmpty)
     #expect(world.attached.isEmpty)
-    context.powerEvent(0xe0000320) { acknowledgements += 1 }
+    context.powerEvent(0xe0000320) { acknowledgements.update { $0 += 1 } }
     #expect(world.attached.isEmpty)
-    context.powerEvent(0xe0000300) { acknowledgements += 1 }
+    context.powerEvent(0xe0000300) { acknowledgements.update { $0 += 1 } }
     let deadline = Date().addingTimeInterval(2)
     while world.attached.isEmpty && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
     #expect(world.attached == ["archives"])
-    #expect(acknowledgements == 2)
+    #expect(acknowledgements.value == 2)
 }
 
 @Test func phaseSixDetectsLocalFilesWrittenAfterDisconnectionWithoutDiskEvents() throws {
@@ -1164,4 +1165,285 @@ private extension ComponentWorld {
     #expect(!report.passed)
     #expect(report.lifecycle?.state == .failed)
     #expect(report.lifecycle?.mountedIDs.isEmpty == true)
+}
+
+@Test func phase61SleepFlushesBackingStoreAfterDetachAndReportsBusyImage() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    world.failEject = ["previews"]
+    let syncer = RecordingSyncer()
+    let agent = world.lifecycle(syncer: syncer)
+    try agent.sleep()
+    #expect(syncer.synced.filter { $0 == world.config.root }.count == 2)
+    #expect(world.snapshot()?.lastError?.contains("previews") == true)
+    #expect(world.attached == ["previews"])
+    try agent.wake()
+    #expect(world.snapshot()?.state == .ready)
+    #expect(MountStatusFormatter.messages(for: world.status()).joined().contains("Last sleep"))
+}
+
+@Test func phase61BuildInProgressProtectsBuildOutputsDuringAutomaticSleep() throws {
+    let world = try ComponentWorld { exe, _ in
+        exe == "/bin/ps" ? ProcessResult(exitCode: 0, stdout: "\(getuid()) 222 /usr/bin/xcodebuild\n", stderr: "") : nil
+    }
+    _ = try world.install(ComponentRequest(only: ["archives", "derived-data", "device-support"]))
+    try world.lifecycle().sleep()
+    #expect(Set(world.attached) == ["archives", "derived-data"])
+    #expect(world.snapshot()?.lastError?.contains("xcodebuild") == true)
+    #expect(!world.runner.commands.contains { $0.contains("/bin/kill") })
+}
+
+@Test func phase61AgentRestartRechecksActualMountsAfterPartialSleep() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    world.failEject = ["archives"]
+    try world.lifecycle().sleep()
+    try world.lifecycle().reconcile()
+    #expect(world.snapshot()?.state == .ready)
+    #expect(world.attached == ["archives", "previews"])
+    #expect(MountStatusFormatter.messages(for: world.status()).joined().contains("Last wake"))
+}
+
+private func phase61Context(_ world: ComponentWorld, timeout: TimeInterval = 1,
+                            syncer: any VolumeSyncing = RecordingSyncer()) -> MountAgentContext {
+    MountAgentContext(actions: world.actions, config: world.config, effectiveRoot: EffectiveRootCache(),
+                      flusher: MountFlusher(state: world.state, syncer: syncer), sleepLimit: timeout, settleDelay: 0.1)
+}
+
+private func phase61Wait(_ condition: () -> Bool) -> Bool {
+    let end = Date().addingTimeInterval(4)
+    while !condition() && Date() < end { Thread.sleep(forTimeInterval: 0.02) }
+    return condition()
+}
+
+@Test func phase61TimeoutAcknowledgesOnceAndLateFlushCannotDetachOnWake() throws {
+    struct Blocked: VolumeSyncing {
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        func sync(mountPoint: String) throws {
+            started.signal()
+            _ = resume.wait(timeout: .now() + 2)
+        }
+    }
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let blocked = Blocked()
+    let context = phase61Context(world, timeout: 0.3, syncer: blocked)
+    let count = LockedBox(0)
+    context.powerEvent(0xe0000280, token: 42) { count.update { $0 += 1 } }
+    #expect(blocked.started.wait(timeout: .now() + 1) == .success)
+    #expect(count.value == 0)
+    context.powerEvent(0xe0000280, token: 42) { count.update { $0 += 1 } }
+    #expect(phase61Wait { count.value == 1 })
+    context.powerEvent(0xe0000300) {}
+    blocked.resume.signal()
+    #expect(phase61Wait { world.snapshot()?.state == .ready })
+    #expect(count.value == 1)
+    #expect(!world.runner.commands.contains { $0.contains("eject") })
+}
+
+@Test func phase61MaintenanceAndRapidResleepCancelRemountUntilFullWake() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let context = phase61Context(world)
+    let count = LockedBox(0)
+    context.powerEvent(0xe0000280, token: 7) { count.update { $0 += 1 } }
+    #expect(phase61Wait { count.value == 1 })
+    context.powerEvent(0xe0000320) {}
+    context.trigger()
+    Thread.sleep(forTimeInterval: 0.2)
+    #expect(world.attached.isEmpty)
+    context.powerEvent(0xe0000300) {}
+    context.powerEvent(0xe0000280, token: 8) { count.update { $0 += 1 } }
+    #expect(phase61Wait { count.value == 2 })
+    Thread.sleep(forTimeInterval: 0.2)
+    #expect(world.attached.isEmpty)
+    context.powerEvent(0xe0000300) {}
+    #expect(phase61Wait { world.attached == ["archives"] })
+}
+
+@Test func phase61LateDriveRecoversWithoutAnotherDiskEvent() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let context = phase61Context(world)
+    let done = DispatchSemaphore(value: 0)
+    context.powerEvent(0xe0000280) { done.signal() }
+    #expect(done.wait(timeout: .now() + 2) == .success)
+    let offline = world.config.root + ".offline"
+    try FileManager.default.moveItem(atPath: world.config.root, toPath: offline)
+    context.powerEvent(0xe0000300) {}
+    #expect(phase61Wait { world.snapshot()?.state == .waitingForVolume })
+    try FileManager.default.moveItem(atPath: offline, toPath: world.config.root)
+    #expect(phase61Wait { world.snapshot()?.state == .ready })
+    #expect(world.attached == ["archives"])
+}
+
+@Test func phase61SleepReportsAttachmentsOutsideTheMountTable() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    let archive = try #require(Components.mounts(ids: ["archives"], config: world.config).first)
+    struct Lingering: MountStateReading {
+        let state: LiveState
+        let image: String
+        func mounts() throws -> [MountEntry] { try state.mounts() }
+        func attachments() throws -> [DiskImageAttachment] {
+            var results = try state.attachments()
+            if results.attachments(of: image).isEmpty {
+                results.append(DiskImageAttachment(imagePath: image, devices: ["/dev/disk822"], mountPoints: []))
+            }
+            return results
+        }
+    }
+    let state = Lingering(state: world.state, image: archive.imagePath)
+    let agent = AgentLifecycle(config: world.config, actions: MountActions(runner: world.runner, state: state),
+                               flusher: MountFlusher(state: state, syncer: RecordingSyncer()))
+    try agent.sleep()
+    #expect(world.attached.isEmpty)
+    #expect(world.snapshot()?.lastError?.contains("still attached") == true)
+    try agent.sleep()
+    #expect(world.snapshot()?.lastError?.contains("still attached") == true)
+}
+
+@Test func phase61ActiveDeviceAndPreviewSessionsArePreserved() throws {
+    let world = try ComponentWorld { exe, _ in
+        guard exe == "/bin/ps" else { return nil }
+        return ProcessResult(exitCode: 0, stdout: "\(getuid()) 31 /usr/bin/devicectl\n\(getuid()) 32 /bin/XCPreviewAgent", stderr: "")
+    }
+    _ = try world.install(ComponentRequest(only: ["previews", "device-support", "archives"]))
+    try world.lifecycle().sleep()
+    #expect(Set(world.attached) == ["previews", "device-support"])
+}
+
+@Test func phase61WrongDiskOnWakeIsReportedOnceAndDoesNotTriggerAttach() throws {
+    let wrong = LockedBox(false)
+    let world = try ComponentWorld { exe, args in
+        guard wrong.value, exe == "/usr/sbin/diskutil", args.first == "info" else { return nil }
+        return ProcessResult(exitCode: 0, stdout: "   Volume UUID: 99B67790-5353-455E-9B72-2F6A2B0DC4C8\n", stderr: "")
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let agent = world.lifecycle()
+    try agent.sleep()
+    wrong.update { $0 = true }
+    #expect(throws: CommandError.self) { try agent.wake() }
+    #expect(throws: CommandError.self) { try agent.reconcile() }
+    #expect(world.snapshot()?.state == .blockedWrongVolume)
+    #expect(world.attached.isEmpty)
+    #expect(world.runner.commands.filter { $0.hasPrefix("/usr/bin/osascript") }.count == 1)
+    wrong.update { $0 = false }
+    try agent.reconcile()
+    #expect(world.snapshot()?.lastSleep?.wake?.contains("reattached") == true)
+}
+
+@Test func phase61CancelledWindowInterruptsAnInFlightCommand() throws {
+    // Cancel only once the child is running, independently of queue load.
+    let marker = try engineTemporaryDirectory() + "/child-started"
+    let window = PowerWindow(deadline: nil, valid: { !FileManager.default.fileExists(atPath: marker) })
+    let result = try PowerWindow.$current.withValue(window) {
+        try SystemCommandRunner().run("/bin/sh", arguments: ["-c", #": > "$1"; exec /bin/sleep 5"#, "test", marker])
+    }
+    #expect(FileManager.default.fileExists(atPath: marker))
+    #expect(result.exitCode == 124)
+}
+
+@Test func phase61WakeCannotPublishReadyForAnUnresponsiveNewMount() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    try world.lifecycle().sleep()
+    let actions = MountActions(runner: world.runner, state: world.state,
+                               probe: StaticMountProbe(dead: [world.config.mountArchivesMount]))
+    let agent = AgentLifecycle(config: world.config, actions: actions,
+                               flusher: MountFlusher(state: world.state, syncer: RecordingSyncer()))
+    #expect(throws: CommandError.self) { try agent.wake() }
+    #expect(world.snapshot()?.state != .ready)
+}
+
+@Test func phase61WakeDuringFlushAcknowledgesAndWaitsForOutstandingIO() throws {
+    struct Paused: VolumeSyncing {
+        let start = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        func sync(mountPoint: String) throws {
+            start.signal()
+            _ = release.wait(timeout: .now() + 2)
+        }
+    }
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let pause = Paused()
+    let context = phase61Context(world, timeout: 2, syncer: pause)
+    let count = LockedBox(0)
+    context.powerEvent(0xe0000280) { count.update { $0 += 1 } }
+    #expect(pause.start.wait(timeout: .now() + 1) == .success)
+    context.powerEvent(0xe0000300) {}
+    #expect(count.value == 1)
+    pause.release.signal()
+    #expect(phase61Wait { world.snapshot()?.state == .ready })
+    #expect(world.snapshot()?.lastSleep?.summary.contains("incomplete") == true)
+    #expect(count.value == 1)
+    #expect(!world.runner.commands.contains { $0.contains("eject") })
+}
+
+@Test func phase61LockedVolumeWaitsForUnlockWithoutTouchingLocalFolders() throws {
+    let locked = LockedBox(false)
+    let id = "32A3BB57-4D47-4183-9C57-BA6A03348F08"
+    let world = try ComponentWorld { exe, args in
+        guard exe == "/usr/sbin/diskutil", args.first == "info" else { return nil }
+        if args.last == id && locked.value {
+            return ProcessResult(exitCode: 0, stdout: "   Volume UUID: \(id)\n   Locked: Yes\n   Mounted: No\n", stderr: "")
+        }
+        return ProcessResult(exitCode: 0, stdout: "   Volume UUID: \(id)\n", stderr: "")
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let agent = world.lifecycle()
+    try agent.sleep()
+    let path = world.config.mountArchivesMount
+    // Model an SSD mounted at the fixture root. A temporary folder on the
+    // startup volume otherwise lacks a /Volumes-relative path.
+    let saved = try #require(world.saved())
+    try MountLifecycleFiles.write(configuration: saved.with(volumeRelativePath: ""),
+                                  config: world.config, fileManager: .default)
+    let offline = world.config.root + ".locked"
+    locked.update { $0 = true }
+    try FileManager.default.moveItem(atPath: world.config.root, toPath: offline)
+    #expect(throws: CommandError.self) { try agent.wake() }
+    #expect(world.snapshot()?.state == .waitingForVolume)
+    #expect(world.snapshot()?.lastSleep?.wake == "waitingForVolume")
+    #expect(world.attached.isEmpty)
+    #expect(try enginePermissions(path) == 0o555)
+    #expect(!world.runner.commands.contains { $0.lowercased().contains("unlockvolume") })
+    #expect(world.runner.commands.contains { $0.hasSuffix("info \(id)") })
+    locked.update { $0 = false }
+    try FileManager.default.moveItem(atPath: offline, toPath: world.config.root)
+    try agent.reconcile()
+    #expect(world.snapshot()?.state == .ready)
+}
+
+@Test func phase61PeriodicFlushYieldsToSleepBeforeAnotherSyncOrDetach() throws {
+    struct Paused: VolumeSyncing {
+        let start = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let calls = LockedBox([String]())
+        func sync(mountPoint: String) throws {
+            calls.update { $0.append(mountPoint) }
+            start.signal()
+            _ = release.wait(timeout: .now() + 2)
+        }
+    }
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let pause = Paused()
+    let cache = EffectiveRootCache()
+    let context = phase61Context(world, timeout: 2)
+    let agent = MountAgent(actions: world.actions, flusher: MountFlusher(state: world.state, syncer: pause),
+                           flushInterval: 0.02)
+    let timer = try #require(agent.startFlushTimer(config: world.config, effectiveRoot: cache, context: context))
+    defer { timer.cancel() }
+    #expect(pause.start.wait(timeout: .now() + 2) == .success)
+    let done = DispatchSemaphore(value: 0)
+    context.powerEvent(0xe0000280) { done.signal() }
+    #expect(done.wait(timeout: .now() + 0.1) == .timedOut)
+    #expect(world.attached == ["archives"])
+    pause.release.signal()
+    #expect(done.wait(timeout: .now() + 2) == .success)
+    #expect(pause.calls.value == [world.config.mountArchivesMount])
+    #expect(world.attached.isEmpty)
 }

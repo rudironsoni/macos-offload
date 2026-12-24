@@ -447,3 +447,15 @@ private func reviewTemporaryDirectory() throws -> String {
     }
     #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty)
 }
+
+@Test func phase61SleepFlagIsExclusiveToEjectAndRequiresAnInstallation() throws {
+    let tool = try #require(builtTool())
+    let folder = try reviewTemporaryDirectory()
+    let paths = ["--root", folder, "--home", folder + "/home", "--dry-run", "--sleep"]
+    for command in [["eject"], ["mounts", "eject"]] {
+        let result = try run(tool, command + paths)
+        #expect(result.exitCode == 78)
+    }
+    #expect(try run(tool, ["mounts", "restore"] + paths).exitCode == 64)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty)
+}

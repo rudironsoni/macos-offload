@@ -29,6 +29,36 @@ struct EjectPreparation {
         }
     }
 
+    /// Process names identify sessions that can close and reopen files between
+    /// operations. The ordinary (non-forced) eject still checks for other users.
+    func busyComponents() throws -> [String: String] {
+        var busy: [String: String] = [:]
+        for tool in try processes() where tool.uid == getuid() {
+            let ids: [String]
+            switch (tool.path as NSString).lastPathComponent {
+            case "xcodebuild", "swift-build", "swift-frontend":
+                ids = ["archives", "derived-data", "previews", "test-devices"]
+            case "swift-test", "xctest":
+                ids = ["derived-data", "test-devices", "devices"]
+            case "devicectl", "ios-deploy":
+                ids = ["device-support"]
+            case "XCPreviewAgent", "XCPreviewAgentRunner":
+                ids = ["previews"]
+            case "Xcode":
+                ids = ["derived-data", "archives", "previews", "device-support"]
+            default: continue
+            }
+            for id in ids { busy[id] = "\(tool.path) (PID \(tool.pid))" }
+        }
+        return busy
+    }
+
+    func requireIdleSessions() throws {
+        if let tool = try busyComponents().values.sorted().first {
+            throw CommandError("wait for \(tool) to finish or close it before ejecting for sleep", exitCode: 75)
+        }
+    }
+
     func stopTools(in root: String) throws {
         func tools() throws -> [Tool] {
             try processes().filter {
@@ -84,6 +114,25 @@ extension MountActions {
         let VolumeUUID: String
         let MountPoint: String
         let DeviceNode: String
+        struct Store: Decodable { let APFSPhysicalStore: String }
+        let APFSPhysicalStores: [Store]?
+
+        func devicesToConfirm() throws -> Set<String> {
+            guard let stores = APFSPhysicalStores, !stores.isEmpty else {
+                throw CommandError("cannot identify the APFS backing store for \(DeviceNode)", exitCode: 78)
+            }
+            var devices: Set<String> = [String(DeviceNode.dropFirst("/dev/".count))]
+            for store in stores {
+                let id = store.APFSPhysicalStore
+                let number = id.dropFirst(4).prefix(while: \.isNumber)
+                guard id.hasPrefix("disk"), !number.isEmpty else {
+                    throw CommandError("invalid APFS backing store \(id)", exitCode: 78)
+                }
+                devices.insert(id)
+                devices.insert("disk" + number)
+            }
+            return devices
+        }
     }
 
     private func ejectTarget(_ config: StorageConfig, saved: MountConfiguration) throws -> ExternalVolume {
@@ -99,7 +148,21 @@ extension MountActions {
         return volume
     }
 
-    public func eject(config given: StorageConfig, dryRun: Bool) throws -> [String] {
+    private func confirmEjection(_ volume: ExternalVolume) throws {
+        struct Inventory: Decodable { let AllDisks: [String] }
+        let result = try runner.run("/usr/sbin/diskutil", arguments: ["list", "-plist"],
+                                    environment: [:], timeoutSeconds: 10)
+        guard result.succeeded,
+              let disks = try? PropertyListDecoder().decode(Inventory.self, from: Data(result.stdout.utf8)).AllDisks,
+              !disks.isEmpty, try volume.devicesToConfirm().isDisjoint(with: disks),
+              try !state.mounts().contains(where: {
+                  $0.device == volume.DeviceNode || PathMatching.same($0.mountPoint, volume.MountPoint)
+              }) else {
+            throw CommandError("cannot confirm ejection of \(volume.DeviceNode), sleep was not requested", exitCode: 75)
+        }
+    }
+
+    public func eject(config given: StorageConfig, dryRun: Bool, sleep: Bool = false) throws -> [String] {
         func work() throws -> [String] {
             try MountOperation.requireClear(given)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
@@ -114,11 +177,18 @@ extension MountActions {
             let sets = mounts.filter { ["devices", "test-devices"].contains($0.id) }
             var plans = sets.map { "Shut down simulators in \($0.mountPoint) and wait for shutdown" }
             plans += ["Stop tools running from \(volume.MountPoint)", "Flush and detach managed images", "Eject \(volume.DeviceNode)"]
+            if sleep {
+                _ = try volume.devicesToConfirm()
+                plans.insert("Check for active Xcode sessions, builds and tests", at: 0)
+                plans.append("Confirm ejection and request system sleep")
+            }
             if dryRun { return plans }
             let prep = EjectPreparation(runner: runner)
+            if sleep { try prep.requireIdleSessions() }
             for mount in sets where fileManager.fileExists(atPath: mount.mountPoint + "/device_set.plist") {
                 try prep.stopSimulators(at: mount.mountPoint)
             }
+            if sleep { try prep.requireIdleSessions() }
             try prep.stopTools(in: volume.MountPoint)
             let current = try state.mounts()
             guard mounts.allSatisfy({ current.nested(under: $0.mountPoint).isEmpty }) else {
@@ -130,16 +200,32 @@ extension MountActions {
                 _ = try unmount(managedMount: mount, dryRun: false, unlock: false)
             }
             let remaining = try state.attachments()
+            let target = try ejectTarget(config, saved: saved)
             guard installed.allSatisfy({ remaining.attachments(of: $0.imagePath).isEmpty }),
-                  try ejectTarget(config, saved: saved).DeviceNode == volume.DeviceNode else {
+                  target.DeviceNode == volume.DeviceNode,
+                  try !sleep || target.devicesToConfirm() == volume.devicesToConfirm() else {
                 throw CommandError("volume changed or image still attached", exitCode: 75)
             }
             try SystemVolumeSyncer().sync(mountPoint: config.root)
+            if sleep { try prep.requireIdleSessions() }
             try runOrThrow(["/usr/sbin/diskutil", "eject", volume.DeviceNode])
-            try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: .waitingForVolume,
-                rootPath: config.root, volumeUUID: saved.volumeUUID, mountedIDs: []), config: config)
+            if sleep { try confirmEjection(volume) }
+            var waiting = MountLifecycleSnapshot(state: .waitingForVolume,
+                rootPath: config.root, volumeUUID: saved.volumeUUID, mountedIDs: [])
+            if sleep { waiting.verifiedEjectionAt = Date() }
+            try writeLifecycleSnapshot(snapshot: waiting, config: config)
             return plans
         }
-        return try dryRun ? work() : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
+        if dryRun { return try work() }
+        let plan = try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
+        // Release the lifecycle lock before macOS calls back into the agent.
+        if sleep {
+            do {
+                try runOrThrow(["/usr/bin/pmset", "sleepnow"])
+            } catch {
+                throw CommandError("disk ejected, but the sleep request failed: \(describe(error))", exitCode: 69)
+            }
+        }
+        return plan
     }
 }
