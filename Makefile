@@ -115,9 +115,7 @@ smoke-cli:
 	fi; \
 	tmp_parent="$${TMPDIR:-/tmp}"; \
 	tmp_parent="$${tmp_parent%/}"; \
-	tmp="$$tmp_parent/macos-offload-cli-smoke.$$"; \
-	rm -rf "$$tmp"; \
-	mkdir -p "$$tmp"; \
+	tmp="$$(mktemp -d "$$tmp_parent/macos-offload-cli-smoke.XXXXXX")"; \
 	trap 'rm -rf "$$tmp"' EXIT INT TERM; \
 	require_output() { \
 	  description="$$1"; \
@@ -227,9 +225,7 @@ check-release-artifact:
 	  echo "unexpected archive name: $$archive_name, expected $$expected" >&2; \
 	  exit 1; \
 	fi; \
-	tmp="$${TMPDIR:-/tmp}/macos-offload-release-smoke.$$"; \
-	rm -rf "$$tmp"; \
-	mkdir -p "$$tmp"; \
+	tmp="$$(mktemp -d "$${TMPDIR:-/tmp}/macos-offload-release-smoke.XXXXXX")"; \
 	trap 'rm -rf "$$tmp"' EXIT INT TERM; \
 	cp "$$archive" "$$checksum" "$$tmp/"; \
 	( \

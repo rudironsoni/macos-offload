@@ -12,8 +12,11 @@
 - Update shims and launchers after a storage root change. Run the real tools when shims outlive an uninstall and the disk is absent.
 - Skip sockets and pipes in copies and list them. Remove the time limit from compaction.
 - Ignore the mount agent of another home during install, uninstall and verification.
+- Never eject a reconnected SSD that got the disk number of an image left behind by its unplug.
 - Keep retrying a failed image attach while the SSD is connected.
 - Let `xcodes` ask for input and receive Ctrl-C. Remove failed Xcode and runtime copies, or name what could not be removed.
+- Warn when `xcodes` would download through the internal disk because aria2 is missing, and stop when that disk is too full.
+- Hold Ctrl-C while a repair replaces the running agent. Show in `mounts status` when the agent does not run.
 - Replace shims written by 0.3.3 after the tool has moved. Skip the Homebrew launcher in a default install when `~/.local/bin` is not writable by this tool.
 - Check Xcodes.app and the managed `.zshrc` block before an uninstall or restore detaches anything.
 - Protect the `testing` and `previews` device sets of simctl when their folders are managed.

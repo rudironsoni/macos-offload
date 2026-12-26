@@ -29,13 +29,16 @@ func aDiskPulledWhileInUseComesBackAtAnotherMountPoint() throws {
             }
             if (try? actions.state.mounts().entry(at: root)) != nil { try? hdiutil("detach", root) }
         }
+        try? fm.removeItem(atPath: disk)
     }
     try connect(first)
     try fm.createDirectory(atPath: config.root, withIntermediateDirectories: true)
     _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false,
                             dryRun: false, components: ComponentRequest(only: ["archives"]))
     try "kept".write(toFile: marker, atomically: true, encoding: .utf8)
-    _ = try MountFlusher().flush(config: config)
+    // Without this check a flush that failed or skipped the image looks like lost data below.
+    let flushed = try MountFlusher().flush(config: config)
+    try #require(flushed.map(\.path) == [config.mountArchivesMount, config.root] && flushed.allSatisfy { $0.error == nil }, "\(flushed)")
 
     try hdiutil("detach", "-force", first)
     #expect(throws: CommandError.self) { try actions.reconcile(config: config, dryRun: false) }
@@ -51,4 +54,140 @@ func aDiskPulledWhileInUseComesBackAtAnotherMountPoint() throws {
     #expect(try actions.state.attachments().contains(imagePath: image.imagePath, mountedAt: image.mountPoint))
     _ = try actions.uninstall(config: config, scope: .user, unload: false, dryRun: false)
     #expect(fm.fileExists(atPath: image.imagePath))
+}
+
+/// Answers with `next` once, then with what is really attached.
+private final class LateState: MountStateReading, @unchecked Sendable {
+    private let lock = NSLock()
+    private var next: (() throws -> [DiskImageAttachment])?
+
+    init(_ next: @escaping () throws -> [DiskImageAttachment]) { self.next = next }
+    func mounts() throws -> [MountEntry] { try SystemMountState().mounts() }
+    func attachments() throws -> [DiskImageAttachment] {
+        let first = lock.withLock { defer { next = nil }; return next }
+        return try first?() ?? SystemMountState().attachments()
+    }
+}
+
+/// Two disposable images: `image` was left behind by an unplug, `ssd` stands for the disk that
+/// comes back and gets the number that `image` had.
+@Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+struct ReusedDiskNumberTests {
+    private let runner = SystemCommandRunner()
+    private let state = SystemMountState()
+    private let work: String
+    private let mount: ManagedMount
+    private let ssd: String
+    private var image: String { mount.imagePath }
+
+    init() throws {
+        work = try engineTemporaryDirectory()
+        let config = StorageConfig(root: work + "/root", home: work + "/home")
+        mount = try #require(Components.mounts(ids: ["archives"], config: config).first)
+        ssd = work + "/ssd.sparsebundle"
+        let images = (mount.imagePath as NSString).deletingLastPathComponent
+        for folder in [images, mount.mountPoint, work + "/ssd", work + "/other"] {
+            try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        }
+        for path in [image, ssd] {
+            try hdiutil("create", "-quiet", "-size", "50m", "-type", "SPARSEBUNDLE", "-fs", "APFS", "-volname", "OffloadReuse", path)
+        }
+    }
+
+    private func hdiutil(_ arguments: String...) throws {
+        let result = try runner.run("/usr/bin/hdiutil", arguments: arguments, environment: [:])
+        try #require(result.succeeded, "hdiutil \(arguments.joined(separator: " ")): \(result.stderr)")
+    }
+
+    private func attach(_ path: String, at folder: String) throws -> DiskImageAttachment {
+        try hdiutil("attach", "-quiet", "-nobrowse", "-owners", "on", "-mountpoint", work + folder, path)
+        return try #require(try state.attachments().attachments(of: path).first)
+    }
+
+    private func detachAll() {
+        for path in [image, ssd] {
+            for attached in (try? state.attachments().attachments(of: path)) ?? [] {
+                try? hdiutil("detach", "-force", attached.wholeDisk ?? "")
+            }
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    @Test func aReconnectedDiskIsNotEjectedInPlaceOfAnOldImage() throws {
+        defer { detachAll() }
+        let real = try attach(ssd, at: "/ssd")
+        // The old image had the number that the SSD has now.
+        let stale = DiskImageAttachment(imagePath: image, devices: real.devices, mountPoints: [])
+        let actions = MountActions(state: LateState { [stale] })
+
+        _ = try actions.mount(managedMount: mount, dryRun: false, rollback: nil)
+
+        #expect(try state.attachments().contains(imagePath: ssd, mountedAt: work + "/ssd"))
+        #expect(try state.attachments().contains(imagePath: image, mountedAt: mount.mountPoint))
+    }
+
+    @Test(arguments: [false, true])
+    func aDiskThatReturnsDuringTheReleaseGetsAnotherNumber(force: Bool) throws {
+        // A copy of the image on a disk that is pulled at the worst moment.
+        let (disk, folder) = (work + "/disk.sparseimage", work + "/other")
+        try hdiutil("create", "-quiet", "-size", "200m", "-type", "SPARSE", "-fs", "APFS", "-volname", "OffloadPulled", disk)
+        defer {
+            detachAll()
+            if (try? state.mounts().entry(at: folder)) != nil { try? hdiutil("detach", "-force", folder) }
+            try? FileManager.default.removeItem(atPath: disk)
+        }
+        try hdiutil("attach", "-quiet", "-nobrowse", "-owners", "on", "-mountpoint", folder, disk)
+        let inner = folder + "/image.sparsebundle"
+        try FileManager.default.copyItem(atPath: image, toPath: inner)
+        let dying = try attach(inner, at: "/home")
+        let device = try #require(dying.wholeDisk)
+        let returned = LockedBox<DiskImageAttachment?>(nil)
+        let late = LateState {
+            let before = try state.attachments()
+            try hdiutil("detach", "-force", folder)
+            let new = try attach(ssd, at: "/ssd")
+            returned.update { $0 = new }
+            return before
+        }
+
+        try HeldImageRelease(runner: runner, state: late).release(dying, device: device, force: force)
+
+        #expect(try #require(returned.value).devices.contains(device) == false)
+        #expect(try state.attachments().contains(imagePath: ssd, mountedAt: work + "/ssd"))
+        #expect(try state.attachments().attachments(of: inner).isEmpty)
+    }
+
+    @Test func aReleaseStopsWhenTheMacStartsToSleep() throws {
+        defer { detachAll() }
+        let image = try attach(image, at: "/other")
+        let device = try #require(image.wholeDisk)
+        #expect(try runner.run("/usr/sbin/diskutil", arguments: ["unmount", work + "/other"], environment: [:]).succeeded)
+        let awake = LockedBox(true)
+        let late = LateState {
+            awake.update { $0 = false }
+            return try state.attachments()
+        }
+        #expect(throws: CommandError.self) {
+            try PowerWindow.$current.withValue(PowerWindow(deadline: nil) { awake.value }) {
+                try HeldImageRelease(runner: runner, state: late)
+                    .release(DiskImageAttachment(imagePath: image.imagePath, devices: image.devices, mountPoints: []), device: device, force: false)
+            }
+        }
+        #expect(try state.attachments().attachments(of: image.imagePath).count == 1)
+    }
+
+    @Test func anImageAttachedElsewhereIsReleasedAndMountedWhereItBelongs() throws {
+        defer { detachAll() }
+        _ = try attach(image, at: "/other")
+
+        // Open files keep it where it is.
+        let open = try #require(fopen(work + "/other/file", "w"))
+        #expect(throws: CommandError.self) { try MountActions().mount(managedMount: mount, dryRun: false, rollback: nil) }
+        #expect(try state.attachments().contains(imagePath: image, mountedAt: work + "/other"))
+        fclose(open)
+
+        _ = try MountActions().mount(managedMount: mount, dryRun: false, rollback: nil)
+        #expect(try state.attachments().contains(imagePath: image, mountedAt: mount.mountPoint))
+        #expect(try state.attachments().attachments(of: image).count == 1)
+    }
 }

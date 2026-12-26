@@ -370,3 +370,77 @@ func aFailedRepairWithoutAnEarlierAgentFileCleansUp(_ localData: Bool) throws {
     #expect(launchd.running == agent)
     #expect(launchd.bootouts == 0)
 }
+
+nonisolated(unsafe) private var hangups: sig_atomic_t = 0
+
+/// One at a time, because a signal goes to the whole process.
+@Suite(.serialized) struct InterruptTests {
+    /// Ctrl-C and a closed terminal arrive between the stop of the old agent and the start of the new
+    /// one. SIGHUP stands for both, because other tests of this process use SIGINT.
+    @Test(arguments: [false, true])
+    func anInterruptWaitsUntilTheAgentRunsAgain(_ failsOnce: Bool) throws {
+        let (world, launchd, _) = try runningInstall()
+        // Stays installed: the default action would end the test process.
+        InterruptHold.whenIdle { _ = signal(SIGHUP) { _ in hangups += 1 } }
+        let before = hangups
+        let early = LockedBox(false)
+        let first = LockedBox(failsOnce)
+        launchd.afterBootout { kill(getpid(), SIGHUP); usleep(20_000); early.update { $0 = $0 || hangups != before } }
+        launchd.refuse { _ in
+            early.update { $0 = $0 || hangups != before }
+            defer { first.update { $0 = false } }
+            return first.value
+        }
+        if failsOnce {
+            #expect(throws: CommandError.self) { try repair(world) }
+        } else {
+            _ = try repair(world)
+        }
+        #expect(!early.value)
+        #expect(launchd.running?.contains(newTool) == !failsOnce)
+        // It is late, not lost.
+        let deadline = Date().addingTimeInterval(5)
+        while hangups == before, Date() < deadline { usleep(10_000) }
+        #expect(hangups > before)
+    }
+
+    /// Comparing and deleting the original can take minutes. Ctrl-C must work again by then.
+    @Test func anInterruptIsDeliveredBeforeTheOriginalIsDeleted() throws {
+        let (world, launchd, _) = try runningInstall(localData: true)
+        InterruptHold.whenIdle { _ = signal(SIGHUP) { _ in hangups += 1 } }
+        let before = hangups
+        launchd.afterBootout { kill(getpid(), SIGHUP) }
+        let folder = (world.config.mountArchivesMount as NSString).deletingLastPathComponent
+        let files = CommitWatcher()
+        files.onStagedRemoval = {
+            // Other tests can hold the signal for a moment too.
+            let deadline = Date().addingTimeInterval(5)
+            while hangups == before, Date() < deadline { usleep(10_000) }
+            return hangups > before
+        }
+        let actions = MountActions(runner: world.actions.runner, fileManager: files, state: world.state, reserve: SpaceReserve(freeBytes: { _ in 0 }))
+        _ = try actions.repair(config: world.config, toolPath: newTool, scope: .user, load: true, dryRun: false, localData: .backupOnly)
+        #expect(files.delivered == true)
+        #expect(try !FileManager.default.contentsOfDirectory(atPath: folder).contains { $0.contains(".offload-") })
+    }
+}
+
+private final class CommitWatcher: FileManager, @unchecked Sendable {
+    var onStagedRemoval: () -> Bool = { true }
+    var delivered: Bool?
+    override func removeItem(atPath path: String) throws {
+        if path.contains(".offload-") { delivered = onStagedRemoval() }
+        try super.removeItem(atPath: path)
+    }
+}
+
+@Test func statusSaysWhenTheAgentDoesNotRun() throws {
+    let (world, launchd, _) = try runningInstall()
+    func agent() -> DoctorCheck? {
+        world.actions.status(config: world.config, scope: .user).checks.first { $0.label == "Mount agent is running" }
+    }
+    #expect(agent()?.status == .pass)
+    launchd.stop()
+    #expect(agent()?.status == .warn)
+    #expect(agent()?.detail?.contains("mounts repair --load") == true)
+}

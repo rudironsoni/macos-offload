@@ -155,16 +155,17 @@ func phaseSixRealImageDetachesForSleepAndReattachesOnWake() throws {
     _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false,
                             dryRun: false, components: ComponentRequest(only: [mount.id]))
     try "survives sleep".write(toFile: marker, atomically: true, encoding: .utf8)
-    let context = MountAgentContext(actions: actions, config: config, effectiveRoot: EffectiveRootCache(), flusher: MountFlusher())
+    let context = MountAgentContext(actions: actions, config: config, effectiveRoot: EffectiveRootCache(), flusher: MountFlusher(),
+                                    sleepLimit: 60) // Parallel disk tests can be slow.
     let acknowledged = DispatchSemaphore(value: 0)
     context.powerEvent(0xe0000280) { acknowledged.signal() }
-    #expect(acknowledged.wait(timeout: .now() + 12) == .success)
+    #expect(acknowledged.wait(timeout: .now() + 65) == .success)
     #expect(try actions.state.attachments().attachments(of: mount.imagePath).isEmpty)
     #expect(try enginePermissions(mount.mountPoint) == 0o555)
     #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.state == .sleeping)
     context.trigger() // Disk Arbitration reports the agent's own detach.
     context.powerEvent(0xe0000300) { Issue.record("unexpected power acknowledgement") }
-    let deadline = Date().addingTimeInterval(30)
+    let deadline = Date().addingTimeInterval(60)
     while MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.state != .ready && Date() < deadline {
         Thread.sleep(forTimeInterval: 0.1)
     }
@@ -179,11 +180,11 @@ func phaseSixRealImageDetachesForSleepAndReattachesOnWake() throws {
     let writer = try FileHandle(forWritingTo: URL(fileURLWithPath: marker))
     defer { try? writer.close() }
     context.powerEvent(0xe0000280, token: 2) { acknowledged.signal() }
-    #expect(acknowledged.wait(timeout: .now() + 12) == .success)
+    #expect(acknowledged.wait(timeout: .now() + 65) == .success)
     #expect(try actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint))
     #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.lastError?.contains(mount.id) == true)
     context.powerEvent(0xe0000300) {}
-    let secondDeadline = Date().addingTimeInterval(30)
+    let secondDeadline = Date().addingTimeInterval(60)
     while MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.state != .ready && Date() < secondDeadline {
         Thread.sleep(forTimeInterval: 0.1)
     }

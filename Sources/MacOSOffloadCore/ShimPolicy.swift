@@ -156,9 +156,9 @@ public enum ShimPolicy {
         return (deviceSet, profiles, rest)
     }
 
-    /// simctl has names for Apple's own device sets, and accepts them in any case.
+    /// simctl has names for Apple's own device sets. They are case-sensitive.
     private static func deviceSetPath(_ set: String, config: StorageConfig) -> String {
-        switch set.lowercased() {
+        switch set {
         case "testing", "test", "xctesting", "xctest": config.home + "/Library/Developer/XCTestDevices"
         case "previews", "pv": config.home + "/Library/Developer/Xcode/UserData/Previews/Simulator Devices"
         default: set

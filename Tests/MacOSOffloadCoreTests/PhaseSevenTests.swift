@@ -160,7 +160,7 @@ func phaseSevenRealImageReadOnlyRuntimeSleepAndWake() throws {
     #expect(throws: (any Error).self) { try "change".write(toFile: marker, atomically: false, encoding: .utf8) }
     let syncer = RecordingSyncer()
     let agent = AgentLifecycle(config: c, actions: actions, flusher: MountFlusher(syncer: syncer))
-    try agent.sleep()
+    try agent.sleep(deadline: .now + .seconds(60)) // Parallel disk tests can be slow.
     #expect(!syncer.synced.contains(mount.mountPoint))
     #expect(try actions.state.attachments().attachments(of: mount.imagePath).isEmpty)
     try agent.wake()

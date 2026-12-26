@@ -26,7 +26,7 @@ public enum ActionLogFormatter {
         if let path = suffix(after: "not mounted ", in: action) {
             return "\(displayName(for: path)) is already unmounted"
         }
-        if action.hasPrefix("/usr/sbin/diskutil eject force /dev/disk") || action.hasPrefix("/usr/sbin/diskutil eject /dev/disk") {
+        if action.hasPrefix("release attached image ") || action.hasPrefix("/usr/sbin/diskutil eject force /dev/disk") || action.hasPrefix("/usr/sbin/diskutil eject /dev/disk") {
             return "Detach stale sparsebundle attachment"
         }
         if action.hasPrefix("/usr/sbin/diskutil eject <device>") || action.hasPrefix("/usr/sbin/diskutil image attach --noMount ") {

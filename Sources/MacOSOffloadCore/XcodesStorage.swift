@@ -62,9 +62,18 @@ extension XcodesCompatibilityActions {
         }
     }
 
-    public func download(_ version: String, config given: StorageConfig, runtime: Bool, dryRun: Bool) throws -> [String] {
+    /// Where macOS keeps a running download of any app. TMPDIR does not change it.
+    public static var downloadCache: String {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count) > 0 else { return NSTemporaryDirectory() }
+        return URL(fileURLWithFileSystemRepresentation: buffer, isDirectory: true, relativeTo: nil).standardizedFileURL.path
+    }
+
+    public func download(_ version: String, config given: StorageConfig, runtime: Bool, dryRun: Bool,
+                         cache: String = Self.downloadCache,
+                         freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes) throws -> [String] {
         guard !version.isEmpty, !version.hasPrefix("-"), !version.contains("/"), !version.contains("\n") else {
-            throw CommandError("provide a version, for example 27.0 or 'iOS 27.0'", exitCode: 64)
+            throw CommandError("provide a version, for example 27.0 or 'iOS 17.5'", exitCode: 64)
         }
         let config = try storage(given, apps: !runtime)
         let directory = try config.appsDirectory()
@@ -72,11 +81,20 @@ extension XcodesCompatibilityActions {
         let staging = config.xcodeRoot + "/XcodesCLI"
         for path in [parent, staging, config.tmp] { try StorageTransfer.checkPath(path, below: config.root) }
         let required = Int64(runtime ? 16 : 40) * 1024 * 1024 * 1024
-        try StorageTransfer.checkSpace(needed: required, available: SpaceReserve.volumeFreeBytes(at: config.root), path: config.root)
+        try StorageTransfer.checkSpace(needed: required, available: freeBytes(config.root), path: config.root)
         if !runtime, directory == config.appMount {
-            try StorageTransfer.checkSpace(needed: required, available: SpaceReserve.volumeFreeBytes(at: directory), path: directory)
+            try StorageTransfer.checkSpace(needed: required, available: freeBytes(directory), path: directory)
         }
-        let plan = ["Stage xcodes HOME at \(staging) and TMPDIR at \(config.tmp)",
+        var warning: String?
+        if findExecutable("aria2c") == nil {
+            let advice = "Without aria2, xcodes keeps the running download on the internal disk in \(cache). To download straight to the SSD: brew install aria2"
+            let (free, needed) = (try freeBytes(cache), Int64(16) * 1024 * 1024 * 1024)
+            guard free >= needed else {
+                throw CommandError("insufficient free space on the internal disk: need \(needed) bytes, have \(free). \(advice)", exitCode: 73)
+            }
+            warning = advice
+        }
+        let plan = (warning.map { [$0] } ?? []) + ["Stage xcodes HOME at \(staging) and TMPDIR at \(config.tmp)",
                     "Download \(version) to \(parent)"] + (runtime ? [] : ["Install from the downloaded archive into \(directory)"])
         guard !dryRun else { return plan }
         guard let cli = findExecutable("xcodes") else { throw CommandError("install the xcodes CLI first", exitCode: 69) }
@@ -84,14 +102,24 @@ extension XcodesCompatibilityActions {
         for path in [target, staging, config.tmp] + (runtime ? [] : [directory]) {
             try fileManager.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
+        func running() -> Set<String> {
+            guard warning != nil else { return [] }
+            return Set(((try? fileManager.contentsOfDirectory(atPath: cache)) ?? []).filter { $0.hasPrefix("CFNetworkDownload_") })
+        }
+        // Say it before a download that can take an hour, not after.
+        if let warning { FileHandle.standardError.write(Data((warning + "\n").utf8)) }
         let env = ["HOME": staging, "TMPDIR": config.tmp + "/", "XCODES_DIRECTORY": directory]
         func xcodes(_ arguments: [String]) throws {
+            let before = running()
             do { try interactive(cli, arguments, env: env) }
             catch let exit as ExitRequested {
                 // Every run downloads to a new folder. rmdir only removes an empty one.
-                if rmdir(target) == 0 { throw exit }
-                throw CommandError("xcodes stopped with exit code \(exit.code). Its files are in \(target). Delete that folder if you do not need them.",
-                                   exitCode: exit.code)
+                var left = rmdir(target) == 0 ? [] : ["Its files are in \(target). Delete that folder if you do not need them."]
+                // Another app can download at the same time, so name these files and leave them.
+                left += running().subtracting(before).sorted()
+                    .map { "An unfinished download may remain at \(cache)/\($0). Delete it if no other app is downloading." }
+                if left.isEmpty { throw exit }
+                throw CommandError((["xcodes stopped with exit code \(exit.code)."] + left).joined(separator: "\n"), exitCode: exit.code)
             }
         }
         try xcodes((runtime ? ["runtimes"] : []) + ["download", version, "--directory", target])

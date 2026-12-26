@@ -1,0 +1,135 @@
+#!/bin/bash
+# Run the real agent against a disposable disk: attach, unplug by force, reconnect elsewhere, and
+# recover from an image that cannot attach at first. Everything is in temporary folders.
+#
+# By default the agent is a child of this script. With --load, launchd runs it, and the script also
+# checks restarts and Ctrl-C during a repair. That is for disposable CI machines only.
+set -euo pipefail
+load=0
+if [ "${1:-}" = --load ]; then
+  [ "${GITHUB_ACTIONS:-}" = true ] || { echo "--load changes the login session and runs in CI only" >&2; exit 64; }
+  load=1
+fi
+bin="$PWD/.build/debug/macos-offload"
+label=io.github.rudironsoni.macos-offload.mounts-user
+broken_seconds=${BROKEN_SECONDS:-4}
+work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/offload-agent.XXXXXXXX")
+work=$(cd "$work" && pwd -P)
+disk="$work/disk.sparseimage"
+first="$work/SSD"
+second="$work/SSD 1"
+root="$first/offload"
+home="$work/home"
+archives="$home/Library/Developer/Xcode/Archives"
+mkdir -p "$first" "$second" "$home" "$work/tmp"
+export HOME="$home" CFFIXED_USER_HOME="$home" TMPDIR="$work/tmp/"
+unset MACOS_OFFLOAD_ROOT
+agent=
+step() { echo "==> $*"; }
+fail() { echo "FAILED: $*" >&2; exit 1; }
+wait_for() { # seconds, description, command
+  local end=$((SECONDS + $1)) what=$2; shift 2
+  until "$@"; do
+    [ $SECONDS -lt $end ] || fail "$what"
+    sleep 0.2
+  done
+}
+mounted() { mount | grep -Fq " on $archives ("; }
+unmounted() { ! mounted; }
+readable() { [ "$(cat "$archives/marker" 2>/dev/null)" = kept ]; }
+connect() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$1" "$disk"; }
+pull() { hdiutil detach -quiet -force "$1"; }
+agent_pid() { launchctl print "gui/$(id -u)/$label" 2>/dev/null | awk '$1 == "pid" { print $3; exit }'; }
+running() { [ -n "$(agent_pid)" ]; }
+stop_agent() {
+  if [ $load = 1 ]; then launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  elif [ -n "$agent" ]; then kill "$agent" 2>/dev/null || true; kill -CONT "$agent" 2>/dev/null || true; wait "$agent" 2>/dev/null || true; agent=; fi
+}
+cleanup() {
+  result=$?
+  trap - EXIT
+  stop_agent
+  mounted && hdiutil detach -quiet "$archives" || true
+  for folder in "$first" "$second" "$work/edit"; do
+    if mount | grep -Fq " on $folder ("; then hdiutil detach -quiet "$folder" || result=1; fi
+  done
+  if [ $result = 0 ]; then rm -f "$disk"; else
+    echo "Kept $work" >&2
+    cat "$work/agent.log" "$home/Library/Logs/"macos-offload-mounts-user.* 2>/dev/null >&2 || true
+  fi
+  exit $result
+}
+trap cleanup EXIT
+
+hdiutil create -quiet -size 10g -type SPARSE -fs APFS -volname OffloadAgent "$disk"
+connect "$first"
+mkdir "$root"
+"$bin" mounts install --only archives --root "$root" --home "$home" >/dev/null
+echo kept >"$archives/marker"
+"$bin" mounts flush --root "$root" --home "$home" >/dev/null
+
+if [ $load = 1 ]; then
+  step "launchd runs the agent"
+  "$bin" mounts repair --load --root "$root" --home "$home" >/dev/null
+  wait_for 10 "agent did not start" running
+  ready() { "$bin" mounts status --verbose --root "$root" --home "$home" >"$work/status" 2>&1 && grep -q "PASS Mount agent is running" "$work/status"; }
+  wait_for 20 "status does not report a running agent" ready
+  step "launchd restarts a killed agent"
+  old=$(agent_pid); kill -9 "$old"
+  restarted() { local new; new=$(agent_pid); [ -n "$new" ] && [ "$new" != "$old" ]; }
+  wait_for 30 "agent did not restart" restarted
+  step "Ctrl-C during a repair leaves the agent running"
+  for delay in 0.2 0.5 1 1.5 2; do
+    # A background job of a script ignores SIGINT, so start it from Python with the default action.
+    python3 - "$delay" "$bin" mounts repair --load --root "$root" --home "$home" <<'PY'
+import signal, subprocess, sys, time
+child = subprocess.Popen(sys.argv[2:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+time.sleep(float(sys.argv[1])); child.send_signal(signal.SIGINT); child.wait(60)
+PY
+    wait_for 15 "agent is off after Ctrl-C at $delay s" running
+  done
+else
+  step "the agent runs as a child process"
+  "$bin" mounts agent --root "$root" --home "$home" >"$work/agent.log" 2>&1 &
+  agent=$!
+  sleep 1
+  kill -0 "$agent" || fail "agent ended"
+fi
+
+step "unplug by force"
+pull "$first"
+wait_for 30 "dead mount was not released" unmounted
+if (echo stray >"$archives/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
+
+step "reconnect at another mount point"
+connect "$second"
+wait_for 30 "agent did not reconnect" readable
+
+step "reconnect with an image that cannot attach for $broken_seconds s"
+pull "$second"
+wait_for 30 "dead mount was not released" unmounted
+# Break the image while the agent is paused, because it can attach the image from here too.
+[ $load = 0 ] || agent=$(agent_pid)
+kill -STOP "$agent"
+mkdir "$work/edit"
+hdiutil attach -quiet -nobrowse -owners on -mountpoint "$work/edit" "$disk"
+image=$(find "$work/edit" -maxdepth 5 -name '*.sparsebundle' -type d | grep -i archives)
+relative=${image#"$work/edit/"}
+mv "$image/token" "$image/token.off" 2>/dev/null || true
+mv "$image/Info.plist" "$image/Info.plist.off"
+kill -CONT "$agent"
+sleep "$broken_seconds"
+mounted && fail "a broken image was mounted"
+mv "$work/edit/$relative/Info.plist.off" "$work/edit/$relative/Info.plist"
+[ ! -e "$work/edit/$relative/token.off" ] || mv "$work/edit/$relative/token.off" "$work/edit/$relative/token"
+wait_for 45 "agent gave up on the image" readable
+
+step "uninstall"
+unload=
+if [ $load = 1 ]; then unload=--unload; else stop_agent; fi
+"$bin" mounts uninstall --scope user $unload --root "$root" --home "$home" >/dev/null
+[ $load = 0 ] || ! running || fail "the agent still runs"
+unmounted || fail "still mounted"
+hdiutil detach -quiet "$work/edit"
+step "agent verification passed"

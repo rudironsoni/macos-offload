@@ -200,6 +200,7 @@ func failedAdoptionAndImportRemoveOrNameTheirCopy(_ keeps: Bool) throws {
 
     // They can be the reason that a new copy does not fit. A sparse file asks for too much.
     let huge = config.home + "/Huge.dmg"
+    defer { try? FileManager.default.removeItem(atPath: huge) }
     try put("", at: huge)
     try #require(truncate(huge, 1 << 50) == 0)
     try FileManager.default.removeItem(atPath: config.runtimeInstallers + "/Runtime.dmg")
@@ -214,7 +215,7 @@ func failedAdoptionAndImportRemoveOrNameTheirCopy(_ keeps: Bool) throws {
         try put("#!/bin/sh\n[ \(partial ? 1 : 0) = 1 ] && echo part > \"$5/Runtime.dmg\"\nexit 9\n", at: bin + "/xcodes", mode: 0o755)
         let tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin + ":/bin"])
         let failure = #expect(throws: (any Error).self) {
-            try tool.download("27", config: config, runtime: true, dryRun: false)
+            try tool.download("27", config: config, runtime: true, dryRun: false, cache: bin, freeBytes: { _ in .max })
         }
         let left = names(config.runtimeInstallers)
         #expect(left.count == (partial ? 1 : 0))
@@ -225,6 +226,35 @@ func failedAdoptionAndImportRemoveOrNameTheirCopy(_ keeps: Bool) throws {
             #expect(failure as? ExitRequested == ExitRequested(code: 9))
         }
     }
+}
+
+/// Without aria2, xcodes downloads through the temporary folder of the system on the internal
+/// disk, whatever TMPDIR says, and an interrupted run leaves the file there.
+@Test(arguments: [false, true])
+func downloadsWithoutAria2MindTheInternalDisk(_ hasAria2: Bool) throws {
+    let config = try temporaryConfig()
+    let (bin, cache) = (try engineTemporaryDirectory(), try engineTemporaryDirectory())
+    if hasAria2 { try put("#!/bin/sh\n", at: bin + "/aria2c", mode: 0o755) }
+    try put("other app", at: cache + "/CFNetworkDownload_old.tmp")
+    try put("#!/bin/sh\necho part > '\(cache)/CFNetworkDownload_new.tmp'\nexit 130\n", at: bin + "/xcodes", mode: 0o755)
+    let tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin + ":/bin"])
+    func plan(free: Int64) throws -> [String] {
+        try tool.download("iOS 17.5", config: config, runtime: true, dryRun: true, cache: cache) { $0 == cache ? free : .max }
+    }
+    #expect(try plan(free: .max).contains { $0.contains("aria2") && $0.contains(cache) } == !hasAria2)
+    if hasAria2 {
+        #expect(throws: Never.self) { try plan(free: 1) }
+        return
+    }
+    let full = #expect(throws: CommandError.self) { try plan(free: 1) }
+    #expect(full?.exitCode == 73 && full?.message.contains("brew install aria2") == true)
+    let stopped = #expect(throws: CommandError.self) {
+        try tool.download("iOS 17.5", config: config, runtime: true, dryRun: false, cache: cache) { _ in .max }
+    }
+    #expect(stopped?.exitCode == 130)
+    #expect(stopped?.message.contains(cache + "/CFNetworkDownload_new.tmp") == true)
+    #expect(stopped?.message.contains("_old") == false)
+    #expect(names(cache).count == 2)
 }
 
 // MARK: - settings that cannot be restored stop an uninstall before it starts
@@ -311,7 +341,7 @@ private func defaultInstallSkipsALauncherItCannotWrite(_ blocked: Blocked) throw
 
 @Test func namedDeviceSetsNeedTheDiskWhenTheirFolderIsManaged() throws {
     let config = try temporaryConfig()
-    for (id, sets) in [("test-devices", ["testing", "test", "xctest", "xctesting", "Testing"]), ("previews", ["previews", "pv"])] {
+    for (id, sets) in [("test-devices", ["testing", "test", "xctest", "xctesting"]), ("previews", ["previews", "pv"])] {
         let mounts = Components.mounts(ids: [id], config: config)
         for set in sets {
             #expect(ShimPolicy.simctl(["--set", set, "list", "devices"], config: config, mounts: mounts) == .requiresStorage, "\(set)")
@@ -319,6 +349,9 @@ private func defaultInstallSkipsALauncherItCannotWrite(_ blocked: Blocked) throw
             #expect(ShimPolicy.simctl(["--set", set, "list"], config: config, mounts: Components.mounts(ids: ["devices"], config: config))
                 == .passThrough, "\(set)")
         }
-        #expect(ShimPolicy.simctl(["--set", "playgrounds", "list"], config: config, mounts: mounts) == .passThrough)
+        // simctl takes these as ordinary paths. Its names are case-sensitive.
+        for path in ["playgrounds", "Testing", "Previews"] {
+            #expect(ShimPolicy.simctl(["--set", path, "list"], config: config, mounts: mounts) == .passThrough, "\(path)")
+        }
     }
 }

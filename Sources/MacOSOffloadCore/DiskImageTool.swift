@@ -104,6 +104,10 @@ public struct DiskImageTool: Sendable {
                 return try stillOurs() && attachments.count == 1 && attachments[0].mountPoints.isEmpty
                     && attachments[0].devices.contains(node)
             }
+            func release(_ node: String) throws {
+                try ImageReleaseFactory.matching(runner, state: state, images: self)
+                    .release(DiskImageAttachment(imagePath: imagePath, devices: [node], mountPoints: []), device: node, force: false)
+            }
             var device: String?
             do {
                 let attached = try run(["/usr/sbin/diskutil", "image", "attach", "--noMount", imagePath])
@@ -113,11 +117,11 @@ public struct DiskImageTool: Sendable {
                 device = node
                 try run(["/sbin/newfs_apfs", "-U", "\(getuid())", "-G", "\(getgid())", "-v", volumeName, node])
                 guard try ownsDevice(node) else { throw CommandError("attachment changed for \(imagePath)") }
-                try run(["/usr/sbin/diskutil", "eject", node])
+                try release(node)
             } catch {
                 // A disk number can be recycled. Never act on the earlier listing alone.
                 guard let device, (try? ownsDevice(device)) == true,
-                      (try? run(["/usr/sbin/diskutil", "eject", device])) != nil,
+                      (try? release(device)) != nil,
                       (try? state.attachments().attachments(of: imagePath).isEmpty) == true,
                       (try? stillOurs()) == true else {
                     throw CommandError("\(error). Cleanup unconfirmed. Inspect \(imagePath)",

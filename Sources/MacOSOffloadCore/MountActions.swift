@@ -34,6 +34,7 @@ public struct MountActions {
     let fileManager: FileManager
     let state: MountStateReading
     private let images: DiskImageTool
+    private let releaser: ImageReleasing
     private let reserve: SpaceReserve
     private let probe: MountProbing
 
@@ -47,8 +48,11 @@ public struct MountActions {
         self.probe = probe ?? MountProbeFactory.matching(runner)
         self.runner = runner
         self.fileManager = fileManager
-        self.state = state ?? MountStateFactory.matching(runner)
-        self.images = DiskImageTool(runner: runner)
+        let state = state ?? MountStateFactory.matching(runner)
+        self.state = state
+        let images = DiskImageTool(runner: runner)
+        self.images = images
+        self.releaser = ImageReleaseFactory.matching(runner, state: state, images: images)
         self.reserve = reserve
     }
 
@@ -89,6 +93,10 @@ public struct MountActions {
             var agentNotes: [String] = []
             // With a journal, its recovery owns the agent. Otherwise the undo below does.
             var undoesAgent = false
+            // Ctrl-C between the stop of the old agent and the start of the new one would leave
+            // the agent off until the next login. Hold it until the agent, or its undo, is done.
+            let interrupts = InterruptHold()
+            defer { interrupts.release() }
             let wasLoaded = try load && !dryRun ? agentIsLoaded(config: config) : nil
             if !dryRun {
                 let path = config.mountUserLaunchAgentPath
@@ -125,9 +133,10 @@ public struct MountActions {
             do {
                 _ = try launchers.install(toolPath, dryRun: true, undo: &undo)
                 return try plan.notes + installWithData(config: config, selection: selection, policy: localData, agent: agent,
-                                                       agentWasLoaded: wasLoaded, dryRun: dryRun) {
+                                                       agentWasLoaded: wasLoaded, dryRun: dryRun, committed: interrupts.release) {
                     let setup = try beforeCommit()
                     let scripts = try launchers.install(toolPath, dryRun: dryRun, undo: &undo)
+                    if load, !dryRun { interrupts.begin() }
                     undoesAgent = try StorageTransfer.info(MountOperation.path(config)) == nil
                     return try setup + scripts + installLaunchd(config: scripted, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)
                 }
@@ -977,6 +986,7 @@ public struct MountActions {
         if includeLaunchd {
             if scope == .user || scope == .all {
                 checks.append(pathExists(config.mountUserLaunchAgentPath, label: "Mount user LaunchAgent exists"))
+                checks.append(agentCheck(config))
             }
             if scope == .system || scope == .all {
                 checks.append(contentsOf: legacySystemChecks(config: config, attachments: attachments ?? []))
@@ -984,6 +994,15 @@ public struct MountActions {
         }
 
         return checks
+    }
+
+    /// A warning only: an install without --load leaves the agent off until the next login.
+    private func agentCheck(_ config: StorageConfig) -> DoctorCheck {
+        let label = "Mount agent is running"
+        do {
+            return try agentIsLoaded(config: config) ? DoctorCheck(.pass, label)
+                : DoctorCheck(.warn, label, detail: "no, it starts at the next login. To start it now, run mounts repair --load")
+        } catch { return DoctorCheck(.warn, label, detail: describe(error)) }
     }
 
     private func legacySystemChecks(config: StorageConfig, attachments: [DiskImageAttachment]) -> [DoctorCheck] {
@@ -1487,13 +1506,14 @@ public struct MountActions {
         guard let device = attachment.wholeDisk ?? attachment.devices.first else {
             throw CommandError("attached image has no device to eject: \(attachment.imagePath)", exitCode: 70)
         }
-        let command = images.ejectCommand(target: device, force: force)
         if !dryRun {
+            try PowerWindow.check()
             do {
-                try runOrThrow(command)
+                try releaser.release(attachment, device: device, force: force)
             } catch {
                 // A dead attachment can vanish by itself between the listing and the eject.
-                let stillAttached = try state.attachments().contains { $0.devices.contains(device) }
+                let stillAttached = try state.attachments().attachments(of: attachment.imagePath)
+                    .contains { $0.devices.contains(device) }
                 if stillAttached {
                     let location = attachment.mountPoints.isEmpty ? "" : " (mounted at \(attachment.mountPoints.joined(separator: ", ")))"
                     throw CommandError(
@@ -1503,7 +1523,7 @@ public struct MountActions {
                 }
             }
         }
-        return [command.map(\.shellQuoted).joined(separator: " ")]
+        return [releaser.plan(attachment, device: device, force: force)]
     }
 
     func unmount(managedMount: ManagedMount, dryRun: Bool, unlock: Bool = true) throws -> [String] {

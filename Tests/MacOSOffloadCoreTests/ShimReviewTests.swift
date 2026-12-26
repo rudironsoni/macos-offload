@@ -490,6 +490,8 @@ private func reviewTemporaryDirectory() throws -> String {
     """#
     try script.write(toFile: fake, atomically: true, encoding: .utf8)
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake)
+    // With aria2 only the space at the root counts, not the space on the internal disk.
+    try FileManager.default.copyItem(atPath: fake, toPath: folder + "/aria2c")
     let args = ["xcodes","install","27.0","--root",root,"--home",folder + "/home"]
     let log = folder + "/calls"
     var env = ["PATH": folder + ":/usr/bin:/bin", "LOG": log, "FAIL": "yes"]
@@ -519,7 +521,10 @@ private func reviewTemporaryDirectory() throws -> String {
     #expect(result.stdout.contains(folder + "/Xcode"))
     #expect(!result.stdout.contains("/Applications/Xcodes"))
     let enoughSpace = try SpaceReserve.volumeFreeBytes(at: folder) >= 16 * 1024 * 1024 * 1024
-    let preview = try run(tool, ["xcodes","runtime-download","iOS 27"] + paths)
+    let bin = try reviewTemporaryDirectory()
+    try "#!/bin/sh\n".write(toFile: bin + "/aria2c", atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin + "/aria2c")
+    let preview = try run(tool, ["xcodes","runtime-download","iOS 27"] + paths, environment: ["PATH": bin + ":/usr/bin:/bin"])
     #expect(preview.exitCode == (enoughSpace ? 0 : 73))
     if !enoughSpace { #expect(preview.stderr.contains("insufficient free space")) }
     #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty)

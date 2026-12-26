@@ -15,7 +15,8 @@ extension MountActions {
     /// before the first move so later components cannot fail preflight halfway through.
     func installWithData(
         config given: StorageConfig, selection: Selection, policy: LocalDataPolicy,
-        agent: String, agentWasLoaded: Bool? = nil, dryRun: Bool, finish: () throws -> [String]
+        agent: String, agentWasLoaded: Bool? = nil, dryRun: Bool, committed: () -> Void = {},
+        finish: () throws -> [String]
     ) throws -> [String] {
         let config = dryRun ? given : try resolvedConfig(given)
         let mounts = Components.mounts(ids: selection.ids, config: config)
@@ -118,6 +119,7 @@ extension MountActions {
                 return try finish()
             }
             try journal.finish(config)
+            committed()
         } catch {
             try failAndUndo(error, journal, config, advice: policy == .migrate
                 ? "Inspect the images before retrying --migrate. An image that already holds files blocks a new migration." : nil)
