@@ -6,6 +6,9 @@ import Foundation
 struct ToolLaunchers {
     let config: StorageConfig
     let ids: [String]
+    /// Components that came with the default profile and were not named. A launcher that cannot
+    /// be written is no reason to refuse everything else.
+    var optional: Set<String> = []
     private var directory: String { config.home + "/.local/bin" }
     private var commands: [(String,String)] {
         [("homebrew","brew"),("npm","npm"),("npm","npx")].filter { ids.contains($0.0) }
@@ -36,7 +39,7 @@ struct ToolLaunchers {
               node.st_size < 65536, let text = try? String(contentsOfFile: path, encoding: .utf8),
               let binary = ShimTemplates.toolPath(inShim: text),
               // A launcher for another storage root is still ours.
-              let root = ShimTemplates.root(in: text, after: " --home \(config.home.shellQuoted) --root ", before: " -- \"$candidate\""),
+              let root = ShimTemplates.argument(in: text, after: " --home \(config.home.shellQuoted) --root ", before: " -- \"$candidate\""),
               text == body(id, name, binary, root: root) else {
             throw CommandError("preserving unrelated or edited launcher at \(path)", exitCode: 78)
         }
@@ -49,14 +52,28 @@ struct ToolLaunchers {
             throw CommandError("invalid newline in launcher path", exitCode: 78)
         }
         var plan: [String] = []
-        let pending = try commands.map { ($0, $1, try existing($0, $1)) }
+        var skipped: Set<String> = []
+        func skip(_ id: String, _ name: String, _ error: Error) throws {
+            guard optional.contains(id) else { throw error }
+            skipped.insert(name)
+            let reason = (error as? CommandError)?.message ?? error.localizedDescription
+            plan.append("Warning: could not set up the \(name) launcher, so \(name) may use its normal cache on this Mac. \(reason). Resolve this and run mounts repair to use the SSD.")
+        }
+        var pending: [(String, String, String?)] = []
+        for (id, name) in commands {
+            do { pending.append((id, name, try existing(id, name))) } catch { try skip(id, name, error) }
+        }
         for (id, name, old) in pending {
+            do { try write(id, name, old) } catch { try skip(id, name, error) }
+        }
+        func write(_ id: String, _ name: String, _ old: String?) throws {
             let path = directory + "/" + name
             let text = body(id, name, binary, root: config.root)
-            plan.append("Use \(path) for \(id) storage")
-            if dryRun || old == text { continue }
+            let use = "Use \(path) for \(id) storage"
+            if dryRun || old == text { plan.append(use); return }
             try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
             let stage = directory + "/.offload-" + UUID().uuidString
+            defer { unlink(stage) }
             try Data(text.utf8).write(to: URL(fileURLWithPath: stage), options: .withoutOverwriting)
             try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath: stage)
             if let old {
@@ -66,6 +83,7 @@ struct ToolLaunchers {
             } else {
                 try StorageTransfer.renameExclusive(stage, path)
             }
+            plan.append(use)
             undo.append {
                 guard try existing(id,name) == text else { return }
                 if let old {
@@ -75,7 +93,7 @@ struct ToolLaunchers {
             }
         }
         let search = (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":")
-        for (_, name) in commands where !dryRun {
+        for (_, name) in commands where !dryRun && !skipped.contains(name) {
             let first = search.map { $0 + "/" + name }.first { FileManager.default.isExecutableFile(atPath: $0) }
             if first != directory + "/" + name {
                 plan.append("Warning: put \(directory) first on PATH to activate the \(name) launcher")

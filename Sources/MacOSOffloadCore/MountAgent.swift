@@ -211,6 +211,7 @@ final class MountAgentContext: @unchecked Sendable {
     // invalidates old work immediately, even while the serial queue is busy.
     fileprivate var connection: io_connect_t = 0
     private let lifecycle: AgentLifecycle
+    private let diskIsPresent: () -> Bool
     private let queue = DispatchQueue(label: "io.github.rudironsoni.macos-offload.mount-agent")
     private let logger = Logger(
         subsystem: "io.github.rudironsoni.macos-offload",
@@ -225,16 +226,19 @@ final class MountAgentContext: @unchecked Sendable {
     private let sleepLimit: TimeInterval
     private let settleDelay: TimeInterval
     private var retryIndex = 0
-    private static let delays: [TimeInterval] = [1, 2, 4, 8, 15, 30]
+    private let retryDelays: [TimeInterval]
     private var lastLoggedError: String?
 
     private let effectiveRoot: EffectiveRootCache
 
     init(actions: MountActions, config: StorageConfig, effectiveRoot: EffectiveRootCache, flusher: MountFlusher,
-         sleepLimit: TimeInterval = 10, settleDelay: TimeInterval = 0.5) {
+         sleepLimit: TimeInterval = 10, settleDelay: TimeInterval = 0.5,
+         retryDelays: [TimeInterval] = [1, 2, 4, 8, 15, 30]) {
         lifecycle = AgentLifecycle(config: config, actions: actions, flusher: flusher)
+        diskIsPresent = { FileManager.default.fileExists(atPath: actions.effectiveConfig(config).root) }
         self.sleepLimit = sleepLimit
         self.settleDelay = settleDelay
+        self.retryDelays = retryDelays
         self.effectiveRoot = effectiveRoot
     }
 
@@ -353,11 +357,12 @@ final class MountAgentContext: @unchecked Sendable {
                 logger.error("mount reconciliation failed: \(message, privacy: .public)")
                 lastLoggedError = message
             }
-            // A locked or late volume may appear without a second event.
-            // After this bounded sequence, Disk Arbitration can restart recovery.
-            guard window.valid(), retryIndex < Self.delays.count,
-                  let failure = error as? CommandError, [69, 75].contains(failure.exitCode) else { return }
-            let delay = Self.delays[retryIndex]
+            // Exit code 78 means that the user has to change something first.
+            guard window.valid(), (error as? CommandError)?.exitCode != 78 else { return }
+            // A locked or late volume may appear without a second event, so try a few times.
+            // While the disk is there, keep trying: a failed attach causes no event either.
+            guard retryIndex < retryDelays.count || diskIsPresent() else { return }
+            let delay = retryDelays[min(retryIndex, retryDelays.count - 1)]
             retryIndex += 1
             let workItem = DispatchWorkItem { [weak self] in
                 guard let self, window.valid() else { return }

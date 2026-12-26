@@ -156,10 +156,19 @@ public enum ShimPolicy {
         return (deviceSet, profiles, rest)
     }
 
+    /// simctl has names for Apple's own device sets, and accepts them in any case.
+    private static func deviceSetPath(_ set: String, config: StorageConfig) -> String {
+        switch set.lowercased() {
+        case "testing", "test", "xctesting", "xctest": config.home + "/Library/Developer/XCTestDevices"
+        case "previews", "pv": config.home + "/Library/Developer/Xcode/UserData/Previews/Simulator Devices"
+        default: set
+        }
+    }
+
     public static func simctl(_ arguments: [String], config: StorageConfig, mounts: [ManagedMount]? = nil) -> ShimNeed {
         let mounts = mounts ?? ManagedMounts.user(config: config)
         let options = simctlOptions(arguments)
-        let deviceSet = options.deviceSet ?? config.deviceMount
+        let deviceSet = options.deviceSet.map { deviceSetPath($0, config: config) } ?? config.deviceMount
         let rest = options.rest
         if let command = rest.first, mounts.contains(where: \.isRuntime), options.profiles == nil,
            !simctlHelp.contains(command), command != "runtime" {

@@ -181,10 +181,17 @@ extension MountActions {
             if remaining.isEmpty, !unload, try agentIsLoaded(config: config) {
                 throw CommandError("use mounts restore --unload to stop the installed agent", exitCode: 78)
             }
+            // Checked again after the copy, which gives the user time to open the application.
+            func requireRestorable() throws {
+                try requireIdle(config)
+                if !dryRun, remaining.isEmpty || ids.contains("xcode-apps") {
+                    try XcodesSettings(config: config, runner: runner).requireRemovable()
+                }
+            }
             let mounts = Components.mounts(ids: ids, config: config).detachOrder
             let table = try state.mounts()
             _ = try verifiedMountedIDs(mounts: mounts)
-            try requireIdle(config)
+            try requireRestorable()
             var plans = ToolStorage.all.filter { ids.contains($0.id) }.map {
                 "Stop redirecting " + $0.id + " and leave its files on the SSD. Use tools export first to copy them back."
             }
@@ -212,7 +219,7 @@ extension MountActions {
                     try journal.save(config)
                     try StorageTransfer.copy(mount.mountPoint, to: stage, fromImage: true)
                 }
-                try requireIdle(config)
+                try requireRestorable()
                 _ = try verifiedMountedIDs(mounts: mounts)
                 for mount in mounts {
                     if mount.readOnlyRuntime {

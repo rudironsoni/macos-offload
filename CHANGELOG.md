@@ -12,6 +12,11 @@
 - Update shims and launchers after a storage root change. Run the real tools when shims outlive an uninstall and the disk is absent.
 - Skip sockets and pipes in copies and list them. Remove the time limit from compaction.
 - Ignore the mount agent of another home during install, uninstall and verification.
+- Keep retrying a failed image attach while the SSD is connected.
+- Let `xcodes` ask for input and receive Ctrl-C. Remove failed Xcode and runtime copies, or name what could not be removed.
+- Replace shims written by 0.3.3 after the tool has moved. Skip the Homebrew launcher in a default install when `~/.local/bin` is not writable by this tool.
+- Check Xcodes.app and the managed `.zshrc` block before an uninstall or restore detaches anything.
+- Protect the `testing` and `previews` device sets of simctl when their folders are managed.
 - Create replacement simulators and complete requested checks before deleting the original by UDID.
 
 ## [0.3.3](https://github.com/rudironsoni/macos-offload/compare/v0.3.2...v0.3.3) (2026-07-26)

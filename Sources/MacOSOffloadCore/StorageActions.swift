@@ -98,7 +98,7 @@ public struct StorageActions {
             guard let file = try StorageTransfer.info(path) else { continue }
             guard file.st_mode & S_IFMT == S_IFREG, file.st_nlink == 1, file.st_uid == getuid(),
                   file.st_size < 65536, let body = try? String(contentsOfFile: path, encoding: .utf8),
-                  ShimTemplates.matchesInstalled(body, name: template.name, toolPath: toolPath, config: config) else {
+                  ShimTemplates.matchesInstalled(body, name: template.name, config: config) else {
                 throw CommandError("preserving unrelated or edited shim at \(path)", exitCode: 78)
             }
         }

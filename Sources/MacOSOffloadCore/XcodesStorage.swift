@@ -21,18 +21,44 @@ extension XcodesCompatibilityActions {
 
     /// Keep terminal input and output attached. Xcodes alone handles authentication.
     private func interactive(_ path: String, _ arguments: [String], env: [String: String]) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments
-        process.environment = environment.merging(env) { _, value in value }
-        process.standardInput = FileHandle.standardInput
-        process.standardOutput = FileHandle.standardOutput
-        process.standardError = FileHandle.standardError
-        try process.run()
-        process.waitUntilExit()
-        let status = process.terminationStatus
-        guard process.terminationReason == .exit, status == 0 else {
-            throw ExitRequested(code: process.terminationReason == .exit ? status : 128 + status)
+        let code = try SystemCommandRunner().runAttached(path, arguments: arguments,
+                                                         environment: environment.merging(env) { _, value in value })
+        guard code == 0 else { throw ExitRequested(code: code) }
+    }
+
+    /// Copy to a hidden name, check the copy, then publish it. A failed copy can hold many
+    /// gigabytes, so remove it, or say where it is when the disk no longer lets us.
+    private func publishCopy(of source: String, to dest: String, as stage: String, verify: () throws -> Void) throws {
+        let folder = (stage as NSString).deletingLastPathComponent
+        let device = try StorageTransfer.info(folder)?.st_dev
+        do {
+            try fileManager.copyItem(atPath: source, toPath: stage)
+            try verify()
+            try StorageTransfer.renameExclusive(stage, dest)
+        } catch {
+            // After the disk went away the same path can be an empty folder on this Mac.
+            if let node = try? StorageTransfer.info(folder), node.st_dev == device {
+                try? fileManager.removeItem(atPath: stage)
+                if case .success(nil) = Result(catching: { try StorageTransfer.info(stage) }) { throw error }
+            }
+            throw CommandError("\((error as? CommandError)?.message ?? error.localizedDescription)\n"
+                + "An unfinished copy may remain at \(stage). Delete it when the disk is back.",
+                exitCode: (error as? CommandError)?.exitCode ?? 74)
+        }
+    }
+
+    /// Copies that an interrupted run could not remove. Another run may still be writing one.
+    private func unfinishedCopies(in folder: String, prefix: String) -> [String] {
+        ((try? fileManager.contentsOfDirectory(atPath: folder)) ?? []).filter { $0.hasPrefix(prefix) }.sorted()
+            .map { "Unfinished copy at \(folder)/\($0). Delete it if no other copy is running." }
+    }
+
+    /// The unfinished copies can be the reason that the disk is full.
+    private func requireSpace(_ bytes: Int64, on config: StorageConfig, unfinished: [String]) throws {
+        do {
+            try StorageTransfer.checkSpace(needed: bytes, available: SpaceReserve.volumeFreeBytes(at: config.root), path: config.root)
+        } catch let error as CommandError {
+            throw CommandError(([error.message] + unfinished).joined(separator: "\n"), exitCode: error.exitCode)
         }
     }
 
@@ -59,7 +85,16 @@ extension XcodesCompatibilityActions {
             try fileManager.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         let env = ["HOME": staging, "TMPDIR": config.tmp + "/", "XCODES_DIRECTORY": directory]
-        try interactive(cli, (runtime ? ["runtimes"] : []) + ["download", version, "--directory", target], env: env)
+        func xcodes(_ arguments: [String]) throws {
+            do { try interactive(cli, arguments, env: env) }
+            catch let exit as ExitRequested {
+                // Every run downloads to a new folder. rmdir only removes an empty one.
+                if rmdir(target) == 0 { throw exit }
+                throw CommandError("xcodes stopped with exit code \(exit.code). Its files are in \(target). Delete that folder if you do not need them.",
+                                   exitCode: exit.code)
+            }
+        }
+        try xcodes((runtime ? ["runtimes"] : []) + ["download", version, "--directory", target])
         if runtime { return ["Runtime installer downloaded to \(target)"] }
         guard try storage(given, apps: true) == config else { throw CommandError("storage changed during download") }
         let archives = try StorageTransfer.entries(target).filter { ["xip","aea"].contains(($0 as NSString).pathExtension.lowercased()) }
@@ -67,7 +102,7 @@ extension XcodesCompatibilityActions {
               try StorageTransfer.info(target + "/" + name).map({ $0.st_mode & S_IFMT == S_IFREG }) == true else {
             throw CommandError("expected exactly one regular XIP or AEA archive in \(target)")
         }
-        try interactive(cli, ["install", version, "--path", target + "/" + name, "--directory", directory], env: env)
+        try xcodes(["install", version, "--path", target + "/" + name, "--directory", directory])
         return plan
     }
 
@@ -99,17 +134,18 @@ extension XcodesCompatibilityActions {
             throw CommandError("expected an Xcode.app folder and an unused destination: \(dest)", exitCode: 78)
         }
         try EjectPreparation(runner: runner).requireIdleSessions()
-        try StorageTransfer.checkSpace(needed: StorageTransfer.bytes(path), available: SpaceReserve.volumeFreeBytes(at: config.root), path: config.root)
-        var plan = ["Copy \(path) to \(dest)", "Verify Apple signature, version and build before publishing"]
+        let unfinished = unfinishedCopies(in: directory, prefix: ".offload-")
+        try requireSpace(StorageTransfer.bytes(path), on: config, unfinished: unfinished)
+        var plan = ["Copy \(path) to \(dest)", "Verify Apple signature, version and build before publishing"] + unfinished
         guard !dryRun else { return plan }
         let version = try verifyXcode(path)
         try fileManager.createDirectory(atPath: directory, withIntermediateDirectories: true)
         let stage = directory + "/.offload-" + UUID().uuidString + ".app"
-        try fileManager.copyItem(atPath: path, toPath: stage)
-        guard try verifyXcode(stage) == version, try storage(given, apps: true) == config else {
-            throw CommandError("copy verification failed, original retained at \(path)")
+        try publishCopy(of: path, to: dest, as: stage) {
+            guard try verifyXcode(stage) == version, try storage(given, apps: true) == config else {
+                throw CommandError("copy verification failed, original retained at \(path)")
+            }
         }
-        try StorageTransfer.renameExclusive(stage, dest)
         func canTrashOriginal() throws -> Bool {
             guard environment["DEVELOPER_DIR"] == nil else { return false }
             let selected = try runner.run("/usr/bin/xcode-select", arguments: ["-p"], environment: [:])
@@ -156,19 +192,20 @@ extension XcodesCompatibilityActions {
                 throw CommandError("refusing to overwrite or nest a runtime at \(dest)", exitCode: 78)
             }
             let bytes = try image ? node.st_size : StorageTransfer.bytes(path)
-            try StorageTransfer.checkSpace(needed: bytes, available: SpaceReserve.volumeFreeBytes(at: config.root), path: config.root)
-            let plan = ["Copy and verify \(path) at \(dest)", "Keep the original runtime"]
+            let unfinished = unfinishedCopies(in: folder, prefix: ".runtime-")
+            try requireSpace(bytes, on: config, unfinished: unfinished)
+            let plan = ["Copy and verify \(path) at \(dest)", "Keep the original runtime"] + unfinished
             if dryRun { return plan }
             if image { try fileManager.createDirectory(atPath: folder, withIntermediateDirectories: true) }
             let stage = folder + "/.runtime-" + UUID().uuidString
-            try fileManager.copyItem(atPath: path, toPath: stage)
-            if image {
-                guard fileManager.contentsEqual(atPath: path, andPath: stage) else { throw CommandError("runtime DMG copy differs") }
-            } else {
-                try StorageTransfer.verify(path, stage)
+            try publishCopy(of: path, to: dest, as: stage) {
+                if image {
+                    guard fileManager.contentsEqual(atPath: path, andPath: stage) else { throw CommandError("runtime DMG copy differs") }
+                } else {
+                    try StorageTransfer.verify(path, stage)
+                }
+                guard try storage(given, apps: false) == config else { throw CommandError("storage changed during import") }
             }
-            guard try storage(given, apps: false) == config else { throw CommandError("storage changed during import") }
-            try StorageTransfer.renameExclusive(stage, dest)
             return plan
         }
         if dryRun { return try work() }

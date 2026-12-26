@@ -304,7 +304,7 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
     }
     // 0.3.3 wrote no marker line.
     let legacy = "#!/bin/zsh\nset -euo pipefail\n\nexec /tmp/tool wrap-simctl --root \(old.root.shellQuoted) --home \(home.shellQuoted) \"$@\""
-    #expect(ShimTemplates.matchesInstalled(legacy, name: "simctl", toolPath: "/tmp/tool", config: new))
+    #expect(ShimTemplates.matchesInstalled(legacy, name: "simctl", config: new))
 
     let path = new.shimDirectory + "/simctl"
     let ours = try #require(text(path))

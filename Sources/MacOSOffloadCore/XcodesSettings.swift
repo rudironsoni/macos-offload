@@ -146,6 +146,23 @@ struct XcodesSettings {
         return plan
     }
 
+    /// Everything that makes `remove` refuse. Ask before detaching images, not after.
+    func requireRemovable() throws {
+        guard let saved = try load() else { return }
+        if saved.installedApp != nil {
+            try closed()
+            _ = try preferences()
+        }
+        if let block = saved.block { _ = try managedRange(of: block, in: shellText()) }
+        _ = try loginValue()
+    }
+
+    private func managedRange(of block: String, in text: String) throws -> Range<String.Index>? {
+        if let range = text.range(of: block) { return range }
+        guard !text.contains(marker) else { throw CommandError("managed .zshrc block changed, preserving your edits") }
+        return nil
+    }
+
     private func restore(_ saved: Saved, keeping before: Saved?) throws {
         if let installed = saved.installedApp, before?.installedApp == nil {
             try closed()
@@ -161,12 +178,12 @@ struct XcodesSettings {
         }
         if let block = saved.block, before?.block == nil {
             let text = try shellText()
-            if let range = text.range(of: block) {
+            if let range = try managedRange(of: block, in: text) {
                 var clean = text
                 clean.removeSubrange(range)
                 if clean.isEmpty && saved.createdShellFile { try FileManager.default.removeItem(atPath: rc) }
                 else { try clean.write(toFile: rc, atomically: true, encoding: .utf8) }
-            } else if text.contains(marker) { throw CommandError("managed .zshrc block changed, preserving your edits") }
+            }
         }
         if let before {
             try JSONEncoder().encode(before).write(to: URL(fileURLWithPath: record), options: .atomic)

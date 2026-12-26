@@ -26,9 +26,9 @@ public enum ShimTemplates {
             .map { String($0.dropFirst(toolMarker.count)) }
     }
 
-    /// The storage root in a script written by this tool. The caller renders the script again
+    /// A shell argument in a script written by this tool. The caller renders the script again
     /// with it and compares, so a wrong answer never makes a foreign script look like ours.
-    static func root(in body: String, after prefix: String, before suffix: String) -> String? {
+    static func argument(in body: String, after prefix: String, before suffix: String) -> String? {
         guard let start = body.range(of: prefix),
               let end = body.range(of: suffix, range: start.upperBound..<body.endIndex) else { return nil }
         let text = String(body[start.upperBound..<end.lowerBound])
@@ -37,14 +37,15 @@ public enum ShimTemplates {
     }
 
     /// True for a shim this tool wrote for this home, whatever storage root it names.
-    static func matchesInstalled(_ body: String, name: String, toolPath: String, config: StorageConfig) -> Bool {
-        guard let root = root(in: body, after: " --root ", before: " --home \(config.home.shellQuoted) \"$@\"") else { return false }
+    static func matchesInstalled(_ body: String, name: String, config: StorageConfig) -> Bool {
+        guard let root = argument(in: body, after: " --root ", before: " --home \(config.home.shellQuoted) \"$@\"") else { return false }
         let config = config.replacingRoot(root)
         if let original = self.toolPath(inShim: body) {
             return renderAll(config: config, toolPath: original).contains { $0.name == name && $0.body == body }
         }
-        // 0.3.3 lacked the marker. Accept only the exact old script for this installation.
-        let invocation = "\(toolPath.shellQuoted) wrap-"
+        // 0.3.3 lacked the marker. Accept only the exact old script, wherever that version was.
+        guard let original = argument(in: body, after: "exec ", before: " wrap-") else { return false }
+        let invocation = "\(original.shellQuoted) wrap-"
         let options = " --root \(config.root.shellQuoted) --home \(config.home.shellQuoted) \"$@\""
         var legacy = "#!/bin/zsh\nset -euo pipefail\n\n"
         if name == "xcrun" {

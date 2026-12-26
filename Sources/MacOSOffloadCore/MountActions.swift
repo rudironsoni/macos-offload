@@ -83,7 +83,8 @@ public struct MountActions {
             let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
             let scripted = try scriptConfig(config)
             let agent = MountLaunchdTemplates(config: scripted, toolPath: toolPath).userAgentPlist
-            let launchers = ToolLaunchers(config: scripted, ids: plan.target)
+            let launchers = ToolLaunchers(config: scripted, ids: plan.target,
+                                          optional: Set(Components.all.filter { $0.tier == .standard }.map(\.id)).subtracting(request.only ?? []))
             var undo: [() throws -> Void] = []
             var agentNotes: [String] = []
             // With a journal, its recovery owns the agent. Otherwise the undo below does.
@@ -595,6 +596,7 @@ public struct MountActions {
             }
 
             let config = try uninstallConfig(given, dryRun: dryRun)
+            if !dryRun, named.contains("xcode-apps") { try XcodesSettings(config: config, runner: runner).requireRemovable() }
             var journal = try beginRemoval(config: config, ids: named, dryRun: dryRun)
             var actions: [String] = []
             var removed: [String] = []
@@ -666,6 +668,7 @@ public struct MountActions {
             if !dryRun, scope != .system, !unload, try agentIsLoaded(config: config) {
                 throw CommandError("the mount agent is loaded. Run mounts uninstall --scope user --unload", exitCode: 78)
             }
+            if !dryRun, scope != .system { try XcodesSettings(config: config, runner: runner).requireRemovable() }
             var journal = try scope == .system ? nil : beginRemoval(config: config, ids: nil, unload: unload, dryRun: dryRun)
             do {
                 var actions = try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun) { id in
