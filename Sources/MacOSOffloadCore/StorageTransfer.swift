@@ -163,6 +163,59 @@ enum StorageTransfer {
         }
     }
 
+    /// Whether `original` also holds everything in `copy`, so that nothing is lost without it.
+    /// An `unfinished` copy may hold the start of a file. Permissions are not compared.
+    static func isContained(_ copy: String, in original: String, unfinished: Bool = false, image: Bool = false) throws -> Bool {
+        for name in try dataEntries(copy, image: image) {
+            let left = copy + "/" + name
+            let right = original + "/" + name
+            guard let a = try info(left), let b = try info(right), a.st_mode & S_IFMT == b.st_mode & S_IFMT else { return false }
+            let same: Bool
+            switch a.st_mode & S_IFMT {
+            case S_IFDIR: same = try isContained(left, in: right, unfinished: unfinished)
+            case S_IFLNK: same = try fm.destinationOfSymbolicLink(atPath: left) == fm.destinationOfSymbolicLink(atPath: right)
+            case S_IFREG:
+                same = a.st_size == b.st_size ? fm.contentsEqual(atPath: left, andPath: right)
+                    : try unfinished && a.st_size < b.st_size && isStart(left, of: right)
+            default: same = false
+            }
+            guard same else { return false }
+        }
+        return true
+    }
+
+    private static func isStart(_ part: String, of whole: String) throws -> Bool {
+        let a = try FileHandle(forReadingFrom: URL(fileURLWithPath: part))
+        let b = try FileHandle(forReadingFrom: URL(fileURLWithPath: whole))
+        defer { try? a.close(); try? b.close() }
+        while let chunk = try a.read(upToCount: 1 << 20), !chunk.isEmpty {
+            guard try b.read(upToCount: chunk.count) == chunk else { return false }
+        }
+        return true
+    }
+
+    /// Remove a copy this tool made, including folders without write permission and locked
+    /// files. Links are removed, never followed. A folder on another volume stops it.
+    static func removeTree(_ path: String, using files: FileManager = fm) throws {
+        guard let root = try info(path) else { return }
+        if (try? files.removeItem(atPath: path)) != nil { return }
+        func unlock(_ path: String) throws {
+            guard let node = try info(path) else { return }
+            guard node.st_dev == root.st_dev else { throw CommandError("another volume is mounted at \(path)") }
+            let locks = UInt32(UF_IMMUTABLE | UF_APPEND)
+            if node.st_flags & locks != 0 { _ = lchflags(path, node.st_flags & ~locks) }
+            if let none = acl_init(0) {
+                _ = acl_set_link_np(path, ACL_TYPE_EXTENDED, none)
+                acl_free(UnsafeMutableRawPointer(none))
+            }
+            guard node.st_mode & S_IFMT == S_IFDIR else { return }
+            _ = fchmodat(AT_FDCWD, path, node.st_mode & 0o7777 | S_IRWXU, AT_SYMLINK_NOFOLLOW)
+            for name in try fm.contentsOfDirectory(atPath: path) { try unlock(path + "/" + name) }
+        }
+        try unlock(path)
+        try files.removeItem(atPath: path)
+    }
+
     static func renameExclusive(_ source: String, _ target: String) throws {
         func move() -> Int32 { renamex_np(source, target, UInt32(RENAME_EXCL)) == 0 ? 0 : errno }
         var failure = move()

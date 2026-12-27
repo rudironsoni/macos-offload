@@ -38,7 +38,7 @@ extension XcodesCompatibilityActions {
         } catch {
             // After the disk went away the same path can be an empty folder on this Mac.
             if let node = try? StorageTransfer.info(folder), node.st_dev == device {
-                try? fileManager.removeItem(atPath: stage)
+                try? StorageTransfer.removeTree(stage, using: fileManager)
                 if case .success(nil) = Result(catching: { try StorageTransfer.info(stage) }) { throw error }
             }
             throw CommandError("\((error as? CommandError)?.message ?? error.localizedDescription)\n"

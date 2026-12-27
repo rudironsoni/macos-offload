@@ -263,7 +263,7 @@ private final class ReliabilityCallRecorder: @unchecked Sendable {
 }
 
 private func reliabilityTemporaryDirectory() throws -> String {
-    let path = "\(NSTemporaryDirectory())macos-offload-reliability-\(UUID().uuidString)"
+    let path = "\(testFolder)macos-offload-reliability-\(UUID().uuidString)"
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
     return path
 }

@@ -329,7 +329,8 @@ private func defaultInstallSkipsALauncherItCannotWrite(_ blocked: Blocked) throw
     #expect(world.attached.contains("devices"))
     #expect(world.saved()?.components?.contains("homebrew") == true)
     #expect(names(world.config.home + "/dotfiles").isEmpty)
-    #expect(names(folder) == (blocked == .ownScript ? ["brew"] : []))
+    // Launchers for the programs of this Mac can still go next to your own script.
+    if blocked != .ownScript { #expect(names(folder).isEmpty) }
     if blocked == .ownScript { #expect(text(folder + "/brew") == "mine") }
     // Repair works too, and asking for the component by name still reports the problem.
     _ = try world.install()

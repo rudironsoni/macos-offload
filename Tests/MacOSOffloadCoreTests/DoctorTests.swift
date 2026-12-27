@@ -221,7 +221,7 @@ private func createDoctorFixture(config: StorageConfig) throws {
 }
 
 private func temporaryDirectory() throws -> String {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory())
+    let url = URL(fileURLWithPath: testFolder)
         .appendingPathComponent("macos-offload-test-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url.path

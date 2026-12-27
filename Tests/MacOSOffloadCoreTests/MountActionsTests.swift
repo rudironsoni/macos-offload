@@ -363,14 +363,14 @@ private func mountHdiutilOutput(config: StorageConfig, only ids: Set<String>? = 
 }
 
 private func temporaryDirectory() throws -> String {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory())
+    let url = URL(fileURLWithPath: testFolder)
         .appendingPathComponent("macos-offload-mounts-test-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url.path
 }
 
 private func assertPlistLintPasses(_ plist: String) throws {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory())
+    let url = URL(fileURLWithPath: testFolder)
         .appendingPathComponent("macos-offload-mounts-test-\(UUID().uuidString).plist")
     try plist.write(to: url, atomically: true, encoding: .utf8)
     defer {
@@ -387,7 +387,7 @@ private func assertPlistLintPasses(_ plist: String) throws {
 }
 
 private func assertZshSyntaxPasses(_ script: String) throws {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory())
+    let url = URL(fileURLWithPath: testFolder)
         .appendingPathComponent("macos-offload-mounts-test-\(UUID().uuidString).zsh")
     try script.write(to: url, atomically: true, encoding: .utf8)
     defer {

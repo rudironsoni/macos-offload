@@ -234,7 +234,7 @@ func engineFixture() throws -> (StorageConfig, String) {
 }
 
 func engineTemporaryDirectory() throws -> String {
-    let path = "\(NSTemporaryDirectory())macos-offload-engine-\(UUID().uuidString)"
+    let path = "\(testFolder)macos-offload-engine-\(UUID().uuidString)"
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
     return URL(fileURLWithPath: path).standardizedFileURL.path
 }

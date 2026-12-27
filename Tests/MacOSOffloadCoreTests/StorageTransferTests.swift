@@ -131,13 +131,24 @@ func phaseFiveRealImagePreservesBothVersionsAcrossRestore() throws {
     let token = try #require(FileManager.default.contentsOfDirectory(atPath: config.mountUserBackupRoot).first)
     let backup = "\(config.mountUserBackupRoot)/\(token)/\(mount.id)/.marker"
     #expect(try String(contentsOfFile: backup, encoding: .utf8) == "original")
+    // The image still holds "changed". No backup holds that, so migration must not replace it.
+    try "edited".write(toFile: marker, atomically: true, encoding: .utf8)
     #expect(throws: CommandError.self) {
         try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false,
                             dryRun: false, components: request, localData: .migrate)
     }
     #expect(try actions.state.mounts().entry(at: path) == nil)
-    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "changed")
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "edited")
     #expect(!FileManager.default.fileExists(atPath: MountOperation.path(config)))
+    // With the same files on the Mac, the new backup holds all of the image.
+    try "changed".write(toFile: marker, atomically: true, encoding: .utf8)
+    _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false,
+                            dryRun: false, components: request, localData: .migrate)
+    #expect(try actions.state.mounts().entry(at: path) != nil)
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "changed")
+    #expect(try String(contentsOfFile: backup, encoding: .utf8) == "original")
+    _ = try actions.restore(config: config, dryRun: false)
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "changed")
 }
 
 /// Deliver the power messages to the production handler without sleeping the host.
@@ -280,12 +291,161 @@ func aReadOnlyFolderMovesAndKeepsItsMode(_ mode: Int, sameParent: Bool) throws {
     #expect(try String(contentsOfFile: target + "/file", encoding: .utf8) == "kept")
 }
 
+/// The first move and the retry both fail, because the parent refuses them.
 @Test func aReadOnlyFolderThatCannotMoveKeepsItsMode() throws {
-    let source = try engineTemporaryDirectory()
-    let target = try engineTemporaryDirectory()
+    let parent = try engineTemporaryDirectory()
+    let source = parent + "/source"
+    let target = try engineTemporaryDirectory() + "/target"
     let fm = FileManager.default
-    try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: source)
-    defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: source) }
+    try fm.createDirectory(atPath: source, withIntermediateDirectories: false)
+    for path in [source, parent] { try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: path) }
+    defer { for path in [parent, source] { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path) } }
     #expect(throws: CommandError.self) { try StorageTransfer.renameExclusive(source, target) }
     #expect(try StorageTransfer.info(source)!.st_mode & 0o777 == 0o555)
+}
+
+@Test func copiesKeepExtendedAttributesAccessListsAndLinkedFiles() throws {
+    let source = try engineTemporaryDirectory()
+    let copy = try engineTemporaryDirectory()
+    let file = source + "/file"
+    try "data".write(toFile: file, atomically: true, encoding: .utf8)
+    try FileManager.default.linkItem(atPath: file, toPath: source + "/second")
+    #expect(setxattr(file, "lab.note", "kept", 4, 0, 0) == 0)
+    let runner = SystemCommandRunner()
+    #expect(try runner.run("/bin/chmod", arguments: ["+a", "everyone deny delete", file], environment: [:]).succeeded)
+    defer { _ = try? runner.run("/bin/chmod", arguments: ["-R", "-N", source, copy], environment: [:]) }
+    try StorageTransfer.copy(source, to: copy)
+    #expect(getxattr(copy + "/file", "lab.note", nil, 0, 0, 0) == 4)
+    #expect(try runner.run("/bin/ls", arguments: ["-le", copy], environment: [:]).stdout.contains("deny delete"))
+    #expect(try String(contentsOfFile: copy + "/second", encoding: .utf8) == "data")
+}
+
+// MARK: - removing the local copy after a migration
+
+private func makeStubbornTree(_ path: String, outside: String) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(atPath: path + "/locked/inner", withIntermediateDirectories: true)
+    try "x".write(toFile: path + "/locked/inner/file", atomically: true, encoding: .utf8)
+    try "y".write(toFile: path + "/locked/fixed", atomically: true, encoding: .utf8)
+    try fm.createSymbolicLink(atPath: path + "/link", withDestinationPath: outside)
+    #expect(chflags(path + "/locked/fixed", UInt32(UF_IMMUTABLE)) == 0)
+    for folder in ["/locked/inner", "/locked"] {
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: path + folder)
+    }
+}
+
+@Test func removingATreeHandlesLockedItemsAndNeverFollowsLinks() throws {
+    let outside = try engineTemporaryDirectory()
+    try "kept".write(toFile: outside + "/file", atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: outside)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outside) }
+    let tree = try engineTemporaryDirectory() + "/tree"
+    try makeStubbornTree(tree, outside: outside)
+    try StorageTransfer.removeTree(tree)
+    #expect(try StorageTransfer.info(tree) == nil)
+    #expect(try StorageTransfer.info(outside)!.st_mode & 0o777 == 0o555)
+    #expect(try String(contentsOfFile: outside + "/file", encoding: .utf8) == "kept")
+}
+
+private func leftovers(_ mount: ManagedMount) throws -> [String] {
+    let folder = (mount.mountPoint as NSString).deletingLastPathComponent
+    return try FileManager.default.contentsOfDirectory(atPath: folder).filter { $0.contains(".offload-") }
+}
+
+@Test func aMigrationWithAReadOnlySubfolderFreesTheLocalDisk() throws {
+    let world = try ComponentWorld()
+    let mount = try #require(Components.mounts(ids: ["archives"], config: world.config).first)
+    let inner = mount.mountPoint + "/sub"
+    try FileManager.default.createDirectory(atPath: inner, withIntermediateDirectories: true)
+    try "data".write(toFile: inner + "/file", atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: inner)
+    _ = try world.install(ComponentRequest(only: ["archives"]), localData: .backupOnly)
+    #expect(try leftovers(mount).isEmpty)
+}
+
+@Test(arguments: [false, true])
+func repairRemovesOnlyALeftoverThatTheBackupHolds(extraFile: Bool) throws {
+    let world = try ComponentWorld()
+    let request = ComponentRequest(only: ["archives"])
+    let mount = try #require(Components.mounts(ids: ["archives"], config: world.config).first)
+    _ = try world.install(request)
+    let token = UUID().uuidString
+    let stage = mount.mountPoint + ".offload-" + token
+    let backup = world.config.mountUserBackupRoot + "/" + token + "/archives"
+    for folder in [stage, backup] {
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try "data".write(toFile: folder + "/file", atomically: true, encoding: .utf8)
+    }
+    // The earlier removal had already deleted this one.
+    try "gone".write(toFile: backup + "/deleted", atomically: true, encoding: .utf8)
+    if extraFile { try "new".write(toFile: stage + "/unknown", atomically: true, encoding: .utf8) }
+    let warning = world.status().checks.first { $0.status == .warn && $0.detail?.contains(stage) == true }
+    #expect(warning?.detail?.contains("mounts repair") == true)
+    _ = try world.install(dryRun: true)
+    #expect(try leftovers(mount).count == 1)
+    let actions = try world.install()
+    #expect(try leftovers(mount).isEmpty != extraFile)
+    #expect(actions.contains { $0.contains(stage) && $0.contains("Warning") } == extraFile)
+    #expect(FileManager.default.fileExists(atPath: backup + "/file"))
+    #expect(!world.status().checks.contains { $0.detail?.contains(stage) == true } != extraFile)
+}
+
+// MARK: - a second try after an interrupted migration
+
+@Test func onlyAPartialCopyIsContainedInTheOriginal() throws {
+    let original = try engineTemporaryDirectory()
+    let copy = try engineTemporaryDirectory()
+    func write(_ text: String, _ path: String) throws { try text.write(toFile: path, atomically: true, encoding: .utf8) }
+    try write("complete", original + "/a")
+    try write("another", original + "/b")
+    #expect(try StorageTransfer.isContained(copy, in: original))
+    try write("comp", copy + "/a")
+    #expect(try !StorageTransfer.isContained(copy, in: original))
+    #expect(try StorageTransfer.isContained(copy, in: original, unfinished: true))
+    for other in ["cOmp", "complete and more"] {
+        try write(other, copy + "/a")
+        #expect(try !StorageTransfer.isContained(copy, in: original, unfinished: true))
+    }
+    try write("complete", copy + "/a")
+    try write("mine", copy + "/c")
+    #expect(try !StorageTransfer.isContained(copy, in: original, unfinished: true))
+}
+
+/// The pretend image shows its files at the mount point once it is attached.
+private func worldWithImageFiles(_ files: [String: String]) throws -> (ComponentWorld, ManagedMount) {
+    let point = LockedBox("")
+    let world = try ComponentWorld { executable, arguments in
+        guard executable == "/usr/sbin/diskutil" else { return nil }
+        if arguments.first == "eject" {
+            for name in files.keys { try? FileManager.default.removeItem(atPath: point.value + "/" + name) }
+        }
+        guard arguments.starts(with: ["image", "attach", "--mountPoint"]) else { return nil }
+        for (name, text) in files {
+            chmod(point.value, 0o755)
+            try? text.write(toFile: point.value + "/" + name, atomically: true, encoding: .utf8)
+        }
+        return nil
+    }
+    let mount = try #require(Components.mounts(ids: ["archives"], config: world.config).first)
+    point.update { $0 = mount.mountPoint }
+    try FileManager.default.createDirectory(atPath: mount.mountPoint, withIntermediateDirectories: true)
+    try "complete".write(toFile: mount.mountPoint + "/a", atomically: true, encoding: .utf8)
+    return (world, mount)
+}
+
+@Test func migrationReplacesItsOwnUnfinishedCopy() throws {
+    let (world, mount) = try worldWithImageFiles(["a": "comp"])
+    let actions = try world.install(ComponentRequest(only: ["archives"]), localData: .migrate)
+    #expect(try String(contentsOfFile: mount.mountPoint + "/a", encoding: .utf8) == "complete")
+    #expect(actions.contains { $0.contains("Replaced the copy") })
+}
+
+@Test func migrationNeverReplacesOtherFilesInTheImage() throws {
+    let (world, mount) = try worldWithImageFiles(["mine": "only here"])
+    let failure = #expect(throws: CommandError.self) {
+        try world.install(ComponentRequest(only: ["archives"]), localData: .migrate)
+    }
+    #expect(try String(contentsOfFile: mount.mountPoint + "/a", encoding: .utf8) == "complete")
+    #expect(failure?.message.contains("--backup-only") == true)
+    #expect(failure?.message.contains(world.config.mountUserBackupRoot) == true)
 }

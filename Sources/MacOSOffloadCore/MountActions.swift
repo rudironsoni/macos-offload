@@ -938,6 +938,11 @@ public struct MountActions {
         }
         for managedMount in mounts {
             checks.append(symlinkCheck(managedMount))
+            for (path, backup) in leftovers(of: managedMount, config: config) {
+                checks.append(DoctorCheck(.warn, "Old local copy of \(managedMount.id) still uses space on this Mac", detail: backup == nil
+                    ? "\(path) has no backup on the SSD. Inspect it, then delete it yourself."
+                    : "\(path). Run mounts repair to remove it."))
+            }
             do {
                 try validateMountPaths(managedMount)
             } catch {

@@ -58,7 +58,8 @@ extension MountActions {
             try StorageTransfer.checkAPFS(config.root)
         }
         guard !sources.isEmpty else {
-            return try reconcileLocked(config: given, dryRun: dryRun, createImages: true, selection: selection, finish: finish)
+            actions += try reconcileLocked(config: given, dryRun: dryRun, createImages: true, selection: selection, finish: finish)
+            return actions + removeLeftovers(of: mounts, config: config, dryRun: dryRun)
         }
         try requireIdle(config)
         var bytes: Int64 = 0
@@ -82,6 +83,7 @@ extension MountActions {
             return try actions + reconcileLocked(config: given, dryRun: true, createImages: true, selection: selection, finish: finish)
         }
         try journal.save(config)
+        var cleared: [String] = []
         do {
             for mount in sources {
                 let path = mount.mountPoint
@@ -106,6 +108,9 @@ extension MountActions {
                     let backup = journal.backup(mount, config: config)
                     if policy == .migrate {
                         _ = try verifiedMountedIDs(mounts: [mount])
+                        if try clearUnfinishedCopy(in: mount, config: config) {
+                            cleared.append("Replaced the copy that was already in the \(mount.id) image. A backup holds all of its files")
+                        }
                         try StorageTransfer.copy(backup, to: mount.mountPoint, intoImage: true)
                         try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
                         _ = try verifiedMountedIDs(mounts: [mount])
@@ -118,28 +123,66 @@ extension MountActions {
                 try journal.save(config)
                 return try finish()
             }
+            actions += cleared
             try journal.finish(config)
             committed()
         } catch {
             try failAndUndo(error, journal, config, advice: policy == .migrate
-                ? "Inspect the images before retrying --migrate. An image that already holds files blocks a new migration." : nil)
+                ? "Then run the same command again. It replaces a copy in an image if a backup holds all of its files. If an image holds files that are in no backup, --migrate stops. Use --backup-only to mount that image as it is and keep the local files in UserBackups." : nil)
         }
-        // Only discard the temporary local source after commit, a fresh identity
-        // check and a final comparison. Never remove backups or images.
-        for mount in sources {
-            let stage = journal.stage(mount)
-            do {
-                let current = try state.mounts()
-                guard current.entry(at: stage) == nil, current.nested(under: stage).isEmpty,
-                      try StorageTransfer.info(stage)?.st_ino == journal.staged[mount.id],
-                      try detectVolume(of: config.root).uuid == uuid else { throw CommandError("storage changed") }
-                try StorageTransfer.verify(stage, journal.backup(mount, config: config))
-                try fileManager.removeItem(atPath: stage)
-            } catch {
-                actions.append("Check retained local staging path \(stage): \(describe(error))")
+        return actions + removeLeftovers(of: mounts, config: config, dryRun: false)
+    }
+
+    /// Local folders that an operation moved aside, by the backup that holds their files.
+    /// A staged copy of a failed restore has no backup.
+    func leftovers(of mount: ManagedMount, config: StorageConfig) -> [(path: String, backup: String?)] {
+        let folder = (mount.mountPoint as NSString).deletingLastPathComponent
+        let prefix = (mount.mountPoint as NSString).lastPathComponent + ".offload-"
+        return ((try? fileManager.contentsOfDirectory(atPath: folder)) ?? []).sorted().compactMap { name in
+            guard name.hasPrefix(prefix), let token = UUID(uuidString: String(name.dropFirst(prefix.count))) else { return nil }
+            let backup = config.mountUserBackupRoot + "/" + token.uuidString + "/" + mount.id
+            let held = (try? StorageTransfer.info(backup))?.map { $0.st_mode & S_IFMT == S_IFDIR } == true
+            return (folder + "/" + name, held ? backup : nil)
+        }
+    }
+
+    /// Free the local disk once an operation is committed. Remove a folder only if its backup
+    /// still holds every file in it. Never remove backups or images.
+    private func removeLeftovers(of mounts: [ManagedMount], config: StorageConfig, dryRun: Bool) -> [String] {
+        var actions: [String] = []
+        for mount in mounts {
+            for case let (stage, backup?) in leftovers(of: mount, config: config) {
+                if dryRun { actions.append("Remove the old local copy at \(stage) if its backup is complete"); continue }
+                do {
+                    try StorageTransfer.checkPath(stage, below: config.home)
+                    try StorageTransfer.checkPath(backup, below: config.root)
+                    let current = try state.mounts()
+                    guard current.entry(at: stage) == nil, current.nested(under: stage).isEmpty else { throw CommandError("a volume is mounted there") }
+                    guard try StorageTransfer.isContained(stage, in: backup) else { throw CommandError("it differs from its backup at \(backup)") }
+                    try StorageTransfer.removeTree(stage, using: fileManager)
+                } catch {
+                    actions.append("Warning: the old local copy at \(stage) still uses space on this Mac: \(describe(error)). Run mounts repair to try again, or compare it with the backup and delete it yourself.")
+                }
             }
         }
         return actions
+    }
+
+    /// A stopped migration leaves part of its copy in the image, and a restore leaves all of it.
+    /// Empty the image only if one backup holds everything in it.
+    private func clearUnfinishedCopy(in mount: ManagedMount, config: StorageConfig) throws -> Bool {
+        let names = try StorageTransfer.entries(mount.mountPoint, image: true)
+        guard !names.isEmpty else { return false }
+        let root = config.mountUserBackupRoot
+        let held = try fileManager.contentsOfDirectory(atPath: root).contains { token in
+            let backup = root + "/" + token + "/" + mount.id
+            guard UUID(uuidString: token) != nil, (try? StorageTransfer.checkPath(backup, below: config.root)) != nil,
+                  try StorageTransfer.info(backup) != nil else { return false }
+            return try StorageTransfer.isContained(mount.mountPoint, in: backup, unfinished: true, image: true)
+        }
+        guard held else { return false }
+        for name in names { try StorageTransfer.removeTree(mount.mountPoint + "/" + name) }
+        return true
     }
 
     func beginRemoval(config: StorageConfig, ids: [String]?, unload: Bool = false, dryRun: Bool) throws -> MountOperation? {
@@ -332,6 +375,12 @@ extension MountActions {
             } catch {
                 // A busy image must not strand unrelated local folders.
                 failures.append("\(mount.id): \(describe(error))")
+            }
+        }
+        if journal.kind == .install {
+            let copies = mounts.map { journal.backup($0, config: config) }.filter(fileManager.fileExists)
+            if !copies.isEmpty {
+                notes.append("The backup of this attempt stays on the SSD: \(copies.joined(separator: ", ")). Delete it yourself after you check that your local folders are complete.")
             }
         }
         guard failures.isEmpty else { throw CommandError((failures + notes).joined(separator: "\n")) }
