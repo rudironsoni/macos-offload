@@ -110,6 +110,8 @@ func phaseFiveRealImagePreservesBothVersionsAcrossRestore() throws {
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
     let marker = path + "/.marker"
     try "original".write(toFile: marker, atomically: true, encoding: .utf8)
+    let origin = "0081;65000000;Safari;11111111-1111-1111-1111-111111111111"
+    #expect(setxattr(marker, "com.apple.quarantine", origin, origin.utf8.count, 0, 0) == 0)
     defer {
         // Detach only this test's verified image if an assertion or operation failed.
         if (try? actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: path)) == true {
@@ -120,6 +122,7 @@ func phaseFiveRealImagePreservesBothVersionsAcrossRestore() throws {
     _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false,
                             dryRun: false, components: request, localData: .migrate)
     try #require(actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: path))
+    #expect(try leftovers(mount).isEmpty)
     #expect(try String(contentsOfFile: marker, encoding: .utf8) == "original")
     try "changed".write(toFile: marker, atomically: true, encoding: .utf8)
     _ = try actions.restore(config: config, dryRun: true)
@@ -472,6 +475,15 @@ private func worldWithImageFiles(_ files: [String: String]) throws -> (Component
     #expect(try !StorageTransfer.isContained(copy, in: original))
     note(original, "user.note", "1")
     #expect(try StorageTransfer.isContained(copy, in: original))
+    // Every copy to another volume gets a new value.
+    note(original, "com.apple.quarantine", "0081;65000000;Safari;")
+    note(copy, "com.apple.quarantine", "0081;6b314fc4;;")
+    #expect(try StorageTransfer.isContained(copy, in: original))
+    // A stopped copy can hold the start of a resource fork.
+    note(original, "com.apple.ResourceFork", "complete")
+    note(copy, "com.apple.ResourceFork", "comp")
+    #expect(try !StorageTransfer.isContained(copy, in: original))
+    #expect(try StorageTransfer.isContained(copy, in: original, unfinished: true))
 }
 
 @Test func removingATreeKeepsTheLocksOfAFileLinkedElsewhere() throws {

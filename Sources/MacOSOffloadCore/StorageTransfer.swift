@@ -171,7 +171,7 @@ enum StorageTransfer {
             let left = copy + "/" + name
             let right = original + "/" + name
             guard let a = try info(left), let b = try info(right), a.st_mode & S_IFMT == b.st_mode & S_IFMT,
-                  try attributesAreContained(left, in: right) else { return false }
+                  try attributesAreContained(left, in: right, unfinished: unfinished) else { return false }
             let same: Bool
             switch a.st_mode & S_IFMT {
             case S_IFDIR: same = try isContained(left, in: right, unfinished: unfinished)
@@ -201,7 +201,7 @@ enum StorageTransfer {
         }
     }
 
-    private static func attributesAreContained(_ copy: String, in original: String) throws -> Bool {
+    private static func attributesAreContained(_ copy: String, in original: String, unfinished: Bool) throws -> Bool {
         func failure() -> CommandError { CommandError("cannot read extended attributes of \(copy): \(String(cString: strerror(errno)))") }
         func value(_ path: String, _ name: String) -> Data? {
             let size = getxattr(path, name, nil, 0, 0, XATTR_NOFOLLOW)
@@ -215,11 +215,12 @@ enum StorageTransfer {
         guard size > 0 else { return true }
         var list = [UInt8](repeating: 0, count: size)
         guard list.withUnsafeMutableBytes({ listxattr(copy, $0.baseAddress, size, XATTR_NOFOLLOW) }) == size else { throw failure() }
-        // macOS adds these itself and does not let them be copied.
-        let system = ["com.apple.provenance", "com.apple.macl"]
+        // macOS sets these itself, and gives every copy its own quarantine value.
+        let system = ["com.apple.provenance", "com.apple.macl", "com.apple.quarantine"]
         for name in list.split(separator: 0).map({ String(decoding: $0, as: UTF8.self) }) where !system.contains(name) {
             guard let mine = value(copy, name) else { throw failure() }
-            guard value(original, name) == mine else { return false }
+            guard let theirs = value(original, name),
+                  mine == theirs || unfinished && name == XATTR_RESOURCEFORK_NAME && theirs.starts(with: mine) else { return false }
         }
         return true
     }

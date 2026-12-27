@@ -57,6 +57,17 @@ struct ToolStorage: Sendable {
         }
     }
 
+    /// The settings among `current` that this tool made. If its configuration cannot be read,
+    /// a folder on the disk that is not there counts too, because it cannot be used.
+    func madeSettings(_ current: [String: String], _ config: StorageConfig) -> [String] {
+        let saved = Result { try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) }
+        return settings.filter { key in
+            guard let value = current[key] else { return false }
+            if case .failure = saved, value.hasPrefix(config.root + "/"), !FileManager.default.fileExists(atPath: value) { return true }
+            return made(value, config, (try? saved.get()) ?? nil)
+        }
+    }
+
     private static let outsideHome = ".outside-home"
 
     var component: Component {
@@ -249,17 +260,19 @@ extension ToolStorage {
         return view
     }
 
-    /// A guess in doubt is yes. It only costs space on this Mac.
+    /// Not a full reader of these files. When in doubt the answer is yes, which only costs space
+    /// on this Mac.
     static func hasRelativePath(_ settings: String) -> Bool {
-        let lines = settings.split(whereSeparator: \.isNewline).filter { !$0.drop(while: \.isWhitespace).hasPrefix("#") }
-        return lines.contains { line in
-            line.contains(#/\b(target-dir|build-dir|directory|local-registry|path|paths|include)\s*=\s*\[?\s*(\{\s*path\s*=\s*)?["'](?!/)/#)
-                || line.contains(#/\brelative\s*=\s*true/#)
-                || line.matches(of: #/"([^"]*)"|'([^']*)'/#).contains {
-                    let value = $0.output.1 ?? $0.output.2 ?? ""
-                    return value.contains("/") && !value.hasPrefix("/") && !value.hasPrefix("-") && !value.contains("://")
-                }
-        }
+        let text = settings.split(whereSeparator: \.isNewline)
+            .filter { !$0.drop(while: \.isWhitespace).hasPrefix("#") }.joined(separator: "\n")
+        // Every key that holds a path, unless its value is one full path.
+        return text.contains(#/(?:^|[^A-Za-z0-9_-])(target-dir|build-dir|directory|local-registry|path|paths|include|cainfo|proxy-cainfo)["']?\s*=(?!\s*["']\/)/#)
+            || text.contains(#/(?:^|[^A-Za-z0-9_-])relative["']?\s*=\s*true/#)
+            // Programs, such as a linker, are paths only with a slash.
+            || text.matches(of: #/"([^"\n]*)"|'([^'\n]*)'/#).contains {
+                let value = $0.output.1 ?? $0.output.2 ?? ""
+                return value.contains("/") && !value.hasPrefix("/") && !value.hasPrefix("-") && !value.contains("://")
+            }
     }
 
     func apply(_ path: String, home: String, command: inout [String], env: inout [String:String]) throws {
@@ -357,8 +370,7 @@ extension MountActions {
                 let name = ids == ["homebrew"] ? "Homebrew" : ids.joined(separator: ",")
                 FileHandle.standardError.write(Data("macos-offload: \(name) storage unavailable, using normal cache\n".utf8))
                 (args, env) = (command, [:])
-                let saved = try? MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default)
-                unset = tools.flatMap { tool in tool.settings.filter { current[$0].map { tool.made($0, given, saved) } == true } }
+                unset = tools.flatMap { $0.madeSettings(current, given) }
             } else if let error = error as? CommandError, error.exitCode == 69 {
                 throw CommandError("\(ids.joined(separator: ",")) offline: \(error.message)", exitCode: 69)
             } else {
@@ -382,10 +394,8 @@ extension MountActions {
     public func toolEnvironment(config given: StorageConfig) -> (lines: [String], warning: String?) {
         let tools = ToolStorage.all.filter { ToolStorage.shellIDs.contains($0.id) }
         let current = ProcessInfo.processInfo.environment
-        let known = try? MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default)
-        func isOurs(_ key: String) -> Bool {
-            tools.contains { tool in tool.settings.contains(key) && current[key].map { tool.made($0, given, known) } == true }
-        }
+        let ours = Set(tools.flatMap { $0.madeSettings(current, given) })
+        func isOurs(_ key: String) -> Bool { ours.contains(key) }
         do {
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default) else { return ([], nil) }
             try MountOperation.requireClear(given)

@@ -916,7 +916,7 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
     let script = """
     #!/bin/sh
     echo x >> '\(count)'
-    [ "$(wc -l < '\(count)')" -lt 9 ] || { echo loop; exit 9; }
+    [ "$(wc -l < '\(count)')" -lt 20 ] || { echo loop; exit 9; }
     exec '\(c.shimDirectory)/pip3' "$@"
 
     """
@@ -925,7 +925,39 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
     let path = c.shimDirectory + ":" + manager + ":" + c.home + "/bin:/usr/bin:/bin"
     let result = try run("/usr/bin/env", ["pip3", "list"], environment: env.merging(["PATH": path]) { $1 })
     #expect(result.exitCode == 0 && result.stdout.contains("args=list\n"), "\(result)")
-    #expect(try String(contentsOfFile: count, encoding: .utf8) == "x\n")
+    #expect(try String(contentsOfFile: count, encoding: .utf8).count < 20)
+}
+
+/// `cargo lint` becomes cargo-lint in the same process, which may become cargo again.
+@Test func aProgramCanStartItsOwnLauncherAgain() throws {
+    let (_, c, env, _) = try launcherLab()
+    let first = c.home + "/first"
+    try FileManager.default.createDirectory(atPath: first, withIntermediateDirectories: true)
+    try "#!/bin/sh\n[ \"$1\" = lint ] && exec cargo real\necho \"first $*\"\n".write(toFile: first + "/cargo", atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: first + "/cargo")
+    let path = c.shimDirectory + ":" + first + ":" + c.home + "/bin:/bin"
+    let result = try run("/usr/bin/env", ["cargo", "lint"], environment: env.merging(["PATH": path]) { $1 })
+    #expect(result.exitCode == 0 && result.stdout == "first real\n", "\(result)")
+}
+
+@Test func cargoSettingsWithoutRelativePathsAreRecognized() {
+    for text in ["[alias]\nb = [\"build\", \"--release\"]", "[target.x]\nlinker = \"clang\"\nrustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]",
+                 "[build]\ntarget-dir = \"/abs\"\n# include = [\"x\"]", "[registries.a]\nindex = \"sparse+https://a/b/\"", "[net]\ngit-fetch-with-cli = true"] {
+        #expect(!ToolStorage.hasRelativePath(text), "\(text)")
+    }
+    for text in ["include = [\n  \"more.toml\",\n]", "paths = [ # mine\n  \"dep\",\n]", "[http]\ncainfo = \"ca.pem\"", "[build]\n\"target-dir\" = \"out\"",
+                 "build.target-dir = 'out'", "[[include]]\npath = \"a.toml\"", "[env]\nA = { value = \"x\", relative = true }", "[target.x]\nrunner = [\n\"bin/run\"]"] {
+        #expect(ToolStorage.hasRelativePath(text), "\(text)")
+    }
+}
+
+@Test func aDamagedConfigurationLeavesNoSettingForAMissingDisk() throws {
+    let (tool, c, env, _) = try launcherLab()
+    try FileManager.default.moveItem(atPath: c.root, toPath: c.root + "-offline")
+    try "broken".write(toFile: c.mountConfigurationPath, atomically: true, encoding: .utf8)
+    let shell = env.merging(["GOCACHE": c.root + "/Adopted/build"]) { $1 }
+    #expect(try run("/usr/bin/env", ["go"], environment: shell).stdout.contains("GOCACHE=\n"))
+    #expect(try run(tool, ["tools","env","--root",c.root,"--home",c.home], environment: shell).stdout == "unset GOCACHE\n")
 }
 
 @Test func aLauncherKeepsTheEnvironmentAndAcceptsAnyFolder() throws {

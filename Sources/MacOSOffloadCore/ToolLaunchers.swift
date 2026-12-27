@@ -35,17 +35,31 @@ struct ToolLaunchers {
         #!/bin/bash -p
         \(ShimTemplates.toolMarker)\(binary)
         # Plain names would replace exported variables. bash -p keeps all others, zsh does not.
-        # A version manager can start this launcher again in the same process. Then go on to
-        # the next program instead of starting that manager forever.
-        _offload_tried=
-        case "${MACOS_OFFLOAD_LAUNCHED:-}" in "$$:\(name):"*) _offload_tried="${MACOS_OFFLOAD_LAUNCHED#"$$:\(name):"}" ;; esac
+        # A version manager can start this launcher again in the same process, and so can a
+        # program such as cargo-lint. Only after five starts within ten seconds is it a loop.
+        # Then go on to the next program on PATH.
+        _offload_count=0 _offload_since= _offload_tried=
+        if [[ "${MACOS_OFFLOAD_LAUNCHED:-}" == "$$:\(name):"* ]]; then
+          _offload_tried="${MACOS_OFFLOAD_LAUNCHED#"$$:\(name):"}"
+          _offload_count="${_offload_tried%%:*}" _offload_tried="${_offload_tried#*:}"
+          _offload_since="${_offload_tried%%:*}" _offload_tried="${_offload_tried#*:}"
+          _offload_now="$(/bin/date +%s)"
+          if [[ "$_offload_count" != [1-9] && "$_offload_count" != [1-9][0-9] ]] || (( _offload_now - ${_offload_since:-$_offload_now} > 10 )); then
+            _offload_count=0 _offload_since= _offload_tried=
+          fi
+          _offload_since="${_offload_since:-$_offload_now}"
+        fi
         _offload_rest="$PATH:"
         while [[ -n "$_offload_rest" ]]; do
           _offload_program="${_offload_rest%%:*}/\(name)"
           _offload_rest="${_offload_rest#*:}"
           [[ "$_offload_program" == /* && -x "$_offload_program" && -f "$_offload_program" && ! "$_offload_program" -ef "$0" ]] || continue
-          [[ ":$_offload_tried:" != *":$_offload_program:"* ]] || continue
-          export MACOS_OFFLOAD_LAUNCHED="$$:\(name):$_offload_tried:$_offload_program"
+          if [[ ":$_offload_tried:" == *":$_offload_program:"* ]]; then
+            (( _offload_count < 5 )) || continue
+          else
+            _offload_tried="$_offload_tried:$_offload_program"
+          fi
+          export MACOS_OFFLOAD_LAUNCHED="$$:\(name):$(( _offload_count + 1 )):$_offload_since:$_offload_tried"
           if [[ -x \(binary.shellQuoted) && -f \(config.mountConfigurationPath.shellQuoted) && "${MACOS_OFFLOAD_SHIM_BYPASS:-}" != 1 ]]; then
             exec \(binary.shellQuoted) tools shim \(id) --home \(config.home.shellQuoted) --root \(root.shellQuoted) -- "$_offload_program" "$@"
           fi
