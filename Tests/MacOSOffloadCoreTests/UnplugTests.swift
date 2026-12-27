@@ -41,9 +41,16 @@ func aDiskPulledWhileInUseComesBackAtAnotherMountPoint() throws {
     try #require(flushed.map(\.path) == [config.mountArchivesMount, config.root] && flushed.allSatisfy { $0.error == nil }, "\(flushed)")
 
     try hdiutil("detach", "-force", first)
-    #expect(throws: CommandError.self) { try actions.reconcile(config: config, dryRun: false) }
-    #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: fm)?.state == .waitingForVolume)
-    #expect(try actions.state.mounts().entry(at: config.mountArchivesMount) == nil)
+    // macOS can answer for the image a little longer, and a mount that answers is never forced
+    // out. Try again, as the agent does.
+    let end = Date().addingTimeInterval(30)
+    repeat {
+        #expect(throws: CommandError.self) { try actions.reconcile(config: config, dryRun: false) }
+        #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: fm)?.state == .waitingForVolume)
+        if try actions.state.mounts().entry(at: config.mountArchivesMount) == nil { break }
+        Thread.sleep(forTimeInterval: 0.5)
+    } while Date() < end
+    try #require(try actions.state.mounts().entry(at: config.mountArchivesMount) == nil)
     // The bare folder refuses files, so nothing lands on the internal disk.
     #expect(throws: (any Error).self) { try "stray".write(toFile: marker, atomically: false, encoding: .utf8) }
 
