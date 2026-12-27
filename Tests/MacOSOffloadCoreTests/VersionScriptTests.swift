@@ -155,3 +155,22 @@ func releaseRejectsAVersionThatIsNotNewer(_ version: String) throws {
     #expect(result.status == 1 && result.output.isEmpty)
     #expect(try String(contentsOfFile: folder + "/CHANGELOG.md", encoding: .utf8) == text)
 }
+
+@Test func aRepeatedReleaseTakesItsNotesFromTheChangelog() throws {
+    let folder = try releaseRepository("## [1.0.0](https://x) (2027-01-01)\n\n- New\n\n## [0.3.3](https://x) (2026-07-26)\n\n### Fixes\n\n- Old\n")
+    func notes(_ tag: String) throws -> String {
+        try shell("'\(FileManager.default.currentDirectoryPath)/scripts/release-notes.sh' \(tag)", in: folder).output
+    }
+    #expect(try notes("v1.0.0") == "- New")
+    #expect(try notes("v0.3.3") == "### Fixes\n\n- Old")
+    #expect(try notes("v0.3").isEmpty)
+}
+
+/// A tag that is pushed before a failed build cannot be prepared again.
+@Test func aReleaseIsPushedOnlyAfterItsPackageIsBuiltAndChecked() throws {
+    let text = try String(contentsOfFile: FileManager.default.currentDirectoryPath + "/.github/workflows/prepare-release.yml", encoding: .utf8)
+    let order = try ["written-release.sh", "build-release", "shasum -a 256 -c", "git push --atomic", "action-gh-release"].map {
+        try #require(text.range(of: $0)).lowerBound
+    }
+    #expect(order == order.sorted())
+}

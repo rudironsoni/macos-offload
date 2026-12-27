@@ -266,13 +266,10 @@ extension ToolStorage {
         let text = settings.split(whereSeparator: \.isNewline)
             .filter { !$0.drop(while: \.isWhitespace).hasPrefix("#") }.joined(separator: "\n")
         // Every key that holds a path, unless its value is one full path.
-        return text.contains(#/(?:^|[^A-Za-z0-9_-])(target-dir|build-dir|directory|local-registry|path|paths|include|cainfo|proxy-cainfo)["']?\s*=(?!\s*["']\/)/#)
+        return text.contains(#/(?:^|[^A-Za-z0-9_-])(target-dir|build-dir|directory|local-registry|path|lockfile-path|dep-info-basedir|paths|include|cainfo|proxy-cainfo)["']?\s*=(?!\s*["']\/)/#)
             || text.contains(#/(?:^|[^A-Za-z0-9_-])relative["']?\s*=\s*true/#)
-            // Programs, such as a linker, are paths only with a slash.
-            || text.matches(of: #/"([^"\n]*)"|'([^'\n]*)'/#).contains {
-                let value = $0.output.1 ?? $0.output.2 ?? ""
-                return value.contains("/") && !value.hasPrefix("/") && !value.hasPrefix("-") && !value.contains("://")
-            }
+            // Programs are paths only with a slash. A list starts with the program.
+            || text.contains(#/(?:^|[^A-Za-z0-9_-])(linker|runner|ar|rustc|rustc-wrapper|rustc-workspace-wrapper|rustdoc|browser|credential-provider|global-credential-providers)["']?\s*=\s*\[?\s*["'](?!\/)[^"'\n]*\//#)
     }
 
     func apply(_ path: String, home: String, command: inout [String], env: inout [String:String]) throws {

@@ -942,7 +942,8 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
 
 @Test func cargoSettingsWithoutRelativePathsAreRecognized() {
     for text in ["[alias]\nb = [\"build\", \"--release\"]", "[target.x]\nlinker = \"clang\"\nrustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]",
-                 "[build]\ntarget-dir = \"/abs\"\n# include = [\"x\"]", "[registries.a]\nindex = \"sparse+https://a/b/\"", "[net]\ngit-fetch-with-cli = true"] {
+                 "[build]\ntarget-dir = \"/abs\"\n# include = [\"x\"]", "[registries.a]\nindex = \"sparse+https://a/b/\"", "[net]\ngit-fetch-with-cli = true",
+                 "rustflags = [\"-C\", \"link-arg=-fuse-ld=/opt/homebrew/bin/ld64.lld\"]", "[alias]\nx = \"run --manifest-path x/Cargo.toml --\""] {
         #expect(!ToolStorage.hasRelativePath(text), "\(text)")
     }
     for text in ["include = [\n  \"more.toml\",\n]", "paths = [ # mine\n  \"dep\",\n]", "[http]\ncainfo = \"ca.pem\"", "[build]\n\"target-dir\" = \"out\"",

@@ -63,8 +63,9 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
           NOTES: ${{ runner.temp }}/notes.md
         run: |
-          awk -v start="## [${TAG#v}](" '/^## / { on = index($0, start) == 1; next } on' CHANGELOG.md > "$NOTES"
-          if ! grep -q '[^[:space:]]' "$NOTES"; then echo "generate=true" >> "$GITHUB_OUTPUT"; fi
+          # A tag from before 1.0.0 does not have the script.
+          if [ -f scripts/release-notes.sh ]; then bash scripts/release-notes.sh "$TAG" > "$NOTES"; else : > "$NOTES"; fi
+          if [ ! -s "$NOTES" ]; then echo "generate=true" >> "$GITHUB_OUTPUT"; fi
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v3.0.1
