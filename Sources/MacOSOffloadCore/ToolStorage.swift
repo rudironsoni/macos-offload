@@ -40,8 +40,14 @@ struct ToolStorage: Sendable {
         .init("jetbrains", "JetBrains IDE system directory", .yolo)
     ]
 
+    /// Stores that need nothing but variables, for programs the launchers cannot reach.
+    static let shellIDs = ["uv", "go", "pip", "bun", "gradle"]
+
+    /// Everything `apply` can point at the store.
+    var settings: [String] { id == "go" ? ["GOCACHE", "GOMODCACHE"] : variables }
+
     var component: Component {
-        let offline = id == "homebrew" ? "brew uses its normal cache" :
+        let offline = tier == .standard ? "launched commands warn and use the normal \(id) folder on this Mac, tools run stops" :
             "managed \(id) commands stop until the SSD returns"
         return Component(id: id, title: title, tier: tier, whenUnplugged: offline) { _ in [] }
     }
@@ -181,12 +187,61 @@ extension ToolStorage {
         FileHandle.standardError.write(Data("macos-offload: \(file) overrides HOMEBREW_CACHE. Check brew --cache.\n".utf8))
     }
 
-    func apply(_ path: String, command: inout [String], env: inout [String:String]) throws {
+    /// Keep a tool's own file on this Mac and let the store point to it.
+    private func link(_ name: String, in store: String, to file: String, always: Bool = false) throws {
+        guard try StorageTransfer.info(store + "/" + name) == nil else { return }
+        guard try always || (try StorageTransfer.info(file)) != nil else { return }
+        // Another command can make the same link at the same time.
+        guard symlink(file, store + "/" + name) == 0 || errno == EEXIST else {
+            throw CommandError("cannot link \(file) into \(store): \(String(cString: strerror(errno)))")
+        }
+    }
+
+    /// Only the registry and its git checkouts take space. Sign-ins and installed programs stay
+    /// in ~/.cargo, where PATH finds them.
+    ///
+    /// Cargo reads `.cargo/config.toml` in every parent of the working folder and in its home.
+    /// Below the user's home it therefore finds the usual file already, and a link in the store
+    /// would apply it twice, which breaks list aliases. Elsewhere it needs the link. So there are
+    /// two views of one store, with the same registry and the same lock files.
+    private func cargoHome(_ store: String, home: String) throws -> String {
+        let local = home + "/.cargo"
+        try FileManager.default.createDirectory(atPath: local + "/bin", withIntermediateDirectories: true)
+        func linkUserFiles(_ folder: String) throws {
+            for name in ["bin", "credentials.toml", ".crates.toml", ".crates2.json"] {
+                try link(name, in: folder, to: local + "/" + name, always: true)
+            }
+            try link("credentials", in: folder, to: local + "/credentials")
+        }
+        try linkUserFiles(store)
+        let configs = ["config.toml", "config"]
+        func hasConfig(_ folder: String) throws -> Bool { try configs.contains { try StorageTransfer.info(folder + "/" + $0) != nil } }
+        let here = FileManager.default.currentDirectoryPath
+        let base = realpath(home, nil).map { pointer -> String in defer { free(pointer) }; return String(cString: pointer) } ?? home
+        if try !hasConfig(local) || hasConfig(store) || PathMatching.same(here, base) || PathMatching.isDescendant(here, of: base) { return store }
+        let view = store + "/.outside-home"
+        for folder in [store + "/registry", store + "/git", view] {
+            try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        }
+        for name in ["registry", "git", ".package-cache", ".package-cache-mutate", ".global-cache"] {
+            // Relative, because the disk can come back under another path.
+            try link(name, in: view, to: "../" + name, always: true)
+        }
+        try linkUserFiles(view)
+        for name in configs { try link(name, in: view, to: local + "/" + name) }
+        return view
+    }
+
+    func apply(_ path: String, home: String, command: inout [String], env: inout [String:String]) throws {
         for variable in variables { env[variable] = path }
         let name = (command[0] as NSString).lastPathComponent
         let args = command.dropFirst().prefix(while: { $0 != "--" })
         func has(_ option: String) -> Bool { args.contains { $0 == option || $0.hasPrefix(option + "=") } }
         switch id {
+        case "cargo": env["CARGO_HOME"] = try cargoHome(path, home: home)
+        case "gradle":
+            for file in ["gradle.properties", "init.gradle", "init.gradle.kts", "init.d"] { try link(file, in: path, to: home + "/.gradle/" + file) }
+        case "uv": if ProcessInfo.processInfo.environment["UV_LINK_MODE"] == nil { env["UV_LINK_MODE"] = "copy" } // clones cannot cross disks
         case "go":
             env["GOCACHE"] = path + "/build"
             env["GOMODCACHE"] = path + "/modules"
@@ -226,6 +281,11 @@ extension ToolStorage {
 extension MountActions {
     public func runTools(_ ids: [String], command: [String], config given: StorageConfig, shim: Bool) throws -> Never {
         let tools = ToolStorage.all.filter { ids.contains($0.id) }
+        let current = ProcessInfo.processInfo.environment
+        // Everything but these commands runs exactly as typed and never looks at the disk.
+        if shim, ids == ["swiftpm"], !["build", "test", "run", "package"].contains(command.dropFirst().first) {
+            try WrapperRunner().exec("/usr/bin/env", arguments: ["--"] + command, environment: [:])
+        }
         guard !command.isEmpty, !ids.isEmpty, tools.count == ids.count else {
             throw CommandError("unknown or repeated tool component", exitCode: 64)
         }
@@ -238,33 +298,74 @@ extension MountActions {
                 throw CommandError("install the requested components first: \(ids.joined(separator: ","))", exitCode: 78)
             }
             try MountOperation.requireClear(given)
-            let config = try resolvedConfig(given)
+            let config = try shim && isSavedRoot(given, saved) ? given : resolvedConfig(given)
             for tool in tools {
                 let path = try tool.directory(config, saved)
                 try tool.verify(path, config)
                 try tool.checkVM(path, config)
                 if tool.id == "homebrew" { tool.warnAboutHomebrewOverride(config, path: path) }
-                try tool.apply(path, command: &args, env: &env)
+                try tool.apply(path, home: config.home, command: &args, env: &env)
                 for child in env.values where child.hasPrefix(path + "/") {
                     try StorageTransfer.checkPath(child, below: path)
                     if try StorageTransfer.info(child) != nil { try tool.verify(child, config) }
                 }
             }
         }
+        var unset: [String] = []
         do {
             try prepare()
+            // Your own setting wins, unless it is one that tools env made. Homebrew and npm
+            // have their own settings files for this.
+            if shim, !["homebrew", "npm"].contains(ids[0]) {
+                for (key, value) in current where !value.isEmpty && !value.hasPrefix(given.root + "/") { env[key] = nil }
+            }
         } catch {
-            if shim && ids == ["homebrew"] {
-                // brew may be what reinstalls or repairs this tool. Never stop it.
-                FileHandle.standardError.write(Data("macos-offload: Homebrew storage unavailable, using normal cache\n".utf8))
+            if shim, tools.allSatisfy({ $0.tier == .standard }) {
+                // Everything in these stores can be made again, and brew may be what reinstalls
+                // or repairs this tool. Never stop a build over them.
+                let name = ids == ["homebrew"] ? "Homebrew" : ids.joined(separator: ",")
+                FileHandle.standardError.write(Data("macos-offload: \(name) storage unavailable, using normal cache\n".utf8))
                 (args, env) = (command, [:])
+                unset = tools.flatMap(\.settings).filter { current[$0]?.hasPrefix(given.root + "/") == true }.flatMap { ["-u", $0] }
             } else if let error = error as? CommandError, error.exitCode == 69 {
                 throw CommandError("\(ids.joined(separator: ",")) offline: \(error.message)", exitCode: 69)
             } else {
                 throw error
             }
         }
-        try WrapperRunner().exec("/usr/bin/env", arguments: ["--"] + args, environment: env)
+        try WrapperRunner().exec("/usr/bin/env", arguments: unset + ["--"] + args, environment: env)
+    }
+
+    /// The usual case, without the time that diskutil needs. Anything else gets the full check.
+    private func isSavedRoot(_ config: StorageConfig, _ saved: MountConfiguration) throws -> Bool {
+        guard config.root == saved.rootPath,
+              let uuid = try? URL(fileURLWithPath: config.root).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else { return false }
+        return uuid.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame
+    }
+
+    /// Shell lines for programs that no launcher can reach, such as pip in a virtual
+    /// environment and ./gradlew. Without the disk they remove what an earlier call set.
+    public func toolEnvironment(config given: StorageConfig) -> (lines: [String], warning: String?) {
+        let tools = ToolStorage.all.filter { ToolStorage.shellIDs.contains($0.id) }
+        let current = ProcessInfo.processInfo.environment
+        func isOurs(_ key: String) -> Bool { current[key]?.hasPrefix(given.root + "/") == true }
+        do {
+            guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default) else { return ([], nil) }
+            try MountOperation.requireClear(given)
+            let config = try resolvedConfig(given)
+            var env: [String:String] = [:]
+            for tool in tools where saved.components?.contains(tool.id) == true {
+                let path = try tool.directory(config, saved)
+                try tool.verify(path, config)
+                var command = [tool.id]
+                try tool.apply(path, home: config.home, command: &command, env: &env)
+            }
+            let own = env.filter { key, _ in isOurs(key) || current[key]?.isEmpty != false }
+            return (own.sorted { $0.key < $1.key }.map { "export \($0.key)=\($0.value.shellQuoted)" }, nil)
+        } catch {
+            return (tools.flatMap(\.settings).filter(isOurs).map { "unset \($0)" },
+                    "tool storage unavailable, using the normal caches: \(describe(error))")
+        }
     }
 
     public func transferTool(_ id: String, action: String, path: String, config given: StorageConfig,

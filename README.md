@@ -127,7 +127,9 @@ If a migration or restore fails, the tool tries to undo the changes, including t
 macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run
 ```
 
-Repeat without `--dry-run` to undo the unfinished operation. Keep the journal and any `.offload-<uuid>` folders until recovery finishes. Inspect retained staging copies before removing them yourself. If a copy failed, inspect the image before retrying migration. A partially populated image will block a new migration.
+Repeat without `--dry-run` to undo the unfinished operation. Keep the journal and any `.offload-<uuid>` folders until recovery finishes. After recovery, run the same `--migrate` command again. If the image already holds files and one backup holds all of them, the tool replaces that copy. This also covers a migration after a restore. If the image holds anything else, migration stops. Use `--backup-only` to mount such an image as it is and keep your local files in `UserBackups`. Each attempt keeps its own backup, so check your folders and delete backups you no longer need.
+
+After a successful migration the tool deletes the old local copy. If it cannot, it prints a warning, and `mounts status` shows the path until the copy is gone. `mounts repair` tries again. It only deletes a copy whose files are all in the backup.
 
 Save your work before running `macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"`. Preview with `--dry-run`. Eject shuts down simulators in managed device sets, waits for shutdown, then sends SIGTERM to your processes whose executables are on the external volume, including tools outside the storage root. It flushes and detaches the images before ejecting the disk. If eject fails, leave the disk connected.
 
@@ -158,19 +160,47 @@ The agent, status, flush, doctor and shims read the selection from `mounts.json`
 
 If adding components fails, the tool tries to detach the additions and restore the original folders and previous selection. If a mount stays busy, close the tool using it. Follow the recovery instructions when a journal remains.
 
-If a first install fails, the tool detaches what it mounted and forgets the selection. Images it created stay on the SSD. Fix the reported problem and run the same command again. After a failed `--migrate`, inspect the images first, because one that already holds files blocks a new migration. If a mount stays busy, close the tool using it. Run `mounts recover` when a journal remains. Without one, the whole selection stays recorded. Run `mounts repair` to finish or `mounts uninstall --scope user` to remove it.
+If a first install fails, the tool detaches what it mounted and forgets the selection. Images it created stay on the SSD. Fix the reported problem and run the same command again. This also works after a failed `--migrate`. If a mount stays busy, close the tool using it. Run `mounts recover` when a journal remains. Without one, the whole selection stays recorded. Run `mounts repair` to finish or `mounts uninstall --scope user` to remove it.
 
 ### Tool storage
 
-Homebrew, npm and npx keep their usual command names. Selecting `homebrew` installs a launcher at `~/.local/bin/brew`. Selecting `npm` installs `npm` and `npx` there. The launcher finds the next executable on PATH and checks the SSD identity on every invocation. It leaves the Homebrew prefix, `brew.env`, `.npmrc` and shell startup files alone.
+The default tools keep their usual command names. The tool installs launchers in `~/.local/bin` for `brew`, `cargo`, `uv`, `uvx`, `go`, `pip`, `pip3`, `swift`, `bun`, `bunx` and `gradle`. Selecting `npm` adds `npm` and `npx`. A launcher finds the next program of that name on PATH, checks the SSD identity and starts the program with its storage on the SSD. It leaves the Homebrew prefix, settings files and shell startup files alone.
 
-- Check `command -v brew`, `brew --cache` and `npm config get cache`. Put `~/.local/bin` before the package managers on PATH if needed. Absolute executable paths and applications with a separate PATH bypass the launchers. Homebrew settings files can override the cache location.
-- When its storage is unavailable, brew warns and uses its normal cache. This covers an absent SSD, an unfinished operation and a damaged configuration. The npm and npx launchers stop in all these cases, with exit code 69 when the SSD is absent. A running server started through npx may still need files in that cache. Stop it before ejecting.
-- Installation never overwrites an unrelated launcher. If `~/.local/bin` is a symlink or already holds your own `brew`, a default install warns, skips that launcher and sets up the rest. Naming the component with `--only`, or installing `npm`, reports an error instead. Uninstall removes only unchanged launchers. If the offload binary is missing, the launchers pass through to the underlying programs.
+Put `~/.local/bin` first on PATH. Except for `brew`, `npm` and `npx`, a launcher is only made for a program that is already installed. Run `mounts repair` after you install another one.
+
+Some programs do not go through a launcher, such as `pip` in a virtual environment, `python3 -m pip`, `./gradlew` and a `uv` that is installed in `~/.local/bin`. To cover them in your terminal, add this line to `~/.zshrc` with your own root:
+
+```sh
+eval "$(macos-offload tools env --root "/Volumes/YourExternalVolume")"
+```
+
+It sets the storage of uv, Go, pip, Bun and Gradle for that shell. If the SSD is absent, it warns and sets nothing. If you unplug the SSD while the shell is open, run the line again or open a new shell.
+
+- Your own setting wins if you already set a variable such as `GOCACHE` or `CARGO_HOME`. This does not apply to Homebrew and npm.
+- Cargo keeps sign-ins, `config.toml` and installed programs in `~/.cargo`. Gradle keeps `gradle.properties` and its init scripts in `~/.gradle`. The SSD holds links to them.
+- `swift` uses the SSD for `build`, `test`, `run` and `package`. Everything else runs exactly as typed.
+- Applications such as Xcode and Android Studio do not use the launchers.
+
+**Free the old caches.** Existing caches stay on the Mac. You can delete them, because the tools download or build them again. Run these commands with `MACOS_OFFLOAD_SHIM_BYPASS=1` in front, in a shell without the `tools env` line:
+
+| Tool | Command |
+| --- | --- |
+| Homebrew | `brew cleanup --prune=all -s` |
+| Go | `go clean -cache -modcache` |
+| uv | `uv cache clean` |
+| pip | `pip cache purge` |
+| Bun | `bun pm cache rm` |
+| Cargo | `rm -rf ~/.cargo/registry ~/.cargo/git` |
+| Gradle | `rm -rf ~/.gradle/caches ~/.gradle/wrapper/dists` |
+| SwiftPM | `rm -rf ~/Library/Caches/org.swift.swiftpm` |
+
+- Check `command -v brew`, `brew --cache` and `go env GOCACHE`. Absolute executable paths and applications with a separate PATH bypass the launchers. Homebrew settings files can override the cache location.
+- When their storage is unavailable, the launchers of default tools warn and use the normal folders on the Mac. This covers an absent SSD, an unfinished operation and a damaged configuration. The npm and npx launchers stop in all these cases, with exit code 69 when the SSD is absent. A running server started through npx may still need files in that cache. Stop it before ejecting.
+- Installation never overwrites an unrelated launcher. If `~/.local/bin` is a symlink or already holds your own program, the install warns, skips that launcher and sets up the rest. Naming `homebrew` with `--only`, or installing `npm`, reports an error instead. Uninstall removes only unchanged launchers. If the offload binary is missing, the launchers pass through to the underlying programs.
 
 If a tool store or the installer directory is missing, the images still mount. `mounts status` names the missing folder and `mounts repair` checks it again. Repair recreates missing caches, but not folders that you adopted.
 
-Tool stores are ordinary directories under `$MACOS_OFFLOAD_ROOT/Tools`. Select them using the same profile and component flags as mounts. For the other tools, use `tools run` to apply settings to one command and its children. The command stops before starting the child if a selected store is unavailable. Commands launched separately keep their own settings.
+Tool stores are ordinary directories under `$MACOS_OFFLOAD_ROOT/Tools`. Select them using the same profile and component flags as mounts. For the YOLO tools other than npm, use `tools run` to apply settings to one command and its children. The command stops before starting the child if a selected store is unavailable. Commands launched separately keep their own settings.
 
 New Homebrew, Go, pip, uv, SwiftPM and Bun cache folders use `ID.noindex` as a Spotlight hint. The tool asks macOS to exclude these folders from backups and warns if it cannot verify the flag. Existing and adopted folders keep their names and settings. The tool leaves Spotlight privacy settings, the volume itself, Archives, devices, models, VM disks and `UserBackups` alone. Check your backup coverage separately before trusting the SSD with irreplaceable files.
 
@@ -335,7 +365,7 @@ macos-offload mounts verify \
 - a folder of any component in your home contains anything, or is a symbolic link
 - a `macos-offload` LaunchAgent is installed or loaded, or `mounts.json` or `mount-state.json` already exists
 - a managed path is mounted or linked, the mount table is unreadable, or launchd cannot confirm that both agents are absent
-- an operation journal, saved Xcodes settings or an existing `~/.local/bin/brew` launcher is present
+- an operation journal, saved Xcodes settings or an existing launcher in `~/.local/bin` is present
 
 In both modes the scratch folder is kept, its path is printed, and the command exits non-zero when uninstall fails, when `Xcode/UserBackups` exists (even if empty), when the scratch directory changes identity, or when a mount or attachment remains. In `e2e` mode the same happens when the LaunchAgent is still loaded after uninstall. Remove it yourself after you have looked inside.
 

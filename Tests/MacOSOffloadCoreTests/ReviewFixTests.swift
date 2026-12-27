@@ -268,15 +268,17 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
     #expect(world.saved() == nil)
 }
 
-@Test func failedFirstMigrationSaysToInspectTheImagesBeforeARetry() throws {
+@Test func failedFirstMigrationSaysHowToRetry() throws {
     let world = try ComponentWorld()
     world.failAttach = ["archives"]
     try put("original", at: world.config.mountArchivesMount + "/marker")
     let error = #expect(throws: CommandError.self) { try world.install(ComponentRequest(only: ["archives"]), localData: .migrate) }
-    #expect(error?.message.contains("Inspect the images before retrying --migrate") == true)
-    #expect(error?.message.contains("same command again") == false)
+    #expect(error?.message.contains("run the same command again") == true)
     #expect(text(world.config.mountArchivesMount + "/marker") == "original")
     #expect(world.saved() == nil)
+    world.failAttach = []
+    _ = try world.install(ComponentRequest(only: ["archives"]), localData: .migrate)
+    #expect(text(world.config.mountArchivesMount + "/marker") == "original")
 }
 
 @Test func failedFirstInstallRemovesTheAgentItWrote() throws {

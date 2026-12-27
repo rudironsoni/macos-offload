@@ -235,6 +235,13 @@ public struct MountVerification {
             (config.applicationSupportDirectory + "/xcodes-settings.json", "saved Xcodes settings"),
             (config.home + "/.local/bin/brew", "an existing Homebrew launcher")
         ]
+        for (_, name) in ToolLaunchers.commands where name != "brew" {
+            let path = config.home + "/.local/bin/" + name
+            // A program can live here too. Only a launcher of this tool counts.
+            if let text = try? String(contentsOfFile: path, encoding: .utf8), ShimTemplates.toolPath(inShim: text) != nil {
+                findings.append("\(path) exists (an existing launcher)")
+            }
+        }
         for (path, meaning) in installFiles where itemExists(path) {
             findings.append("\(path) exists (\(meaning))")
         }

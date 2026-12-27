@@ -500,7 +500,7 @@ struct CLI {
     private func mountsVerify(arguments: inout Arguments) throws {
         let modeValue = arguments.popOption("--mode") ?? "user"
         guard let mode = MountVerificationMode(rawValue: modeValue) else {
-            throw CommandError("expected verification mode: user, system, or e2e", exitCode: 64)
+            throw CommandError("expected verification mode: user or e2e", exitCode: 64)
         }
 
         let environment = ProcessInfo.processInfo.environment
@@ -542,8 +542,17 @@ struct CLI {
     }
 
     private func tools(arguments: inout Arguments) throws {
-        guard let action = arguments.popCommand(), let id = arguments.popCommand() else {
-            throw CommandError("expected tools run ID[,ID] -- COMMAND or tools adopt|import|export ID PATH", exitCode: 64)
+        let action = arguments.popCommand()
+        if action == "env" {
+            let config = try makeConfig(arguments: &arguments)
+            try arguments.rejectUnknown()
+            let shell = MountActions().toolEnvironment(config: config)
+            if let warning = shell.warning { FileHandle.standardError.write(Data("macos-offload: \(warning)\n".utf8)) }
+            shell.lines.forEach { print($0) }
+            return
+        }
+        guard let action, let id = arguments.popCommand() else {
+            throw CommandError("expected tools env or tools run ID[,ID] -- COMMAND or tools adopt|import|export ID PATH", exitCode: 64)
         }
         let storage = MountActions()
         if action == "run" || action == "shim" {
@@ -914,12 +923,13 @@ struct CLI {
               macos-offload eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
-              macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
+              macos-offload mounts verify --scratch-root PATH [--mode user|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-sim-delete]
               macos-offload mounts compact [--only ID,...] [--root PATH] [--home PATH] [--dry-run]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
               macos-offload components [--home PATH] [--json]
               macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+              macos-offload tools env [--root PATH] [--home PATH]
               macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]
               macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
               macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]
@@ -977,7 +987,7 @@ struct CLI {
               macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
-              macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
+              macos-offload mounts verify --scratch-root PATH [--mode user|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-sim-delete]
               macos-offload mounts compact [--only ID,...] [--root PATH] [--home PATH] [--dry-run]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]

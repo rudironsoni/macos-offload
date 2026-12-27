@@ -105,7 +105,7 @@ macos-offload uninstall-launchd [--root PATH] [--home PATH] [--scope user|system
 macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
 macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
 macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
-macos-offload mounts verify --scratch-root PATH [--mode user|system|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-system] [--allow-sim-delete]
+macos-offload mounts verify --scratch-root PATH [--mode user|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-sim-delete]
 macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
 macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
 macos-offload eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
@@ -133,9 +133,11 @@ macos-offload components [--home PATH] [--json]</code></pre>
 
         <h2>Tool storage</h2>
         <pre><code>macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
+macos-offload tools env [--root PATH] [--home PATH]
 macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]</code></pre>
-        <p>Use <code>components</code> to list the IDs and macOS requirements. The JSON fields <code>minimumMacOS</code> and <code>supported</code> describe the OS version check. Select <code>homebrew</code> or <code>npm</code> to install launchers for brew or npm and npx in <code>~/.local/bin</code>. This directory must precede the tools on PATH. With the disk absent, brew falls back to its normal cache. npm and npx stop. The launchers leave user configuration files alone.</p>
-        <p>For other commands, use <code>tools run</code> to set storage for the child process. For example, <code>macos-offload tools run go -- go env GOCACHE</code> prints the chosen build cache. A missing store blocks the command. Use <code>adopt</code> for an existing directory under the root. Import and export verify copies and preserve originals. Export first if you need a local copy before uninstall.</p>
+        <p>Use <code>components</code> to list the IDs and macOS requirements. The JSON fields <code>minimumMacOS</code> and <code>supported</code> describe the OS version check. A default install makes launchers in <code>~/.local/bin</code> for brew, cargo, uv, uvx, go, pip, pip3, swift, bun, bunx and gradle, if the program is installed. Selecting <code>npm</code> adds npm and npx. This directory must precede the tools on PATH. With the disk absent, the default tools warn and use their normal folders. npm and npx stop. The launchers leave user configuration files alone.</p>
+        <p><code>tools env</code> prints shell settings for programs that no launcher reaches, such as <code>./gradlew</code> and pip in a virtual environment. Add <code>eval "$(macos-offload tools env --root PATH)"</code> to <code>~/.zshrc</code>.</p>
+        <p>For one command, or for the YOLO tools, use <code>tools run</code> to set storage for the child process. For example, <code>macos-offload tools run go -- go env GOCACHE</code> prints the chosen build cache. A missing store blocks the command. Use <code>adopt</code> for an existing directory under the root. Import and export verify copies and preserve originals. Export first if you need a local copy before uninstall.</p>
         <p>Use each VM product to move its own disks. Stop virtual machines before adopting their directories or ejecting. A managed Docker Desktop or OrbStack launch checks the configured path and disk file. Direct GUI launches bypass these checks.</p>
 
         <h2>xcodes compatibility</h2>

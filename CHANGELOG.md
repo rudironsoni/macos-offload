@@ -10,6 +10,9 @@
 - Restore the replaced agent file when an install or repair fails, and start the agent again if it ran before. Wait for the old agent to stop before loading the new one. Forget the selection of a failed first install.
 - Mount images even when a tool store or the installer directory is missing, then report the missing folder.
 - Update shims and launchers after a storage root change. Run the real tools when shims outlive an uninstall and the disk is absent.
+- Give cargo, uv, Go, pip, SwiftPM, Bun and Gradle launchers that use the SSD and fall back to the normal folders without it. Add `tools env` for programs that launchers cannot reach.
+- Delete the old local copy after a migration even if it contains read-only folders or locked files. Report a leftover copy in `mounts status` and remove it with `mounts repair`.
+- Let an interrupted migration run again. Replace its unfinished copy in the image if a backup holds all of it.
 - Skip sockets and pipes in copies and list them. Remove the time limit from compaction.
 - Ignore the mount agent of another home during install, uninstall and verification.
 - Never eject a reconnected SSD that got the disk number of an image left behind by its unplug.
@@ -18,7 +21,7 @@
 - Let `xcodes` ask for input and receive Ctrl-C. Remove failed Xcode and runtime copies, or name what could not be removed.
 - Warn when `xcodes` would download through the internal disk because aria2 is missing, and stop when that disk is too full.
 - Hold Ctrl-C while a repair replaces the running agent. Show in `mounts status` when the agent does not run.
-- Replace shims written by 0.3.3 after the tool has moved. Skip the Homebrew launcher in a default install when `~/.local/bin` is not writable by this tool.
+- Replace shims written by 0.3.3 after the tool has moved. Skip a launcher that cannot be written in a default install and say so.
 - Check Xcodes.app and the managed `.zshrc` block before an uninstall or restore detaches anything.
 - Protect the `testing` and `previews` device sets of simctl when their folders are managed.
 - Create replacement simulators and complete requested checks before deleting the original by UDID.

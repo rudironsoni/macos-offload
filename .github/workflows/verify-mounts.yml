@@ -4,13 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Verification mode: user, system, or e2e"
+        description: "Verification mode: user or e2e"
         required: true
         default: user
         type: choice
         options:
           - user
-          - system
           - e2e
       scratch_root:
         description: "Dedicated scratch root on a writable external volume"
@@ -71,9 +70,6 @@ jobs:
           fi
           if [ "$MACOS_OFFLOAD_VERIFY_KEEP_ARTIFACTS" = "true" ]; then
             args+=("--keep-artifacts")
-          fi
-          if [ "$VERIFY_MODE" = "system" ]; then
-            args+=("--allow-system")
           fi
           if [ "$VERIFY_MODE" = "e2e" ]; then
             args+=("--allow-sim-delete")

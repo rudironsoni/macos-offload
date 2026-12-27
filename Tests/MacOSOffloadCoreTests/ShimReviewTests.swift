@@ -408,7 +408,7 @@ private final class ReviewRecordingRunner: CommandRunning, @unchecked Sendable {
 }
 
 private func reviewTemporaryDirectory() throws -> String {
-    let path = "\(NSTemporaryDirectory())macos-offload-review-\(UUID().uuidString)"
+    let path = "\(testFolder)macos-offload-review-\(UUID().uuidString)"
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
     return path
 }
@@ -780,4 +780,117 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     try "broken".write(toFile: c.mountConfigurationPath, atomically: true, encoding: .utf8)
     #expect(try shim("homebrew").stdout == "local")
     #expect(try shim("npm").exitCode == 78)
+}
+
+// MARK: - launchers for the other default tools
+
+private let launcherNames = ["brew","cargo","uv","uvx","go","pip","pip3","swift","bun","bunx","gradle"]
+private let launcherVariables = ["CARGO_HOME","UV_CACHE_DIR","GOCACHE","GOMODCACHE","PIP_CACHE_DIR","BUN_INSTALL_CACHE_DIR","GRADLE_USER_HOME"]
+
+/// Programs that print their settings and arguments, and an install that found them on PATH.
+private func launcherLab(programs: [String] = launcherNames) throws -> (tool: String, config: StorageConfig, env: [String: String], install: Output) {
+    let (tool, c) = try selectedTool(standardTools)
+    let bin = c.home + "/bin"
+    try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+    let print = launcherVariables.map { "echo \"\($0)=$\($0)\"" }.joined(separator: "\n")
+    for name in programs {
+        try "#!/bin/sh\n\(print)\necho \"args=$*\"\n".write(toFile: bin + "/" + name, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin + "/" + name)
+    }
+    // Only these programs exist, so that the result does not depend on this Mac.
+    var env = ["PATH": c.shimDirectory + ":" + bin + ":/bin", "HOME": c.home]
+    for name in launcherVariables { env[name] = "" }
+    let install = try run(tool, ["mounts","install","--scope","user","--root",c.root,"--home",c.home], environment: env)
+    try #require(install.exitCode == 0)
+    return (tool, c, env, install)
+}
+
+@Test func everyDefaultToolUsesTheDiskUnderItsOwnName() throws {
+    let (tool, c, env, install) = try launcherLab()
+    #expect(!install.stdout.contains("first on PATH"))
+    let store = c.root + "/Tools/"
+    for (name, line) in [("cargo","CARGO_HOME=\(store)cargo"), ("uv","UV_CACHE_DIR=\(store)uv"), ("uvx","UV_CACHE_DIR=\(store)uv"),
+                         ("go","GOCACHE=\(store)go/build"), ("go","GOMODCACHE=\(store)go/modules"), ("pip","PIP_CACHE_DIR=\(store)pip"),
+                         ("pip3","PIP_CACHE_DIR=\(store)pip"), ("bun","BUN_INSTALL_CACHE_DIR=\(store)bun"),
+                         ("bunx","BUN_INSTALL_CACHE_DIR=\(store)bun"), ("gradle","GRADLE_USER_HOME=\(store)gradle")] {
+        let result = try run("/usr/bin/env", [name, "a b"], environment: env)
+        #expect(result.stdout.contains(line + "\n") && result.stdout.contains("args=a b"), "\(name): \(result)")
+        #expect(result.stderr.isEmpty)
+    }
+    #expect(try run("/usr/bin/env", ["swift","build","-v"], environment: env).stdout.contains("args=build --cache-path \(store)swiftpm -v\n"))
+    #expect(try run("/usr/bin/env", ["swift","--version"], environment: env).stdout.contains("args=--version\n"))
+
+    // Your own setting wins.
+    let own = try run("/usr/bin/env", ["go"], environment: env.merging(["GOCACHE": "/mine"]) { $1 })
+    #expect(own.stdout.contains("GOCACHE=/mine\n") && own.stdout.contains("GOMODCACHE=\(store)go/modules\n"))
+
+    // Without the disk everything still runs, also in a shell that has the settings of tools env.
+    try FileManager.default.moveItem(atPath: c.root, toPath: c.root + "-offline")
+    for name in launcherNames {
+        let result = try run("/usr/bin/env", [name, "build"], environment: env.merging(["GOCACHE": store + "go/build"]) { $1 })
+        #expect(result.exitCode == 0 && result.stdout.contains("args=build\n"), "\(name): \(result)")
+        #expect(!result.stdout.contains(c.root) || name != "go")
+        #expect(result.stderr.contains("using normal cache"))
+    }
+    #expect(try run("/usr/bin/env", ["swift","--version"], environment: env).stderr.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: c.root))
+    try FileManager.default.moveItem(atPath: c.root + "-offline", toPath: c.root)
+
+    #expect(try run(tool, ["mounts","uninstall","--scope","user","--root",c.root,"--home",c.home], environment: env).exitCode == 0)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: c.shimDirectory).isEmpty)
+}
+
+/// Scripts look for these names to learn whether a program is installed.
+@Test func aLauncherIsOnlyMadeForAProgramThatExists() throws {
+    let (tool, c, env, install) = try launcherLab(programs: ["go", "uv"])
+    let folder = c.shimDirectory
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder).sorted() == ["brew", "go", "uv"])
+    #expect(install.stdout.contains("cargo, uvx, pip, pip3, swift, bun, bunx, gradle, not found on PATH"))
+    // A uv installed in this very folder stays, even when uv is asked for by name.
+    try FileManager.default.removeItem(atPath: folder + "/uv")
+    try "mine".write(toFile: folder + "/uv", atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder + "/uv")
+    let again = try run(tool, ["mounts","install","--only","uv","--scope","user","--root",c.root,"--home",c.home], environment: env)
+    #expect(again.exitCode == 0 && again.stdout.contains("tools env"))
+    #expect(try String(contentsOfFile: folder + "/uv", encoding: .utf8) == "mine")
+}
+
+@Test func shellSettingsReachOtherProgramsAndLeaveWithTheDisk() throws {
+    let (tool, c, env, _) = try launcherLab()
+    let ask = ["tools","env","--root",c.root,"--home",c.home]
+    let shell = env.merging(["PIP_CACHE_DIR": "/mine"]) { $1 }
+    let on = try run(tool, ask, environment: shell)
+    let after = try run("/bin/sh", ["-c", on.stdout + "echo \"$GRADLE_USER_HOME|$GOCACHE|$PIP_CACHE_DIR|$CARGO_HOME\""], environment: shell)
+    #expect(after.stdout == "\(c.root)/Tools/gradle|\(c.root)/Tools/go/build|/mine|\n")
+    try FileManager.default.moveItem(atPath: c.root, toPath: c.root + "-offline")
+    let off = try run(tool, ask, environment: env.merging(["GRADLE_USER_HOME": c.root + "/Tools/gradle"]) { $1 })
+    #expect(off.exitCode == 0 && off.stdout == "unset GRADLE_USER_HOME\n" && off.stderr.contains("normal caches"))
+}
+
+@Test func movedCargoAndGradleHomesKeepTheirSettingsOnThisMac() throws {
+    let (_, c, env, _) = try launcherLab()
+    let files = FileManager.default
+    for (path, text) in [("/.cargo/config.toml","[alias]"), ("/.cargo/credentials.toml","secret"), ("/.gradle/gradle.properties","key")] {
+        try files.createDirectory(atPath: (c.home + path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try text.write(toFile: c.home + path, atomically: true, encoding: .utf8)
+    }
+    func home(_ name: String, _ key: String, in folder: String) throws -> String {
+        let result = try run("/bin/sh", ["-c", "cd \"$0\" && exec \(name)", folder], environment: env)
+        let line = try #require(result.stdout.split(separator: "\n").first { $0.hasPrefix(key + "=") })
+        return String(line.dropFirst(key.count + 1))
+    }
+    func isLinked(_ path: String, _ target: String) -> Bool { (try? files.destinationOfSymbolicLink(atPath: path)) == target }
+    let inside = try home("cargo", "CARGO_HOME", in: c.home)
+    let outside = try home("cargo", "CARGO_HOME", in: c.root)
+    #expect(inside == c.root + "/Tools/cargo" && outside != inside)
+    // Cargo finds the file itself below the home. A second link there would break list aliases.
+    #expect(!files.fileExists(atPath: inside + "/config.toml"))
+    #expect(isLinked(outside + "/config.toml", c.home + "/.cargo/config.toml"))
+    #expect(isLinked(outside + "/registry", "../registry"))
+    #expect(isLinked(outside + "/.package-cache", "../.package-cache"))
+    for folder in [inside, outside] {
+        #expect(isLinked(folder + "/bin", c.home + "/.cargo/bin"))
+        #expect(isLinked(folder + "/credentials.toml", c.home + "/.cargo/credentials.toml"))
+    }
+    #expect(isLinked(try home("gradle", "GRADLE_USER_HOME", in: c.root) + "/gradle.properties", c.home + "/.gradle/gradle.properties"))
 }

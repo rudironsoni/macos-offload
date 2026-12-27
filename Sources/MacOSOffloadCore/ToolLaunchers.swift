@@ -11,7 +11,23 @@ struct ToolLaunchers {
     var optional: Set<String> = []
     private var directory: String { config.home + "/.local/bin" }
     private var commands: [(String,String)] {
-        [("homebrew","brew"),("npm","npm"),("npm","npx")].filter { ids.contains($0.0) }
+        Self.commands.filter { ids.contains($0.0) }
+    }
+    static let commands = [("homebrew","brew"),("cargo","cargo"),("uv","uv"),("uv","uvx"),("go","go"),("pip","pip"),("pip","pip3"),
+                           ("swiftpm","swift"),("bun","bun"),("bun","bunx"),("gradle","gradle"),("npm","npm"),("npm","npx")]
+    /// Only made for a program that exists, because scripts look for these names to learn
+    /// whether it does. `tools run` and `tools env` work without them, so none is essential.
+    private static func isExtra(_ id: String) -> Bool { !["homebrew", "npm"].contains(id) }
+    var search = (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":")
+
+    private func found(_ name: String) -> String? {
+        search.map { $0 + "/" + name }.first { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private func hasProgram(_ name: String) -> Bool {
+        search.contains { folder in
+            folder.hasPrefix("/") && !PathMatching.same(folder, directory) && FileManager.default.isExecutableFile(atPath: folder + "/" + name)
+        }
     }
 
     private func body(_ id: String, _ name: String, _ binary: String, root: String) -> String {
@@ -54,13 +70,19 @@ struct ToolLaunchers {
         var plan: [String] = []
         var skipped: Set<String> = []
         func skip(_ id: String, _ name: String, _ error: Error) throws {
-            guard optional.contains(id) else { throw error }
+            guard optional.contains(id) || Self.isExtra(id) else { throw error }
             skipped.insert(name)
             let reason = (error as? CommandError)?.message ?? error.localizedDescription
-            plan.append("Warning: could not set up the \(name) launcher, so \(name) may use its normal cache on this Mac. \(reason). Resolve this and run mounts repair to use the SSD.")
+            plan.append("Warning: could not set up the \(name) launcher, so \(name) may use its normal cache on this Mac. \(reason). Resolve this and run mounts repair to use the SSD\(ToolStorage.shellIDs.contains(id) ? ", or use tools env in your shell" : "").")
         }
         var pending: [(String, String, String?)] = []
+        var absent: [String] = []
         for (id, name) in commands {
+            if Self.isExtra(id), !hasProgram(name), access(directory + "/" + name, F_OK) != 0 {
+                absent.append(name)
+                skipped.insert(name)
+                continue
+            }
             do { pending.append((id, name, try existing(id, name))) } catch { try skip(id, name, error) }
         }
         for (id, name, old) in pending {
@@ -92,12 +114,14 @@ struct ToolLaunchers {
                 } else { try FileManager.default.removeItem(atPath: path) }
             }
         }
-        let search = (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":")
-        for (_, name) in commands where !dryRun && !skipped.contains(name) {
-            let first = search.map { $0 + "/" + name }.first { FileManager.default.isExecutableFile(atPath: $0) }
-            if first != directory + "/" + name {
-                plan.append("Warning: put \(directory) first on PATH to activate the \(name) launcher")
-            }
+        if !absent.isEmpty {
+            plan.append("No launcher for \(absent.joined(separator: ", ")), not found on PATH. Run mounts repair after you install one.")
+        }
+        let hidden = dryRun ? [] : commands.map(\.1).filter { name in
+            !skipped.contains(name) && found(name).map { PathMatching.same($0, directory + "/" + name) } != true
+        }
+        if !hidden.isEmpty {
+            plan.append("Warning: put \(directory) first on PATH to activate the launchers for \(hidden.joined(separator: ", "))")
         }
         return plan
     }

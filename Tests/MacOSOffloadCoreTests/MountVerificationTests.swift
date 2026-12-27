@@ -100,7 +100,7 @@ private final class VerificationRecordingRunner: CommandRunning, @unchecked Send
 }
 
 private func temporaryVerificationDirectory() throws -> String {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory())
+    let url = URL(fileURLWithPath: testFolder)
         .appendingPathComponent("macos-offload-verify-test-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url.path
@@ -614,7 +614,7 @@ private final class LockedFlag: @unchecked Sendable {
     func set() { lock.withLock { value = true } }
 }
 
-@Test(arguments: ["unexpected-status", "settings", "launcher", "linked-parent"])
+@Test(arguments: ["unexpected-status", "settings", "launcher", "cargo-launcher", "linked-parent"])
 func preReleaseVerificationRejectsUncertainSessionAndExistingSettings(_ scenario: String) throws {
     let scratch = try temporaryVerificationDirectory()
     let home = try temporaryVerificationDirectory()
@@ -629,6 +629,10 @@ func preReleaseVerificationRejectsUncertainSessionAndExistingSettings(_ scenario
         let path = scenario == "settings" ? config.applicationSupportDirectory + "/xcodes-settings.json" : home + "/.local/bin/brew"
         try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         try Data([1]).write(to: URL(fileURLWithPath: path))
+    }
+    if scenario == "cargo-launcher" {
+        try FileManager.default.createDirectory(atPath: home + "/.local/bin", withIntermediateDirectories: true)
+        try "#!/bin/zsh -f\n# macos-offload-tool: /tmp/macos-offload\n".write(toFile: home + "/.local/bin/cargo", atomically: true, encoding: .utf8)
     }
     if scenario == "linked-parent" {
         try FileManager.default.createSymbolicLink(atPath: home + "/Library", withDestinationPath: try temporaryVerificationDirectory())
