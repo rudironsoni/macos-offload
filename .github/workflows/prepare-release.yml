@@ -29,8 +29,31 @@ jobs:
       - name: Guard against machine-specific defaults
         run: make check-no-machine-defaults
 
+      - name: Release the version written in the changelog
+        id: written
+        env:
+          NOTES: ${{ runner.temp }}/notes.md
+        run: |
+          tag="$(bash scripts/written-release.sh "$GITHUB_REPOSITORY" "$NOTES")"
+          if [ -z "$tag" ]; then
+            echo "No version is written in CHANGELOG.md. Using the commits instead."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "docs: update changelog for $tag" -- CHANGELOG.md
+          git tag -a "$tag" -m "$tag"
+          git push --atomic origin HEAD:main "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo "notes<<END_OF_RELEASE_NOTES"
+            cat "$NOTES"
+            echo "END_OF_RELEASE_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Update changelog and tag release
         id: changelog
+        if: steps.written.outputs.tag == ''
         uses: TriPSs/conventional-changelog-action@v6.3.1
         with:
           github-token: ${{ github.token }}
@@ -55,7 +78,7 @@ jobs:
       - name: Build release artifact
         id: build
         env:
-          MACOS_OFFLOAD_RELEASE_TAG: ${{ steps.changelog.outputs.tag }}
+          MACOS_OFFLOAD_RELEASE_TAG: ${{ steps.written.outputs.tag || steps.changelog.outputs.tag }}
           MACOS_OFFLOAD_KEEP_GENERATED_VERSION: "1"
         run: |
           archive="$(make --no-print-directory build-release)"
@@ -72,9 +95,9 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v3.0.1
         with:
-          tag_name: ${{ steps.changelog.outputs.tag }}
-          name: ${{ steps.changelog.outputs.tag }}
-          body: ${{ steps.changelog.outputs.clean_changelog }}
+          tag_name: ${{ steps.written.outputs.tag || steps.changelog.outputs.tag }}
+          name: ${{ steps.written.outputs.tag || steps.changelog.outputs.tag }}
+          body: ${{ steps.written.outputs.notes || steps.changelog.outputs.clean_changelog }}
           files: |
             ${{ steps.build.outputs.archive }}
             ${{ steps.build.outputs.checksum }}

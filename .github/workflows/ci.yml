@@ -29,7 +29,10 @@ jobs:
         run: swift build
 
       - name: Test
-        timeout-minutes: 5
+        timeout-minutes: 10
+        env:
+          # Also run the tests that attach disposable disk images.
+          MACOS_OFFLOAD_DISK_TESTS: "1"
         run: swift test
 
       - name: Verify user mounts on a disposable APFS image
