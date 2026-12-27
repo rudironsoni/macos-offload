@@ -261,3 +261,31 @@ func phaseSixRealImageDetachesForSleepAndReattachesOnWake() throws {
         #expect(!runner.commands.contains { $0.contains("kill") || $0.contains("diskutil eject") })
     }
 }
+
+/// macOS refuses to move a folder that its owner cannot write: to another parent everywhere, and
+/// on macOS 15 also within one parent.
+@Test(arguments: [0o555, 0o500, 0o755], [false, true])
+func aReadOnlyFolderMovesAndKeepsItsMode(_ mode: Int, sameParent: Bool) throws {
+    let parent = try engineTemporaryDirectory()
+    let source = parent + "/source"
+    let target = try (sameParent ? parent : engineTemporaryDirectory()) + "/target"
+    let fm = FileManager.default
+    try fm.createDirectory(atPath: source, withIntermediateDirectories: false)
+    try "kept".write(toFile: source + "/file", atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: source)
+    defer { for path in [source, target] { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path) } }
+    try StorageTransfer.renameExclusive(source, target)
+    #expect(try StorageTransfer.info(source) == nil)
+    #expect(try Int(StorageTransfer.info(target)!.st_mode & 0o777) == mode)
+    #expect(try String(contentsOfFile: target + "/file", encoding: .utf8) == "kept")
+}
+
+@Test func aReadOnlyFolderThatCannotMoveKeepsItsMode() throws {
+    let source = try engineTemporaryDirectory()
+    let target = try engineTemporaryDirectory()
+    let fm = FileManager.default
+    try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: source)
+    defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: source) }
+    #expect(throws: CommandError.self) { try StorageTransfer.renameExclusive(source, target) }
+    #expect(try StorageTransfer.info(source)!.st_mode & 0o777 == 0o555)
+}

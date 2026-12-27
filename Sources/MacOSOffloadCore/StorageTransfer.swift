@@ -164,9 +164,26 @@ enum StorageTransfer {
     }
 
     static func renameExclusive(_ source: String, _ target: String) throws {
-        guard renamex_np(source, target, UInt32(RENAME_EXCL)) == 0 else {
-            throw CommandError("cannot move \(source) to \(target) without overwriting: \(String(cString: strerror(errno)))")
+        func move() -> Int32 { renamex_np(source, target, UInt32(RENAME_EXCL)) == 0 ? 0 : errno }
+        var failure = move()
+        if failure == EACCES { failure = whileWritable(source, move) ?? failure }
+        guard failure == 0 else {
+            throw CommandError("cannot move \(source) to \(target) without overwriting: \(String(cString: strerror(failure)))")
         }
+    }
+
+    /// macOS can refuse to move a folder that its owner cannot write: macOS 15 even within one
+    /// parent. Let the owner write during the move. Nil if that is not what stops it.
+    private static func whileWritable(_ folder: String, _ move: () -> Int32) -> Int32? {
+        // The descriptor follows the folder to its new place.
+        let descriptor = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        var node = stat()
+        guard fstat(descriptor, &node) == 0, node.st_mode & S_IWUSR == 0,
+              fchmod(descriptor, node.st_mode & 0o7777 | S_IWUSR) == 0 else { return nil }
+        defer { _ = fchmod(descriptor, node.st_mode & 0o7777) }
+        return move()
     }
 
     static func publish(_ source: String, at target: String) throws {
