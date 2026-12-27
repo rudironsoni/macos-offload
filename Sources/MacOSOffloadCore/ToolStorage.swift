@@ -260,16 +260,24 @@ extension ToolStorage {
         return view
     }
 
-    /// Not a full reader of these files. When in doubt the answer is yes, which only costs space
-    /// on this Mac.
+    /// Not a full reader of these files. Every relative path counts, except where it is known to
+    /// be something else. A wrong yes only costs space on this Mac.
     static func hasRelativePath(_ settings: String) -> Bool {
-        let text = settings.split(whereSeparator: \.isNewline)
-            .filter { !$0.drop(while: \.isWhitespace).hasPrefix("#") }.joined(separator: "\n")
-        // Every key that holds a path, unless its value is one full path.
-        return text.contains(#/(?:^|[^A-Za-z0-9_-])(target-dir|build-dir|directory|local-registry|path|lockfile-path|dep-info-basedir|paths|include|cainfo|proxy-cainfo)["']?\s*=(?!\s*["']\/)/#)
-            || text.contains(#/(?:^|[^A-Za-z0-9_-])relative["']?\s*=\s*true/#)
-            // Programs are paths only with a slash. A list starts with the program.
-            || text.contains(#/(?:^|[^A-Za-z0-9_-])(linker|runner|ar|rustc|rustc-wrapper|rustc-workspace-wrapper|rustdoc|browser|credential-provider|global-credential-providers)["']?\s*=\s*\[?\s*["'](?!\/)[^"'\n]*\//#)
+        var table = ""
+        let lines = settings.split(whereSeparator: \.isNewline).map { $0.drop(while: \.isWhitespace) }.filter { line in
+            if line.hasPrefix("[") { table = line.filter { !$0.isWhitespace } }
+            // Commands, which Cargo runs in the working folder.
+            return !line.hasPrefix("#") && !table.hasPrefix("[alias]") && !line.hasPrefix("alias.")
+        }
+        // These hold a path also when it has no slash, unless the value is one full path.
+        return lines.joined(separator: "\n").contains(#/(?:^|[^A-Za-z0-9_-])(target-dir|build-dir|directory|local-registry|path|lockfile-path|dep-info-basedir|paths|include|cainfo|proxy-cainfo)["']?\s*=(?!\s*["']\/)/#)
+            || lines.contains { $0.contains(#/(?:^|[^A-Za-z0-9_-])relative["']?\s*=\s*true/#) }
+            || lines.flatMap { $0.matches(of: #/"([^"]*)"|'([^']*)'/#) }.contains {
+                let value = $0.output.1 ?? $0.output.2 ?? ""
+                return value.hasSuffix(".json") && !value.hasPrefix("/")
+                    // Full paths, compiler options such as link-arg=/full/path and web addresses.
+                    || value.contains("/") && !value.hasPrefix("/") && !value.hasPrefix("-") && !value.contains("=/") && !value.contains("://")
+            }
     }
 
     func apply(_ path: String, home: String, command: inout [String], env: inout [String:String]) throws {

@@ -938,6 +938,15 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
     let path = c.shimDirectory + ":" + first + ":" + c.home + "/bin:/bin"
     let result = try run("/usr/bin/env", ["cargo", "lint"], environment: env.merging(["PATH": path]) { $1 })
     #expect(result.exitCode == 0 && result.stdout == "first real\n", "\(result)")
+
+    // Also behind a version manager that never gets further than the launcher.
+    let manager = c.home + "/manager"
+    try FileManager.default.createDirectory(atPath: manager, withIntermediateDirectories: true)
+    try "#!/bin/sh\nexec cargo \"$@\"\n".write(toFile: manager + "/cargo", atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: manager + "/cargo")
+    let managed = c.shimDirectory + ":" + manager + ":" + first + ":/bin"
+    let behind = try run("/usr/bin/env", ["cargo", "lint"], environment: env.merging(["PATH": managed]) { $1 })
+    #expect(behind.exitCode == 0 && behind.stdout == "first real\n", "\(behind)")
 }
 
 @Test func cargoSettingsWithoutRelativePathsAreRecognized() {
@@ -947,7 +956,10 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
         #expect(!ToolStorage.hasRelativePath(text), "\(text)")
     }
     for text in ["include = [\n  \"more.toml\",\n]", "paths = [ # mine\n  \"dep\",\n]", "[http]\ncainfo = \"ca.pem\"", "[build]\n\"target-dir\" = \"out\"",
-                 "build.target-dir = 'out'", "[[include]]\npath = \"a.toml\"", "[env]\nA = { value = \"x\", relative = true }", "[target.x]\nrunner = [\n\"bin/run\"]"] {
+                 "build.target-dir = 'out'", "[[include]]\npath = \"a.toml\"", "[env]\nA = { value = \"x\", relative = true }", "[target.x]\nrunner = [\n\"bin/run\"]",
+                 "[install]\nroot = \"tools/rust\"", "[build]\ntarget = \"specs/my.json\"", "[build]\ntarget = \"my.json\"",
+                 "[credential-alias]\nmine = \"helpers/cred\"", "[registry]\nglobal-credential-providers = [\"cargo:token\", \"helpers/cred\"]",
+                 "[alias]\nb = \"build\"\n[install]\nroot = \"tools/rust\"", "some-later-key = \"a/b\""] {
         #expect(ToolStorage.hasRelativePath(text), "\(text)")
     }
 }
