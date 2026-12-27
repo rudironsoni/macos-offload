@@ -49,12 +49,17 @@ struct ToolStorage: Sendable {
     /// Whether this tool made the value, for example with `tools env`. A folder that the user
     /// chose stays, also when it is on the same disk.
     func made(_ value: String, _ config: StorageConfig, _ saved: MountConfiguration?) -> Bool {
-        let folders = [saved?.toolDirectories?[id], "Tools/" + id, "Tools/" + id + ".noindex"].compactMap { $0 }
-        return Set([config.root, saved?.rootPath ?? config.root]).contains { root in
-            folders.contains { folder in
-                ["", "/build", "/modules", "/" + Self.outsideHome].contains { value == root + "/" + folder + $0 }
+        var folders: [String] = ["Tools/" + id, "Tools/" + id + ".noindex"]
+        if let chosen = saved?.toolDirectories?[id] { folders.append(chosen) }
+        let roots: [String] = [config.root, saved?.rootPath ?? config.root]
+        let endings: [String] = ["", "/build", "/modules", "/" + Self.outsideHome]
+        for root in roots {
+            for folder in folders {
+                let store: String = root + "/" + folder
+                if endings.contains(where: { value == store + $0 }) { return true }
             }
         }
+        return false
     }
 
     /// The settings among `current` that this tool made. If its configuration cannot be read,
@@ -272,12 +277,17 @@ extension ToolStorage {
         // These hold a path also when it has no slash, unless the value is one full path.
         return lines.joined(separator: "\n").contains(#/(?:^|[^A-Za-z0-9_-])(target-dir|build-dir|directory|local-registry|path|lockfile-path|dep-info-basedir|paths|include|cainfo|proxy-cainfo)["']?\s*=(?!\s*["']\/)/#)
             || lines.contains { $0.contains(#/(?:^|[^A-Za-z0-9_-])relative["']?\s*=\s*true/#) }
-            || lines.flatMap { $0.matches(of: #/"([^"]*)"|'([^']*)'/#) }.contains {
-                let value = $0.output.1 ?? $0.output.2 ?? ""
-                return value.hasSuffix(".json") && !value.hasPrefix("/")
-                    // Full paths, compiler options such as link-arg=/full/path and web addresses.
-                    || value.contains("/") && !value.hasPrefix("/") && !value.hasPrefix("-") && !value.contains("=/") && !value.contains("://")
+            || lines.flatMap { $0.matches(of: #/"([^"]*)"|'([^']*)'/#) }.contains { match in
+                let value: Substring = match.output.1 ?? match.output.2 ?? ""
+                return isRelativePath(value)
             }
+    }
+
+    private static func isRelativePath(_ value: Substring) -> Bool {
+        if value.hasPrefix("/") { return false }
+        if value.hasSuffix(".json") { return true }
+        // Not compiler options such as link-arg=/full/path or web addresses.
+        return value.contains("/") && !value.hasPrefix("-") && !value.contains("=/") && !value.contains("://")
     }
 
     func apply(_ path: String, home: String, command: inout [String], env: inout [String:String]) throws {
