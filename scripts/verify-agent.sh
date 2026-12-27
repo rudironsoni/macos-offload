@@ -114,7 +114,8 @@ wait_for 30 "dead mount was not released" unmounted
 kill -STOP "$agent"
 mkdir "$work/edit"
 hdiutil attach -quiet -nobrowse -owners on -mountpoint "$work/edit" "$disk"
-image=$(find "$work/edit" -maxdepth 5 -name '*.sparsebundle' -type d | grep -i archives)
+# macOS keeps folders at the top of the volume that find may not read.
+image=$(find "$work/edit/offload" -maxdepth 4 -name '*.sparsebundle' -type d | grep -i archives)
 relative=${image#"$work/edit/"}
 mv "$image/token" "$image/token.off" 2>/dev/null || true
 mv "$image/Info.plist" "$image/Info.plist.off"
