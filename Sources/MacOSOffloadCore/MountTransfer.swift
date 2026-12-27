@@ -108,8 +108,8 @@ extension MountActions {
                     let backup = journal.backup(mount, config: config)
                     if policy == .migrate {
                         _ = try verifiedMountedIDs(mounts: [mount])
-                        if try clearUnfinishedCopy(in: mount, config: config) {
-                            cleared.append("Replaced the copy that was already in the \(mount.id) image. A backup holds all of its files")
+                        if try clearOldCopy(in: mount, backup: backup) {
+                            cleared.append("Replaced the copy that was already in the \(mount.id) image. The new copy has all of its files")
                         }
                         try StorageTransfer.copy(backup, to: mount.mountPoint, intoImage: true)
                         try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
@@ -128,7 +128,7 @@ extension MountActions {
             committed()
         } catch {
             try failAndUndo(error, journal, config, advice: policy == .migrate
-                ? "Then run the same command again. It replaces a copy in an image if a backup holds all of its files. If an image holds files that are in no backup, --migrate stops. Use --backup-only to mount that image as it is and keep the local files in UserBackups." : nil)
+                ? "Then run the same command again. It replaces the files in an image if your local folder has all of them. If an image holds anything else, --migrate stops. Use --backup-only to mount that image as it is and keep the local files in UserBackups." : nil)
         }
         return actions + removeLeftovers(of: mounts, config: config, dryRun: false)
     }
@@ -169,18 +169,12 @@ extension MountActions {
     }
 
     /// A stopped migration leaves part of its copy in the image, and a restore leaves all of it.
-    /// Empty the image only if one backup holds everything in it.
-    private func clearUnfinishedCopy(in mount: ManagedMount, config: StorageConfig) throws -> Bool {
+    /// Empty the image only if the backup just made from the local folder holds everything in it,
+    /// so that the new copy brings all of it back. An older backup is not enough: its files are
+    /// not in the local folder, so they would no longer be in the folder in use.
+    private func clearOldCopy(in mount: ManagedMount, backup: String) throws -> Bool {
         let names = try StorageTransfer.entries(mount.mountPoint, image: true)
-        guard !names.isEmpty else { return false }
-        let root = config.mountUserBackupRoot
-        let held = try fileManager.contentsOfDirectory(atPath: root).contains { token in
-            let backup = root + "/" + token + "/" + mount.id
-            guard UUID(uuidString: token) != nil, (try? StorageTransfer.checkPath(backup, below: config.root)) != nil,
-                  try StorageTransfer.info(backup) != nil else { return false }
-            return try StorageTransfer.isContained(mount.mountPoint, in: backup, unfinished: true, image: true)
-        }
-        guard held else { return false }
+        guard !names.isEmpty, try StorageTransfer.isContained(mount.mountPoint, in: backup, unfinished: true, image: true) else { return false }
         for name in names { try StorageTransfer.removeTree(mount.mountPoint + "/" + name) }
         return true
     }

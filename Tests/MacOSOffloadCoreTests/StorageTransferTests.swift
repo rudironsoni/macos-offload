@@ -449,3 +449,47 @@ private func worldWithImageFiles(_ files: [String: String]) throws -> (Component
     #expect(failure?.message.contains("--backup-only") == true)
     #expect(failure?.message.contains(world.config.mountUserBackupRoot) == true)
 }
+
+/// An uninstall keeps the image. Its files are the ones in use, even if an old backup has them.
+@Test func migrationNeverReplacesAnImageThatOnlyAnOlderBackupHolds() throws {
+    let (world, mount) = try worldWithImageFiles(["old": "in use"])
+    let older = world.config.mountUserBackupRoot + "/" + UUID().uuidString + "/archives"
+    try FileManager.default.createDirectory(atPath: older, withIntermediateDirectories: true)
+    try "in use".write(toFile: older + "/old", atomically: true, encoding: .utf8)
+    #expect(throws: CommandError.self) { try world.install(ComponentRequest(only: ["archives"]), localData: .migrate) }
+    #expect(try String(contentsOfFile: mount.mountPoint + "/a", encoding: .utf8) == "complete")
+}
+
+@Test func aCopyWithItsOwnExtendedAttributesIsNotContained() throws {
+    let original = try engineTemporaryDirectory(), copy = try engineTemporaryDirectory()
+    for folder in [original, copy] { try "data".write(toFile: folder + "/a", atomically: true, encoding: .utf8) }
+    func note(_ folder: String, _ name: String, _ value: String) { #expect(setxattr(folder + "/a", name, value, value.utf8.count, 0, 0) == 0) }
+    note(original, "user.extra", "1")
+    #expect(try StorageTransfer.isContained(copy, in: original))
+    note(copy, "user.note", "1")
+    #expect(try !StorageTransfer.isContained(copy, in: original))
+    note(original, "user.note", "2")
+    #expect(try !StorageTransfer.isContained(copy, in: original))
+    note(original, "user.note", "1")
+    #expect(try StorageTransfer.isContained(copy, in: original))
+}
+
+@Test func removingATreeKeepsTheLocksOfAFileLinkedElsewhere() throws {
+    let base = try engineTemporaryDirectory(), outside = base + "/kept"
+    try FileManager.default.createDirectory(atPath: base + "/tree", withIntermediateDirectories: true)
+    try "data".write(toFile: outside, atomically: true, encoding: .utf8)
+    #expect(link(outside, base + "/tree/file") == 0)
+    let access = Process()
+    access.executableURL = URL(fileURLWithPath: "/bin/chmod")
+    access.arguments = ["+a", "everyone deny write", outside]
+    try access.run()
+    access.waitUntilExit()
+    #expect(chflags(outside, UInt32(UF_IMMUTABLE)) == 0)
+    defer { chflags(outside, 0) }
+    try StorageTransfer.removeTree(base + "/tree")
+    #expect(try StorageTransfer.info(base + "/tree") == nil)
+    #expect(try StorageTransfer.info(outside)!.st_flags & UInt32(UF_IMMUTABLE) != 0)
+    let list = acl_get_link_np(outside, ACL_TYPE_EXTENDED)
+    #expect(list != nil)
+    if let list { acl_free(UnsafeMutableRawPointer(list)) }
+}

@@ -57,12 +57,22 @@ jobs:
           cd "$(dirname "$CHECKSUM")"
           shasum -a 256 -c "$(basename "$CHECKSUM")"
 
+      - name: Take the notes from the changelog
+        id: notes
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          NOTES: ${{ runner.temp }}/notes.md
+        run: |
+          awk -v start="## [${TAG#v}](" '/^## / { on = index($0, start) == 1; next } on' CHANGELOG.md > "$NOTES"
+          if ! grep -q '[^[:space:]]' "$NOTES"; then echo "generate=true" >> "$GITHUB_OUTPUT"; fi
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@v3.0.1
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/notes.md
+          generate_release_notes: ${{ steps.notes.outputs.generate == 'true' }}
           files: |
             ${{ steps.build.outputs.archive }}
             ${{ steps.build.outputs.checksum }}

@@ -32,17 +32,26 @@ struct ToolLaunchers {
 
     private func body(_ id: String, _ name: String, _ binary: String, root: String) -> String {
         """
-        #!/bin/zsh -f
+        #!/bin/bash -p
         \(ShimTemplates.toolMarker)\(binary)
-        for dir in "$path[@]"; do
-          candidate="$dir/\(name)"
-          [[ "$dir" == /* && -x "$candidate" && -f "$candidate" && ! "$candidate" -ef "$0" ]] || continue
+        # Plain names would replace exported variables. bash -p keeps all others, zsh does not.
+        # A version manager can start this launcher again in the same process. Then go on to
+        # the next program instead of starting that manager forever.
+        _offload_tried=
+        case "${MACOS_OFFLOAD_LAUNCHED:-}" in "$$:\(name):"*) _offload_tried="${MACOS_OFFLOAD_LAUNCHED#"$$:\(name):"}" ;; esac
+        _offload_rest="$PATH:"
+        while [[ -n "$_offload_rest" ]]; do
+          _offload_program="${_offload_rest%%:*}/\(name)"
+          _offload_rest="${_offload_rest#*:}"
+          [[ "$_offload_program" == /* && -x "$_offload_program" && -f "$_offload_program" && ! "$_offload_program" -ef "$0" ]] || continue
+          [[ ":$_offload_tried:" != *":$_offload_program:"* ]] || continue
+          export MACOS_OFFLOAD_LAUNCHED="$$:\(name):$_offload_tried:$_offload_program"
           if [[ -x \(binary.shellQuoted) && -f \(config.mountConfigurationPath.shellQuoted) && "${MACOS_OFFLOAD_SHIM_BYPASS:-}" != 1 ]]; then
-            exec \(binary.shellQuoted) tools shim \(id) --home \(config.home.shellQuoted) --root \(root.shellQuoted) -- "$candidate" "$@"
+            exec \(binary.shellQuoted) tools shim \(id) --home \(config.home.shellQuoted) --root \(root.shellQuoted) -- "$_offload_program" "$@"
           fi
-          exec "$candidate" "$@"
+          exec "$_offload_program" "$@"
         done
-        print -u2 'macos-offload: \(name) not found after the launcher on PATH'
+        echo 'macos-offload: \(name) not found after the launcher on PATH' >&2
         exit 127
         """
     }
@@ -55,7 +64,7 @@ struct ToolLaunchers {
               node.st_size < 65536, let text = try? String(contentsOfFile: path, encoding: .utf8),
               let binary = ShimTemplates.toolPath(inShim: text),
               // A launcher for another storage root is still ours.
-              let root = ShimTemplates.argument(in: text, after: " --home \(config.home.shellQuoted) --root ", before: " -- \"$candidate\""),
+              let root = ShimTemplates.argument(in: text, after: " --home \(config.home.shellQuoted) --root ", before: " -- \"$_offload_program\""),
               text == body(id, name, binary, root: root) else {
             throw CommandError("preserving unrelated or edited launcher at \(path)", exitCode: 78)
         }

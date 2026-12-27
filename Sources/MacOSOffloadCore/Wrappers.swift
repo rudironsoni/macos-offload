@@ -235,8 +235,9 @@ public struct WrapperRunner {
         return ready
     }
 
-    func exec(_ executable: String, arguments: [String], environment: [String: String]) throws -> Never {
+    func exec(_ executable: String, arguments: [String], environment: [String: String], removing: [String] = []) throws -> Never {
         var env = ProcessInfo.processInfo.environment
+        for key in removing { env[key] = nil }
         for (key, value) in environment {
             env[key] = value
         }
@@ -251,6 +252,11 @@ public struct WrapperRunner {
         }
 
         execve(executable, argv + [nil], envp + [nil])
+        if errno == ENOEXEC, let shell = strdup("/bin/sh") {
+            // A script without "#!". Every shell runs it this way.
+            defer { free(shell) }
+            execve(shell, [shell] + argv + [nil], envp + [nil])
+        }
         throw CommandError("exec failed for \(executable): \(String(cString: strerror(errno)))")
     }
 }

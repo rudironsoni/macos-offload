@@ -127,7 +127,7 @@ If a migration or restore fails, the tool tries to undo the changes, including t
 macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run
 ```
 
-Repeat without `--dry-run` to undo the unfinished operation. Keep the journal and any `.offload-<uuid>` folders until recovery finishes. After recovery, run the same `--migrate` command again. If the image already holds files and one backup holds all of them, the tool replaces that copy. This also covers a migration after a restore. If the image holds anything else, migration stops. Use `--backup-only` to mount such an image as it is and keep your local files in `UserBackups`. Each attempt keeps its own backup, so check your folders and delete backups you no longer need.
+Repeat without `--dry-run` to undo the unfinished operation. Keep the journal and any `.offload-<uuid>` folders until recovery finishes. After recovery, run the same `--migrate` command again. If the image already holds files and your local folder has all of them, the tool replaces them with a new copy. This also covers a migration after a restore. If the image holds anything else, migration stops. Use `--backup-only` to mount such an image as it is and keep your local files in `UserBackups`. Each attempt keeps its own backup, so check your folders and delete backups you no longer need.
 
 After a successful migration the tool deletes the old local copy. If it cannot, it prints a warning, and `mounts status` shows the path until the copy is gone. `mounts repair` tries again. It only deletes a copy whose files are all in the backup.
 
@@ -178,6 +178,8 @@ It sets the storage of uv, Go, pip, Bun and Gradle for that shell. If the SSD is
 
 - Your own setting wins if you already set a variable such as `GOCACHE` or `CARGO_HOME`. This does not apply to Homebrew and npm.
 - Cargo keeps sign-ins, `config.toml` and installed programs in `~/.cargo`. Gradle keeps `gradle.properties` and its init scripts in `~/.gradle`. The SSD holds links to them.
+- If `~/.cargo/config.toml` contains relative paths, Cargo uses `~/.cargo` for projects outside your home, so that the paths keep their meaning.
+- macOS removes `DYLD_*` variables when a script starts, and a launcher is a script. To keep them, start the program by its full path.
 - `swift` uses the SSD for `build`, `test`, `run` and `package`. Everything else runs exactly as typed.
 - Applications such as Xcode and Android Studio do not use the launchers.
 

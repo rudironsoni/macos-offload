@@ -894,3 +894,64 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
     }
     #expect(isLinked(try home("gradle", "GRADLE_USER_HOME", in: c.root) + "/gradle.properties", c.home + "/.gradle/gradle.properties"))
 }
+
+/// Someone may have moved a cache to the same disk by hand.
+@Test func yourOwnSettingWinsAlsoOnTheSameDisk() throws {
+    let (tool, c, env, _) = try launcherLab()
+    let mine = env.merging(["GOCACHE": c.root + "/mine/go", "CARGO_HOME": c.root + "/mine/cargo", "GRADLE_USER_HOME": c.root + "/mine/gradle"]) { $1 }
+    #expect(try run("/usr/bin/env", ["go"], environment: mine).stdout.contains("GOCACHE=\(c.root)/mine/go\n"))
+    #expect(try run("/usr/bin/env", ["cargo"], environment: mine).stdout.contains("CARGO_HOME=\(c.root)/mine/cargo\n"))
+    let ask = ["tools","env","--root",c.root,"--home",c.home]
+    #expect(try !run(tool, ask, environment: mine).stdout.contains("GOCACHE"))
+    try FileManager.default.moveItem(atPath: c.root, toPath: c.root + "-offline")
+    #expect(try run(tool, ask, environment: mine).stdout.isEmpty)
+    #expect(try run("/usr/bin/env", ["go"], environment: mine).stdout.contains("GOCACHE=\(c.root)/mine/go\n"))
+}
+
+/// A version manager looks past its own folder for the system program and finds the launcher.
+@Test func aLauncherAndAVersionManagerNeverCallEachOtherForever() throws {
+    let (_, c, env, _) = try launcherLab()
+    let manager = c.home + "/manager", count = c.home + "/count"
+    try FileManager.default.createDirectory(atPath: manager, withIntermediateDirectories: true)
+    let script = """
+    #!/bin/sh
+    echo x >> '\(count)'
+    [ "$(wc -l < '\(count)')" -lt 9 ] || { echo loop; exit 9; }
+    exec '\(c.shimDirectory)/pip3' "$@"
+
+    """
+    try script.write(toFile: manager + "/pip3", atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: manager + "/pip3")
+    let path = c.shimDirectory + ":" + manager + ":" + c.home + "/bin:/usr/bin:/bin"
+    let result = try run("/usr/bin/env", ["pip3", "list"], environment: env.merging(["PATH": path]) { $1 })
+    #expect(result.exitCode == 0 && result.stdout.contains("args=list\n"), "\(result)")
+    #expect(try String(contentsOfFile: count, encoding: .utf8) == "x\n")
+}
+
+@Test func aLauncherKeepsTheEnvironmentAndAcceptsAnyFolder() throws {
+    let (_, c, env, _) = try launcherLab()
+    let odd = c.home + "/a=b *"
+    try FileManager.default.createDirectory(atPath: odd, withIntermediateDirectories: true)
+    // Without "#!", a shell or env still runs it.
+    try "/usr/bin/env\necho \"args=$*\"\n".write(toFile: odd + "/go", atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: odd + "/go")
+    let extra = ["PATH": c.shimDirectory + ":" + odd + ":/bin", "dir": "d", "candidate": "c", "path": "p", "status": "5"]
+    for command in [["go", "x"], ["MACOS_OFFLOAD_SHIM_BYPASS=1", "go", "x"]] {
+        let result = try run("/usr/bin/env", command, environment: env.merging(extra) { $1 })
+        #expect(result.exitCode == 0 && result.stdout.contains("args=x\n"), "\(result)")
+        for line in ["dir=d", "candidate=c", "path=p", "status=5"] { #expect(result.stdout.contains(line + "\n"), "\(line)") }
+    }
+}
+
+/// Cargo resolves them from the folder above the one with the file, which a link would change.
+@Test(arguments: ["[build]\ntarget-dir = \"out\"\n", "[target.x]\nlinker = \"tools/ld\"\n", "include = [\"more.toml\"]\n"])
+func relativePathsInCargoSettingsKeepTheirMeaning(settings: String) throws {
+    let (_, c, env, _) = try launcherLab()
+    try FileManager.default.createDirectory(atPath: c.home + "/.cargo", withIntermediateDirectories: true)
+    try settings.write(toFile: c.home + "/.cargo/config.toml", atomically: true, encoding: .utf8)
+    func cargo(in folder: String) throws -> String {
+        try run("/bin/sh", ["-c", "cd \"$0\" && exec cargo", folder], environment: env).stdout
+    }
+    #expect(try cargo(in: c.root).contains("CARGO_HOME=\(c.home)/.cargo\n"))
+    #expect(try cargo(in: c.home).contains("CARGO_HOME=\(c.root)/Tools/cargo\n"))
+}

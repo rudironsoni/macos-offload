@@ -165,11 +165,13 @@ enum StorageTransfer {
 
     /// Whether `original` also holds everything in `copy`, so that nothing is lost without it.
     /// An `unfinished` copy may hold the start of a file. Permissions are not compared.
+    /// Extended attributes are, because some files keep their data there.
     static func isContained(_ copy: String, in original: String, unfinished: Bool = false, image: Bool = false) throws -> Bool {
         for name in try dataEntries(copy, image: image) {
             let left = copy + "/" + name
             let right = original + "/" + name
-            guard let a = try info(left), let b = try info(right), a.st_mode & S_IFMT == b.st_mode & S_IFMT else { return false }
+            guard let a = try info(left), let b = try info(right), a.st_mode & S_IFMT == b.st_mode & S_IFMT,
+                  try attributesAreContained(left, in: right) else { return false }
             let same: Bool
             switch a.st_mode & S_IFMT {
             case S_IFDIR: same = try isContained(left, in: right, unfinished: unfinished)
@@ -188,8 +190,36 @@ enum StorageTransfer {
         let a = try FileHandle(forReadingFrom: URL(fileURLWithPath: part))
         let b = try FileHandle(forReadingFrom: URL(fileURLWithPath: whole))
         defer { try? a.close(); try? b.close() }
-        while let chunk = try a.read(upToCount: 1 << 20), !chunk.isEmpty {
-            guard try b.read(upToCount: chunk.count) == chunk else { return false }
+        while true {
+            // Free every piece at once. These files can be larger than the memory.
+            let same: Bool? = try autoreleasepool {
+                guard let chunk = try a.read(upToCount: 1 << 20), !chunk.isEmpty else { return nil }
+                return try b.read(upToCount: chunk.count) == chunk
+            }
+            guard let same else { return true }
+            guard same else { return false }
+        }
+    }
+
+    private static func attributesAreContained(_ copy: String, in original: String) throws -> Bool {
+        func failure() -> CommandError { CommandError("cannot read extended attributes of \(copy): \(String(cString: strerror(errno)))") }
+        func value(_ path: String, _ name: String) -> Data? {
+            let size = getxattr(path, name, nil, 0, 0, XATTR_NOFOLLOW)
+            guard size >= 0 else { return nil }
+            var data = Data(count: size)
+            let read = data.withUnsafeMutableBytes { getxattr(path, name, $0.baseAddress, size, 0, XATTR_NOFOLLOW) }
+            return read == size ? data : nil
+        }
+        let size = listxattr(copy, nil, 0, XATTR_NOFOLLOW)
+        guard size >= 0 else { throw failure() }
+        guard size > 0 else { return true }
+        var list = [UInt8](repeating: 0, count: size)
+        guard list.withUnsafeMutableBytes({ listxattr(copy, $0.baseAddress, size, XATTR_NOFOLLOW) }) == size else { throw failure() }
+        // macOS adds these itself and does not let them be copied.
+        let system = ["com.apple.provenance", "com.apple.macl"]
+        for name in list.split(separator: 0).map({ String(decoding: $0, as: UTF8.self) }) where !system.contains(name) {
+            guard let mine = value(copy, name) else { throw failure() }
+            guard value(original, name) == mine else { return false }
         }
         return true
     }
@@ -203,6 +233,7 @@ enum StorageTransfer {
             guard let node = try info(path) else { return }
             guard node.st_dev == root.st_dev else { throw CommandError("another volume is mounted at \(path)") }
             let locks = UInt32(UF_IMMUTABLE | UF_APPEND)
+            if node.st_mode & S_IFMT != S_IFDIR, node.st_nlink > 1 { return try unlinkShared(path, node, locks: locks) }
             if node.st_flags & locks != 0 { _ = lchflags(path, node.st_flags & ~locks) }
             if let none = acl_init(0) {
                 _ = acl_set_link_np(path, ACL_TYPE_EXTENDED, none)
@@ -214,6 +245,26 @@ enum StorageTransfer {
         }
         try unlock(path)
         try files.removeItem(atPath: path)
+    }
+
+    /// The same file has another name, maybe outside the tree. Give it its locks back.
+    private static func unlinkShared(_ path: String, _ node: stat, locks: UInt32) throws {
+        let access = acl_get_link_np(path, ACL_TYPE_EXTENDED)
+        defer { if let access { acl_free(UnsafeMutableRawPointer(access)) } }
+        guard node.st_flags & locks != 0 || access != nil else { return }
+        let file = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard file >= 0, let none = acl_init(0) else {
+            if file >= 0 { close(file) }
+            throw CommandError("cannot unlock \(path), which has another name elsewhere")
+        }
+        defer { acl_free(UnsafeMutableRawPointer(none)); close(file) }
+        _ = fchflags(file, node.st_flags & ~locks)
+        if access != nil { _ = acl_set_fd_np(file, none, ACL_TYPE_EXTENDED) }
+        let removed = unlink(path) == 0
+        let reason = errno
+        if let access { _ = acl_set_fd_np(file, access, ACL_TYPE_EXTENDED) }
+        _ = fchflags(file, node.st_flags)
+        guard removed else { throw CommandError("cannot remove \(path): \(String(cString: strerror(reason)))") }
     }
 
     static func renameExclusive(_ source: String, _ target: String) throws {

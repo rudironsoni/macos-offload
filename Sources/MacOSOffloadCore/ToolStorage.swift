@@ -46,6 +46,19 @@ struct ToolStorage: Sendable {
     /// Everything `apply` can point at the store.
     var settings: [String] { id == "go" ? ["GOCACHE", "GOMODCACHE"] : variables }
 
+    /// Whether this tool made the value, for example with `tools env`. A folder that the user
+    /// chose stays, also when it is on the same disk.
+    func made(_ value: String, _ config: StorageConfig, _ saved: MountConfiguration?) -> Bool {
+        let folders = [saved?.toolDirectories?[id], "Tools/" + id, "Tools/" + id + ".noindex"].compactMap { $0 }
+        return Set([config.root, saved?.rootPath ?? config.root]).contains { root in
+            folders.contains { folder in
+                ["", "/build", "/modules", "/" + Self.outsideHome].contains { value == root + "/" + folder + $0 }
+            }
+        }
+    }
+
+    private static let outsideHome = ".outside-home"
+
     var component: Component {
         let offline = tier == .standard ? "launched commands warn and use the normal \(id) folder on this Mac, tools run stops" :
             "managed \(id) commands stop until the SSD returns"
@@ -203,7 +216,8 @@ extension ToolStorage {
     /// Cargo reads `.cargo/config.toml` in every parent of the working folder and in its home.
     /// Below the user's home it therefore finds the usual file already, and a link in the store
     /// would apply it twice, which breaks list aliases. Elsewhere it needs the link. So there are
-    /// two views of one store, with the same registry and the same lock files.
+    /// two views of one store, with the same registry and the same lock files. Cargo resolves
+    /// relative paths from the folder above the file, so with those it keeps its own home.
     private func cargoHome(_ store: String, home: String) throws -> String {
         let local = home + "/.cargo"
         try FileManager.default.createDirectory(atPath: local + "/bin", withIntermediateDirectories: true)
@@ -219,7 +233,10 @@ extension ToolStorage {
         let here = FileManager.default.currentDirectoryPath
         let base = realpath(home, nil).map { pointer -> String in defer { free(pointer) }; return String(cString: pointer) } ?? home
         if try !hasConfig(local) || hasConfig(store) || PathMatching.same(here, base) || PathMatching.isDescendant(here, of: base) { return store }
-        let view = store + "/.outside-home"
+        for name in configs {
+            if let text = try? String(contentsOfFile: local + "/" + name, encoding: .utf8), Self.hasRelativePath(text) { return local }
+        }
+        let view = store + "/" + Self.outsideHome
         for folder in [store + "/registry", store + "/git", view] {
             try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
         }
@@ -230,6 +247,19 @@ extension ToolStorage {
         try linkUserFiles(view)
         for name in configs { try link(name, in: view, to: local + "/" + name) }
         return view
+    }
+
+    /// A guess in doubt is yes. It only costs space on this Mac.
+    static func hasRelativePath(_ settings: String) -> Bool {
+        let lines = settings.split(whereSeparator: \.isNewline).filter { !$0.drop(while: \.isWhitespace).hasPrefix("#") }
+        return lines.contains { line in
+            line.contains(#/\b(target-dir|build-dir|directory|local-registry|path|paths|include)\s*=\s*\[?\s*(\{\s*path\s*=\s*)?["'](?!/)/#)
+                || line.contains(#/\brelative\s*=\s*true/#)
+                || line.matches(of: #/"([^"]*)"|'([^']*)'/#).contains {
+                    let value = $0.output.1 ?? $0.output.2 ?? ""
+                    return value.contains("/") && !value.hasPrefix("/") && !value.hasPrefix("-") && !value.contains("://")
+                }
+        }
     }
 
     func apply(_ path: String, home: String, command: inout [String], env: inout [String:String]) throws {
@@ -283,8 +313,8 @@ extension MountActions {
         let tools = ToolStorage.all.filter { ids.contains($0.id) }
         let current = ProcessInfo.processInfo.environment
         // Everything but these commands runs exactly as typed and never looks at the disk.
-        if shim, ids == ["swiftpm"], !["build", "test", "run", "package"].contains(command.dropFirst().first) {
-            try WrapperRunner().exec("/usr/bin/env", arguments: ["--"] + command, environment: [:])
+        if shim, ids == ["swiftpm"], !command.isEmpty, !["build", "test", "run", "package"].contains(command.dropFirst().first) {
+            try WrapperRunner().exec(command[0], arguments: Array(command.dropFirst()), environment: [:])
         }
         guard !command.isEmpty, !ids.isEmpty, tools.count == ids.count else {
             throw CommandError("unknown or repeated tool component", exitCode: 64)
@@ -317,7 +347,8 @@ extension MountActions {
             // Your own setting wins, unless it is one that tools env made. Homebrew and npm
             // have their own settings files for this.
             if shim, !["homebrew", "npm"].contains(ids[0]) {
-                for (key, value) in current where !value.isEmpty && !value.hasPrefix(given.root + "/") { env[key] = nil }
+                let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default)
+                for (key, value) in current where !value.isEmpty && !tools[0].made(value, given, saved) { env[key] = nil }
             }
         } catch {
             if shim, tools.allSatisfy({ $0.tier == .standard }) {
@@ -326,14 +357,17 @@ extension MountActions {
                 let name = ids == ["homebrew"] ? "Homebrew" : ids.joined(separator: ",")
                 FileHandle.standardError.write(Data("macos-offload: \(name) storage unavailable, using normal cache\n".utf8))
                 (args, env) = (command, [:])
-                unset = tools.flatMap(\.settings).filter { current[$0]?.hasPrefix(given.root + "/") == true }.flatMap { ["-u", $0] }
+                let saved = try? MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default)
+                unset = tools.flatMap { tool in tool.settings.filter { current[$0].map { tool.made($0, given, saved) } == true } }
             } else if let error = error as? CommandError, error.exitCode == 69 {
                 throw CommandError("\(ids.joined(separator: ",")) offline: \(error.message)", exitCode: 69)
             } else {
                 throw error
             }
         }
-        try WrapperRunner().exec("/usr/bin/env", arguments: unset + ["--"] + args, environment: env)
+        // A launcher passes a full path. env would take one that contains "=" for a variable.
+        if shim { try WrapperRunner().exec(args[0], arguments: Array(args.dropFirst()), environment: env, removing: unset) }
+        try WrapperRunner().exec("/usr/bin/env", arguments: ["--"] + args, environment: env)
     }
 
     /// The usual case, without the time that diskutil needs. Anything else gets the full check.
@@ -348,7 +382,10 @@ extension MountActions {
     public func toolEnvironment(config given: StorageConfig) -> (lines: [String], warning: String?) {
         let tools = ToolStorage.all.filter { ToolStorage.shellIDs.contains($0.id) }
         let current = ProcessInfo.processInfo.environment
-        func isOurs(_ key: String) -> Bool { current[key]?.hasPrefix(given.root + "/") == true }
+        let known = try? MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default)
+        func isOurs(_ key: String) -> Bool {
+            tools.contains { tool in tool.settings.contains(key) && current[key].map { tool.made($0, given, known) } == true }
+        }
         do {
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default) else { return ([], nil) }
             try MountOperation.requireClear(given)
