@@ -75,7 +75,7 @@ macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope 
         </p>
         <ul>
           <li>While no image is mounted, each empty managed folder is read-only. A build that runs without the disk fails with a permission error and writes nothing to the internal disk.</li>
-          <li>The agent writes pending data in every mounted image to the disk every 5 seconds. Writes from the last seconds before an unplug can be lost.</li>
+          <li>The agent writes pending data in every mounted image to the disk every second. Writes from the last second or so before an unplug can be lost, and up to about 6 seconds while big files are written without a break.</li>
           <li>When the disk goes away, the agent releases the image attachments it left behind. It uses force only on a mount that is proven dead. When the disk returns, it mounts the images again.</li>
           <li>The disk is found by its volume UUID, so it may return under another name.</li>
         </ul>
