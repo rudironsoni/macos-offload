@@ -200,13 +200,10 @@ func failedAdoptionAndImportRemoveOrNameTheirCopy(_ keeps: Bool) throws {
     #expect(try tool.importRuntime(dmg, config: config, dryRun: false).contains { $0.contains(oldImage) })
     #expect(text(oldApp + "/part") == "part" && text(oldImage) == "part")
 
-    // They can be the reason that a new copy does not fit. A sparse file asks for too much.
-    let huge = config.home + "/Huge.app"
-    defer { try? FileManager.default.removeItem(atPath: huge) }
-    try fakeXcode(at: huge)
-    try put("", at: huge + "/huge")
-    try #require(truncate(huge + "/huge", 1 << 50) == 0)
-    let failure = #expect(throws: CommandError.self) { try tool.adopt(huge, config: config, dryRun: true) }
+    // They can be the reason that a new copy does not fit.
+    let other = config.home + "/Other.app"
+    try fakeXcode(at: other)
+    let failure = #expect(throws: CommandError.self) { try tool.adopt(other, config: config, dryRun: true, freeBytes: { _ in 0 }) }
     #expect(failure?.exitCode == 73 && failure?.message.contains(oldApp) == true)
 }
 
