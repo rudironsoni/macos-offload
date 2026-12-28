@@ -1221,7 +1221,7 @@ private func cache(_ folder: String) throws -> String {
 
     let clean = ["tools", "clean", "--home", c.home]
     let settings = env.merging(["GOMODCACHE": modules]) { $1 }
-    for arguments in [clean + ["--dry-run"], clean] {
+    for arguments in [clean + ["--dry-run"], clean + ["--yes"]] {
         let result = try run(tool, arguments, environment: settings)
         #expect(result.exitCode == 0 && result.stdout.contains("GOMODCACHE") && result.stdout.contains("PID \(server.processIdentifier)"), "\(result)")
         #expect(result.stdout.contains("relative paths") && !result.stdout.contains("secret"), "\(result)")
@@ -1231,7 +1231,7 @@ private func cache(_ folder: String) throws -> String {
 
     server.terminate()
     server.waitUntilExit()
-    #expect(try run(tool, clean, environment: env).exitCode == 0)
+    #expect(try run(tool, clean + ["--yes"], environment: env).exitCode == 0)
     #expect(!FileManager.default.fileExists(atPath: uv) && !FileManager.default.fileExists(atPath: modules))
     #expect(FileManager.default.fileExists(atPath: registry))
 }
