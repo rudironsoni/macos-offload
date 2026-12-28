@@ -161,7 +161,7 @@ private struct QuietRunner: CommandRunning {
     let before = try [config.root, config.home].map { try FileManager.default.subpathsOfDirectory(atPath: $0).sorted() }
     var options = Setup.Options(toolPath: "/tmp/macos-offload")
     let said = LockedBox([String]())
-    let setup = Setup(runner: QuietRunner(), ask: { $0.hasPrefix("Start?") ? "n" : "y" }, say: { line in said.update { $0.append(line) } })
+    let setup = Setup(runner: QuietRunner(), ask: { $0.hasPrefix("Start?") ? "n" : $0.hasPrefix("Keep any") ? "" : "y" }, say: { line in said.update { $0.append(line) } })
     #expect(throws: CommandError.self) { try setup.run(config: config, options: options) }
     options.dryRun = true
     options.cleanCaches = true

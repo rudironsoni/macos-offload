@@ -82,7 +82,9 @@ struct CLI {
         options.dryRun = arguments.popFlag("--dry-run")
         options.yes = arguments.popFlag("--yes")
         options.load = !arguments.popFlag("--no-load")
-        options.add = try ComponentRequest.parse(profile: nil, only: arguments.popOption("--add"), except: nil).only
+        let choice = try ComponentRequest.parse(profile: nil, only: arguments.popOption("--add"), except: arguments.popOption("--except"))
+        options.add = choice.only
+        options.except = choice.except
         if arguments.popFlag("--clean-caches") { options.cleanCaches = true }
         if arguments.popFlag("--keep-caches") { options.cleanCaches = false }
         if arguments.popFlag("--shell") { options.shell = true }
@@ -960,7 +962,7 @@ struct CLI {
             macos-offload manages external Xcode and CoreSimulator storage.
 
             Usage:
-              macos-offload setup [--root PATH] [--home PATH] [--add rustup,jetbrains,npm] [--clean-caches|--keep-caches] [--shell|--no-shell] [--no-load] [--yes] [--dry-run]
+              macos-offload setup [--root PATH] [--home PATH] [--add LIST] [--except LIST] [--clean-caches|--keep-caches] [--shell|--no-shell] [--no-load] [--yes] [--dry-run]
               macos-offload doctor [--root PATH] [--home PATH] [--require-shims] [--skip-simctl] [--strict] [--json]
               macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]
               macos-offload init [--root PATH] [--dry-run] [--no-create-images] [--verbose]
@@ -1067,6 +1069,8 @@ struct CLI {
             what is installed and add what --profile or --only names. LIST is separated by commas.
             On an existing install, --except alone adds nothing. Uninstall --only LIST removes
             the named components. Uninstall --except LIST keeps those and removes the rest.
+            Components named with --except on install, repair or setup, and components that you
+            remove or restore one by one, stay on this Mac until you name them with --only or --add.
             To remove the entire user install, run macos-offload mounts uninstall --scope user --unload.
             Run macos-offload components for macOS requirements. Only user-owned paths are mounted.
             CoreSimulator system paths remain on the internal volume.
