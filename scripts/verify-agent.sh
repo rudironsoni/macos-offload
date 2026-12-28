@@ -95,7 +95,7 @@ cleanup() {
   done
   if [ $result = 0 ]; then rm -f "$disk" "$work/copy.sparseimage"; else
     echo "Kept $work" >&2
-    [ $load = 0 ] || log show --last 3m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' >&2 || true
+    log show --last 3m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' >&2 || true
     cat "$home/Library/Application Support/macos-offload/mount-state.json" >&2 || true
     cat "$work/agent.log" "$home/Library/Logs/"macos-offload-mounts-user.* 2>/dev/null >&2 || true
   fi
