@@ -246,6 +246,8 @@ final class MountAgentContext: @unchecked Sendable {
     var ejectAnswer: EjectAnswer?
     var ejectJob: EjectJob?
     var ejectProblem: EjectProblem?
+    /// The request whose failure the user knows.
+    var reported: EjectAnswer?
     private var eventQueued = false
     /// Each power event replaces the one before it. An eject in between does not.
     private var powerEpoch = 0

@@ -32,6 +32,8 @@ struct EjectHooks: Sendable {
     }
     /// Unmounts and ejects the whole disk without force. Returns why macOS refused, or nil.
     var eject: @Sendable (String) -> String? = { DiskEjector().eject($0) }
+    /// The disk in the user's hand, with every volume on it. Nil when it is gone.
+    var physicalDisk: @Sendable (String) -> String? = { DiskFamily.chain($0).last }
     var exit: @Sendable (Int32) -> Void = { Darwin.exit($0) }
 }
 
@@ -132,15 +134,17 @@ extension MountAgentContext {
                     // Our own command has the lock while it ejects. Work of this process has to end first.
                     if !LifecycleLock.isHeldHere(config) { send(.closed); return }
                 }
-            } else if !LegacyInstall(config: config).agents.isEmpty {
-                return block(EjectText.oldAgent)
             }
-            let flush = FlushResult()
+            let flush = FlushResult(limit: .now() + limits.finish)
             DispatchQueue.global(qos: .userInitiated).async { [self] in flush.finish(self.flushAll(installed, root: job.config.root)) }
+            guard LegacyInstall(config: config).agents.isEmpty else {
+                DispatchQueue.global(qos: .userInitiated).async { [self] in block(EjectText.oldAgent, after: flush) }
+                return
+            }
             queue.async { [self] in
                 retryWorkItem?.cancel()
                 retryWorkItem = nil
-                do { try close(job, installed: installed, flush: flush) } catch { block(actions.describe(error)) }
+                do { try close(job, installed: installed, flush: flush) } catch { block(actions.describe(error), after: flush) }
             }
         } catch { block(actions.describe(error)) }
     }
@@ -153,8 +157,7 @@ extension MountAgentContext {
             do { try lock.acquire(timeoutSeconds: limits.lock); break } catch let error as CommandError where error.exitCode == 75 {
                 // Our own flush has it. That ends, and is no reason to refuse.
                 guard LifecycleLock.isHeldHere(config), .now < end else {
-                    _ = flush.wait()
-                    return block(EjectText.working)
+                    return block(EjectText.working, after: flush)
                 }
             }
         }
@@ -173,7 +176,7 @@ extension MountAgentContext {
             do { found = try inTheWay() } catch {
                 throw CommandError("macos-offload cannot find out which programs use \(job.name). Try again in a moment.", exitCode: 75)
             }
-            guard found.isEmpty else { return block(EjectText.inUse(job.name, found)) }
+            guard found.isEmpty else { return block(EjectText.inUse(job.name, found), after: flush) }
             if let error = flush.wait() { throw CommandError("\(job.name) cannot be saved. \(error)", exitCode: 74) }
 
             for mount in mine { try StorageTransfer.checkPath(mount.mountPoint, below: config.home) }
@@ -232,8 +235,11 @@ extension MountAgentContext {
 
     private func keep(_ lock: LifecycleLock) { eventLock.withLock { heldLock = lock } }
 
-    private func block(_ reason: String) {
+    /// macOS ignores a refusal when the unmount is forced, but it waits for the answer. So the data is
+    /// saved first. When that takes too long the answer still has the reason.
+    private func block(_ reason: String, after flush: FlushResult? = nil) {
         eventLock.withLock { ejectProblem = .blocked(reason) }
+        _ = flush?.wait()
         send(.blocked)
     }
 
@@ -317,28 +323,45 @@ extension MountAgentContext {
     /// Nobody asks macOS any more, so the agent does. Our own approval says yes at once.
     private func ejectDisk(_ job: EjectJob) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let refusal: String?
+            let disk = hooks.physicalDisk(job.device)
+            var refusal: String?
             do {
                 let target = try actions.ejectTarget(job.config, saved: job.saved)
                 guard DiskFamily.name(target.DeviceNode) == job.device else { throw CommandError("the disk changed", exitCode: 75) }
                 refusal = hooks.eject(job.device)
             } catch { refusal = actions.describe(error) }
+            let isThere = hooks.volume(job.mountPoint)?.device == job.device
+            // An answer that came too late, for a disk that left.
+            if !isThere, let disk, hooks.physicalDisk(disk) == nil { refusal = nil }
             guard let refusal else {
                 _ = lifecycle.notify("You can unplug \(job.name) now.", title: "\(job.name) is ejected")
                 return
             }
             // Our own request was approved, which started a new hold.
-            let current = eventLock.withLock { () -> Int? in
-                if case .handedOver(_, let hold) = state.eject { return hold }
-                return nil
+            let (hold, isReported) = eventLock.withLock { () -> (Int?, Bool) in
+                if case .handedOver(_, let hold) = state.eject { return (hold, false) }
+                return (nil, reported === job.answer)
             }
-            if let current { endHold(current, reason: refusal) }
+            if isThere, let hold { return endHold(hold, reason: refusal) }
+            // The volume left and the disk did not, so the end of the hold says nothing.
+            if !isReported { notifyHalfEjected(job, refusal: refusal) }
         }
+    }
+
+    private func notifyHalfEjected(_ job: EjectJob, refusal: String) {
+        let table = (try? actions.state.mounts()) ?? []
+        let others = actions.diskSiblings(job.device, table).map(\.mountPoint)
+        let prep = EjectPreparation(runner: actions.runner)
+        let users = others.isEmpty ? "" : prep.advice(prep.holders(on: others, ignoring: []))
+        let step = users.isEmpty ? "Eject the disk in Disk Utility." : "To continue:\n\(users)\n  then eject the disk in Disk Utility"
+        _ = lifecycle.notify("macOS did not eject the disk of \(job.name). Do not unplug it yet.\n\(refusal)\n\(step)",
+                             title: "\(job.name) was not ejected")
     }
 
     private func report(_ job: EjectJob) {
         guard let problem = eventLock.withLock({ () -> EjectProblem? in
             defer { ejectProblem = nil }
+            if ejectProblem != nil { reported = job.answer }
             return ejectProblem
         }) else { return }
         DispatchQueue.global(qos: .userInitiated).async { [self] in
@@ -378,8 +401,13 @@ private final class FlushResult: @unchecked Sendable {
     private let lock = NSLock()
     private var error: String?
     private var isDone = false
+    /// A flush cannot be stopped, but the wait for it can.
+    private let limit: DispatchTime
 
-    init() { done.enter() }
+    init(limit: DispatchTime = .distantFuture) {
+        self.limit = limit
+        done.enter()
+    }
 
     deinit { if !isDone { done.leave() } }
 
@@ -395,7 +423,7 @@ private final class FlushResult: @unchecked Sendable {
     var now: String? { lock.withLock { error } }
 
     func wait() -> String? {
-        done.wait()
+        guard done.wait(timeout: limit) == .success else { return "macOS is still writing to it. Try again later." }
         return now
     }
 }

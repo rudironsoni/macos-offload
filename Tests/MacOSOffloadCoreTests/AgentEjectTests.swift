@@ -10,6 +10,9 @@ private final class Desk: @unchecked Sendable {
     let present = LockedBox(true)
     let ejects = LockedBox<[String]>([])
     let refusal = LockedBox<String?>(nil)
+    /// Runs inside our own eject.
+    let duringEject = LockedBox<@Sendable () -> Void>({})
+    let isConnected = LockedBox(true)
     let exits = LockedBox<[Int32]>([])
     private(set) var context: MountAgentContext!
 
@@ -17,12 +20,15 @@ private final class Desk: @unchecked Sendable {
         world = try ejectWorld(seen, components: components)
         var hooks = EjectHooks()
         let (present, ejects, refusal, exits, root) = (present, ejects, refusal, exits, world.config.root)
+        let (duringEject, isConnected) = (duringEject, isConnected)
         hooks.volume = { _ in present.value ? ("disk987s1", root) : ("disk3s5", "/System/Volumes/Data") }
         hooks.eject = { device in
             ejects.update { $0.append(device) }
+            duringEject.value()
             if refusal.value == nil { present.update { $0 = false } }
             return refusal.value
         }
+        hooks.physicalDisk = { _ in isConnected.value ? "disk986" : nil }
         hooks.exit = { code in exits.update { $0.append(code) } }
         let flusher = MountFlusher(state: world.state, syncer: syncer, inProgress: FlushesInProgress())
         context = MountAgentContext(actions: world.actions, config: world.config, effectiveRoot: EffectiveRootCache(), flusher: flusher,
@@ -132,6 +138,52 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         #expect(desk.alerts.count == 1 && desk.alerts.first?.contains("Editor (PID 60)") == true)
         #expect(desk.ejects.value.isEmpty)
         #expect(!desk.world.changes.contains { $0.contains("kill") })
+    }
+
+    /// macOS ignores a refusal when the unmount is forced, but it waits for the answer.
+    @Test func aProgramInTheWayIsNamedOnlyAfterEverythingIsSaved() throws {
+        let desk = try Desk()
+        let root = desk.world.config.root
+        desk.seen.update { $0.processes = [(60, "/opt/editor")]; $0.files = [(60, ["7 0x1 \(root)/notes"])] }
+        desk.syncer.isBlocked.update { $0 = true }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.7) { desk.syncer.isBlocked.update { $0 = false } }
+        let answer = desk.ask()
+        let saved = Set(desk.syncer.paths)
+        #expect(answer.text?.contains("editor (PID 60)") == true)
+        #expect(answer.seconds >= 0.6)
+        let mounts = try ManagedMounts.installed(config: desk.world.config).map(\.mountPoint)
+        #expect(saved == Set(mounts + [root]))
+    }
+
+    /// The agent must not promise an eject when it knows who is in the way.
+    @Test func aProgramIsNamedInTimeAlsoWhenTheFlushIsSlow() throws {
+        var limits = Desk.limits
+        limits.answer = 1
+        let desk = try Desk(limits: limits)
+        desk.seen.update { $0.processes = [(60, "/opt/editor")]; $0.files = [(60, ["7 0x1 \(desk.world.config.root)/notes"])] }
+        desk.syncer.isBlocked.update { $0 = true }
+        let answer = desk.ask()
+        #expect(answer.text?.contains("editor (PID 60)") == true)
+        #expect((0.9...2.5).contains(answer.seconds))
+        desk.syncer.isBlocked.update { $0 = false }
+        waitFor("usable again") { desk.context.awakeWindow() != nil }
+        waitFor("a notification") { !desk.alerts.isEmpty }
+        Thread.sleep(forTimeInterval: 0.3)
+        #expect(desk.alerts.count == 1)
+        #expect(desk.world.attached == ["archives", "previews"])
+        #expect(desk.ejects.value.isEmpty)
+    }
+
+    @Test func aFlushThatNeverEndsDoesNotKeepTheLock() throws {
+        var limits = Desk.limits
+        limits.answer = 0.5
+        limits.finish = 1
+        let desk = try Desk(limits: limits)
+        desk.seen.update { $0.processes = [(60, "/opt/editor")]; $0.files = [(60, ["7 0x1 \(desk.world.config.root)/notes"])] }
+        desk.syncer.isBlocked.update { $0 = true }
+        #expect(desk.ask().text?.contains("editor (PID 60)") == true)
+        waitFor("usable again", 5) { desk.context.awakeWindow() != nil }
+        desk.syncer.isBlocked.update { $0 = false }
     }
 
     @Test func aBusyImageBringsTheOthersBack() throws {
@@ -266,6 +318,17 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         #expect(desk.attachments.value == 0, "the loss of the copy ended the hold")
     }
 
+    /// The checks before the search for programs refuse too.
+    @Test func everyRefusalComesAfterTheFlush() throws {
+        let desk = try Desk()
+        desk.seen.update { $0.lsofExit = 124 }
+        desk.syncer.isBlocked.update { $0 = true }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { desk.syncer.isBlocked.update { $0 = false } }
+        #expect(desk.ask().text?.contains("cannot find out which programs use") == true)
+        #expect(desk.syncer.paths.contains(desk.world.config.root))
+        #expect(desk.world.attached == ["archives", "previews"])
+    }
+
     @Test func anOldAgentIsNamedAndNothingIsClosed() throws {
         let desk = try Desk()
         let label = "io.github.rudironsoni.xcode-offload.mounts-user"
@@ -274,9 +337,12 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         let file = home + "/Library/LaunchAgents/\(label).plist"
         try FileManager.default.createDirectory(atPath: home + "/Library/LaunchAgents", withIntermediateDirectories: true)
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: URL(fileURLWithPath: file))
+        desk.syncer.isBlocked.update { $0 = true }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { desk.syncer.isBlocked.update { $0 = false } }
         let answer = desk.ask()
         #expect(answer.text?.contains("Run macos-offload mounts repair --load once") == true)
-        #expect(answer.seconds < 1)
+        #expect(answer.seconds < 1.5)
+        #expect(desk.syncer.paths.contains(desk.world.config.root), "a forced unmount goes on, so the data has to be safe")
         #expect(desk.world.attached == ["archives", "previews"])
         #expect(!desk.world.changes.contains { $0.contains("bootout") })
     }
@@ -326,6 +392,50 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         #expect(desk.ejects.value.count == 1)
         #expect(desk.alerts.count == 1)
         #expect(desk.alerts.first?.contains("Editor has it open") == true)
+    }
+
+    /// The SSD lost its path, and then the disk itself or another volume on it was refused.
+    @Test(arguments: [true, false])
+    func aDiskThatOnlyLostItsVolumeIsReported(eventComesFirst: Bool) throws {
+        var limits = Desk.limits
+        limits.answer = 0.5
+        let desk = try Desk(limits: limits)
+        desk.refusal.update { $0 = "Resource busy" }
+        desk.duringEject.update {
+            $0 = { [weak desk] in
+                desk?.present.update { $0 = false }
+                if eventComesFirst { desk?.context.send(.pathLost(device: "disk987s1")) }
+            }
+        }
+        desk.syncer.isBlocked.update { $0 = true }
+        #expect(desk.ask().text == EjectText.saving)
+        desk.syncer.isBlocked.update { $0 = false }
+        waitFor("a notification", 5) { !desk.alerts.isEmpty }
+        if !eventComesFirst { desk.context.send(.pathLost(device: "disk987s1")) }
+        Thread.sleep(forTimeInterval: 0.3)
+        #expect(desk.alerts.count == 1)
+        #expect(desk.alerts.first?.contains("Do not unplug it yet") == true)
+        #expect(desk.alerts.first?.contains("Resource busy") == true)
+        #expect(desk.ejects.value.count == 1)
+        waitFor("the lock is free", 5) {
+            (try? MountLifecycleFiles.withLock(config: desk.world.config, fileManager: .default, timeoutSeconds: 0) {}) != nil
+        }
+    }
+
+    /// macOS answered too late, or the cable was pulled after everything was closed.
+    @Test func aRefusalForADiskThatIsGoneIsNoFailure() throws {
+        var limits = Desk.limits
+        limits.answer = 0.5
+        let desk = try Desk(limits: limits)
+        desk.refusal.update { $0 = "macOS did not answer in time" }
+        desk.duringEject.update { $0 = { [weak desk] in desk?.present.update { $0 = false }; desk?.isConnected.update { $0 = false } } }
+        desk.syncer.isBlocked.update { $0 = true }
+        #expect(desk.ask().text == EjectText.saving)
+        desk.syncer.isBlocked.update { $0 = false }
+        waitFor("a notification", 5) { !desk.alerts.isEmpty }
+        Thread.sleep(forTimeInterval: 0.3)
+        #expect(desk.alerts.count == 1)
+        #expect(desk.alerts.first?.contains("You can unplug") == true)
     }
 
     // MARK: - the end of the agent
