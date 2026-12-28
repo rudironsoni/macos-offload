@@ -1582,6 +1582,12 @@ public struct MountActions {
         return [command.map(\.shellQuoted).joined(separator: " ")] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
     }
 
+    static func isBusy(_ message: String) -> Bool {
+        let text = message.lowercased()
+        return ["resource busy", "it is busy", "be unmounted", "failed to unmount", "couldn't unmount", "dissented"]
+            .contains { (part: String) in text.contains(part) }
+    }
+
     /// macOS itself opens a volume for a moment, for example to index it. One refusal must not
     /// undo a whole restore. Never forced: a program that keeps a file open still stops this.
     private func ejectWhenIdle(_ managedMount: ManagedMount, _ command: [String]) throws {
@@ -1589,9 +1595,7 @@ public struct MountActions {
         var step: () throws -> Void = { try runOrThrow(command) }
         while true {
             do { return try step() } catch {
-                let text = describe(error).lowercased()
-                guard ["resource busy", "it is busy", "be unmounted", "failed to unmount", "couldn't unmount", "dissented"].contains(where: { (part: String) in text.contains(part) }),
-                      Date() < deadline else { throw error }
+                guard Self.isBusy(describe(error)), Date() < deadline else { throw error }
             }
             usleep(500_000)
             // The mount can change hands meanwhile. Look again before every try.
