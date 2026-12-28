@@ -26,11 +26,7 @@ struct CLI {
         var arguments = Arguments(rawArguments)
         let command = arguments.popCommand() ?? "help"
 
-        // What follows "--" belongs to another program.
-        if ["setup", "doctor", "repair", "eject", "components", "tools"].contains(command),
-           arguments.remaining.prefix(while: { $0 != "--" }).contains(where: { ["-h", "--help"].contains($0) }) {
-            return printHelp()
-        }
+        if let topic = HelpTopic.requested(by: rawArguments) { return printHelp(topic) }
         switch command {
         case "help", "-h", "--help":
             printHelp()
@@ -944,6 +940,17 @@ struct CLI {
             return true
         default:
             return false
+        }
+    }
+
+    private func printHelp(_ topic: HelpTopic) {
+        switch topic {
+        case .general: printHelp()
+        case .mounts: printMountsHelp()
+        case .sim: printSimHelp()
+        case .xcodes: printXcodesHelp()
+        case .daemon: printDaemonHelp()
+        case .launchd: printLaunchdHelp()
         }
     }
 
