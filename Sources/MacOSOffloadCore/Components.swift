@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// How safe it is to keep a component on a disk that can be unplugged.
@@ -35,6 +36,8 @@ public struct Component: Sendable {
     public let whenUnplugged: String
     public let minimumMacOS: Int
     public let data: ComponentData
+    /// What to know about the data beyond `data`.
+    public let dataNote: String?
     /// Major versions on which a test used the real tool or a real disk image. Often empty.
     public let testedMacOS: [Int]
     private let makeMounts: @Sendable (StorageConfig) -> [ManagedMount]
@@ -46,6 +49,7 @@ public struct Component: Sendable {
         whenUnplugged: String,
         minimumMacOS: Int = 13,
         data: ComponentData = .yours,
+        dataNote: String? = nil,
         testedMacOS: [Int] = [],
         mounts: @escaping @Sendable (StorageConfig) -> [ManagedMount]
     ) {
@@ -55,6 +59,7 @@ public struct Component: Sendable {
         self.whenUnplugged = whenUnplugged
         self.minimumMacOS = minimumMacOS
         self.data = data
+        self.dataNote = dataNote
         self.testedMacOS = testedMacOS
         self.makeMounts = mounts
     }
@@ -229,7 +234,8 @@ public enum Components {
         toolFolder("mise", "Tools that mise installed", ".local/share/mise", image: "Mise", size: "200g",
                    data: .downloadable, "tools from mise are missing, so a shell can find another version or none"),
         toolFolder("nvm", "nvm and its Node versions", ".nvm", image: "NVM", size: "100g",
-                   data: .downloadable, "nvm and its Node versions are missing until the SSD returns"),
+                   data: .downloadable, note: "can be downloaded again. Keep a list of your global npm packages (npm list -g), nvm keeps none",
+                   "nvm and its Node versions are missing until the SSD returns"),
         toolFolder("android-sdk", "Android SDK", "Library/Android/sdk", image: "AndroidSDK", size: "300g",
                    data: .downloadable, "Android Studio and Android builds stop until the SSD returns"),
         toolFolder("android-avd", "Android virtual devices", ".android/avd", image: "AndroidAVD", size: "300g",
@@ -239,7 +245,8 @@ public enum Components {
         toolFolder("huggingface", "Hugging Face models and datasets", ".cache/huggingface/hub", image: "HuggingFace", size: "900g",
                    data: .downloadable, "models neither load nor download until the SSD returns, your sign-in stays on this Mac"),
         toolFolder("ollama", "Ollama models", ".ollama/models", image: "Ollama", size: "900g",
-                   data: .downloadable, "Ollama has no models and downloads none until the SSD returns, your keys stay on this Mac"),
+                   data: .yours, note: "yours. Models that you made with ollama create cannot be downloaded again. Keep a backup on another disk",
+                   "Ollama has no models and downloads none until the SSD returns, your keys stay on this Mac"),
         toolFolder("pnpm", "pnpm store", "Library/pnpm/store", image: "PNPM", size: "200g",
                    data: .downloadable, "pnpm stops until the SSD returns. Projects on this Mac get full copies, not links, so it can use more space here"),
         toolFolder("colima", "Colima virtual machines", ".colima", image: "Colima", size: "300g",
@@ -255,12 +262,121 @@ public enum Components {
 
     /// A folder of another tool, mounted at the place where that tool looks for it.
     private static func toolFolder(_ id: String, _ title: String, _ folder: String, image: String, size: String,
-                                   data: ComponentData, _ whenUnplugged: String) -> Component {
-        Component(id: id, title: title, tier: .yolo, whenUnplugged: whenUnplugged, data: data, testedMacOS: [27]) { config in
+                                   data: ComponentData, note: String? = nil, _ whenUnplugged: String) -> Component {
+        Component(id: id, title: title, tier: .yolo, whenUnplugged: whenUnplugged, data: data, dataNote: note, testedMacOS: [27]) { config in
             [ManagedMount(id: id, scope: .user, imagePath: config.root + "/Tools/" + image + ".sparsebundle",
                 mountPoint: config.home + "/" + folder, volumeName: "Offload" + image, defaultSize: size,
                 requiredOwner: "user", requiredMode: "0755")]
         }
+    }
+
+    /// Where a tool looks for its folder before it uses the one of its component. The first
+    /// entry that applies decides. From the source or the manual of each tool.
+    struct FolderSetting {
+        enum Condition {
+            case none
+            /// The tool ignores the setting while its folder is missing.
+            case folderExists
+            /// The tool ignores the setting as soon as the folder of the component exists.
+            case usualFolderIsMissing
+        }
+        /// A variable, or a folder below the home that needs no variable.
+        let name: String
+        let ending: String
+        let condition: Condition
+
+        init(_ name: String, _ ending: String = "", _ condition: Condition = .none) {
+            (self.name, self.ending, self.condition) = (name, ending, condition)
+        }
+        var isFolder: Bool { name.hasPrefix("~/") }
+    }
+
+    static let folderSettings: [String: [FolderSetting]] = [
+        "rustup": [.init("RUSTUP_HOME")],
+        "uv-python": [.init("UV_PYTHON_INSTALL_DIR"), .init("~/Library/Application Support/uv", "/python"), .init("XDG_DATA_HOME", "/uv/python")],
+        "mise": [.init("MISE_DATA_DIR"), .init("XDG_DATA_HOME", "/mise")],
+        "nvm": [.init("NVM_DIR")],
+        "android-sdk": [.init("ANDROID_HOME"), .init("ANDROID_SDK_ROOT")],
+        "android-avd": [.init("ANDROID_AVD_HOME"), .init("ANDROID_EMULATOR_HOME", "/avd"), .init("ANDROID_USER_HOME", "/avd")],
+        "playwright": [.init("PLAYWRIGHT_BROWSERS_PATH")],
+        "huggingface": [.init("HF_HUB_CACHE"), .init("HUGGINGFACE_HUB_CACHE"), .init("HF_HOME", "/hub"), .init("XDG_CACHE_HOME", "/huggingface/hub")],
+        "ollama": [.init("OLLAMA_MODELS")],
+        // npm_config_store_dir up to pnpm 10, pnpm_config_store_dir since pnpm 11.
+        "pnpm": [.init("npm_config_store_dir"), .init("pnpm_config_store_dir"), .init("PNPM_HOME", "/store"), .init("XDG_DATA_HOME", "/pnpm/store")],
+        "colima": [.init("COLIMA_HOME", "", .folderExists), .init("XDG_CONFIG_HOME", "/colima", .usualFolderIsMissing),
+                   .init("~/.config/colima", "", .usualFolderIsMissing)]
+    ]
+
+    /// The setting that makes the tool use another folder than `path`, in words. Nil when it uses `path`.
+    static func otherFolder(_ id: String, than path: String, home: String, environment: [String: String]) -> (reason: String, advice: String)? {
+        let files = FileManager.default
+        for setting in folderSettings[id] ?? [] {
+            let value: String = setting.isFolder ? home + setting.name.dropFirst() : environment[setting.name] ?? ""
+            if value.isEmpty { continue }
+            if setting.condition == .usualFolderIsMissing, files.fileExists(atPath: path) { continue }
+            if setting.isFolder || setting.condition == .folderExists, !files.fileExists(atPath: value) { continue }
+            if isSame(value + setting.ending, path) { return nil }
+            return setting.isFolder ? ("\(value) exists", "move that folder to \(path) first")
+                : ("\(setting.name) is set to \(value)", "remove that setting")
+        }
+        return nil
+    }
+
+    private static func isSame(_ path: String, _ other: String) -> Bool {
+        if PathMatching.same(path, other) { return true }
+        var first = stat(), second = stat()
+        return stat(path, &first) == 0 && stat(other, &second) == 0 && first.st_dev == second.st_dev && first.st_ino == second.st_ino
+    }
+
+    /// A folder of a tool that reads another one is left out when it only came with
+    /// `--profile yolo`. By name it is installed, unless making it would hide the other one.
+    static func leaveOutUnused(_ plan: (target: [String], notes: [String]), named: Set<String>, installed: [String],
+                               config: StorageConfig, environment: [String: String]) throws -> (target: [String], notes: [String]) {
+        // The variables of this user say nothing about another home.
+        let settings = environment["HOME"].map { isSame($0, config.home) } == true ? environment : [:]
+        var (target, notes) = plan
+        for id in plan.target where !installed.contains(id) {
+            guard let path = mounts(ids: [id], config: config).first?.mountPoint,
+                  let other = otherFolder(id, than: path, home: config.home, environment: settings) else { continue }
+            let what = "\(other.reason), so \(id) does not use \(path)"
+            guard named.contains(id) else {
+                target.removeAll { $0 == id }
+                notes.append("Skip \(id): \(what). It stays as it is.")
+                continue
+            }
+            let hides = folderSettings[id]?.contains { $0.condition == .usualFolderIsMissing } == true
+            guard !hides || FileManager.default.fileExists(atPath: path) else {
+                throw CommandError("cannot move \(id): \(what). A new folder there can hide your virtual machines. "
+                    + "Leave \(id) out, or move the folder that it uses to \(path) first", exitCode: 78)
+            }
+            notes.append("Warning: \(what). Only \(path) goes to the SSD. To use it, \(other.advice).")
+        }
+        guard !target.isEmpty else { throw CommandError("no component is left to install", exitCode: 64) }
+        return (target, notes)
+    }
+
+    /// Mounts are found by the text of their path, so that a dead one never makes this hang. Below
+    /// a link the real path is another one, and unplug, eject and restore would miss the mount.
+    static func refuseLink(at path: String, below home: String, thenRun next: String = "macos-offload mounts repair --load") throws {
+        guard let link = link(at: path, below: home) else { return try StorageTransfer.checkPath(path, below: home) }
+        let folder = (link.path as NSString).deletingLastPathComponent
+        let target = link.target.hasPrefix("/") ? link.target : PathMatching.normalized(folder + "/" + link.target)
+        let new = (link.path + ".new").shellQuoted
+        // The link goes only when the files are in place, so that a step that fails loses nothing.
+        let swap = " && rm \(link.path.shellQuoted) && mv \(new) \(link.path.shellQuoted)"
+        var info = stat(), own = stat()
+        var command = "mv \(target.shellQuoted) \(new)" + swap
+        var note = ""
+        if stat(target, &info) != 0 {
+            command = "rm \(link.path.shellQuoted)"
+            note = "\(target) is not there now. Connect its disk and try again, or its files stay there. "
+        } else if stat(folder, &own) == 0, own.st_dev != info.st_dev {
+            command = "ditto \(target.shellQuoted) \(new)" + swap
+            note = "It is on another disk, and step 2 copies it to this Mac. Check the free space first. The files on the other disk stay there too. "
+        }
+        throw CommandError("\(link.path) is a link to \(target). macos-offload mounts nothing through a symlink, because it could not find the mount again. "
+            + note + "Put the real folder there: 1. Restart the Mac, so that nothing is mounted in it. 2. In Terminal, run: \(command) "
+            + "3. Run \(next)", exitCode: 78)
     }
 
     /// A folder that the user linked elsewhere stays theirs. Refuse it by name, and leave it out
@@ -380,6 +496,7 @@ public struct ComponentStatus: Codable, Equatable, Sendable {
     public var supported: Bool = true
     public var data: ComponentData = .yours
     public var testedMacOS: [Int] = []
+    public var dataNote: String { Components.component(id)?.dataNote ?? data.note }
     /// The user keeps it on this Mac.
     public var pinned: Bool = false
 }

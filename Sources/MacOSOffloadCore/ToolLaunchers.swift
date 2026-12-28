@@ -18,6 +18,8 @@ struct ToolLaunchers {
     /// `tools run` and `tools env` work without these, or their folder is a mount.
     private static func isExtra(_ id: String) -> Bool { !["homebrew", "npm"].contains(id) }
     var search = (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":")
+    /// Where programs usually are. A repair over ssh has only a short PATH.
+    var usual = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/local/go/bin", "/usr/bin"]
 
     private func found(_ name: String) -> String? {
         search.map { $0 + "/" + name }.first { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }
@@ -27,6 +29,16 @@ struct ToolLaunchers {
         search.contains { folder in
             folder.hasPrefix("/") && !PathMatching.same(folder, directory) && FileManager.default.isExecutableFile(atPath: folder + "/" + name)
         }
+    }
+
+    /// Whether a program that is not on PATH is on this Mac or on the disk all the same.
+    private func canComeBack(_ name: String) -> Bool {
+        if !ToolMount.awayManagers(of: name, ids: ids, config: config).isEmpty { return true }
+        let own = [".cargo/bin", ".bun/bin", "Library/pnpm", "Library/pnpm/bin", ".volta/bin", ".asdf/shims", ".local/share/mise/shims"]
+        var folders: [String] = usual + own.map { config.home + "/" + $0 }
+        let versions = config.home + "/.nvm/versions/node"
+        folders += ((try? FileManager.default.contentsOfDirectory(atPath: versions)) ?? []).map { versions + "/" + $0 + "/bin" }
+        return folders.contains { FileManager.default.isExecutableFile(atPath: $0 + "/" + name) }
     }
 
     /// Every launcher is a link to this tool, which reads its own name. A script would lose the
@@ -65,17 +77,33 @@ struct ToolLaunchers {
         }
         var pending: [(String, String, String?)] = []
         var absent: [String] = []
+        var stale: [(String, String)] = []
         for (id, name) in commands {
             // Scripts look for these names to learn whether the program exists.
-            if !hasProgram(name), access(directory + "/" + name, F_OK) != 0 {
-                absent.append(name)
-                skipped.insert(name)
-                continue
+            if !hasProgram(name) {
+                let old = (try? existing(name)) ?? nil
+                if let old, !canComeBack(name) { stale.append((name, old)) }
+                if old == nil ? access(directory + "/" + name, F_OK) != 0 : stale.last?.0 == name {
+                    absent.append(name)
+                    skipped.insert(name)
+                    continue
+                }
             }
             do { pending.append((id, name, try existing(name))) } catch { try skip(id, name, error) }
         }
         for (id, name, old) in pending {
             do { try link(id, name, old) } catch { try skip(id, name, error) }
+        }
+        for (name, old) in stale {
+            let path = directory + "/" + name
+            if !dryRun {
+                guard try existing(name) == old, unlink(path) == 0 else { continue }
+                undo.append {
+                    guard try StorageTransfer.info(path) == nil else { return }
+                    try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: old)
+                }
+            }
+            plan.append("Remove the launcher \(path), because \(name) is not on this Mac any more")
         }
         func link(_ id: String, _ name: String, _ old: String?) throws {
             let path = directory + "/" + name
@@ -128,14 +156,12 @@ struct ToolLaunchers {
 struct ToolMount {
     let id: String
     let content: String
-    /// Settings of the tool that move the folder, with the part below them.
-    let settings: [(String, String)]
 
     init?(_ id: String) {
         switch id {
-        case "rustup": (content, settings) = ("the Rust toolchains are", [("RUSTUP_HOME", "")])
-        case "pnpm": (content, settings) = ("the pnpm store is", [("npm_config_store_dir", ""), ("PNPM_HOME", "/store"), ("XDG_DATA_HOME", "/pnpm/store")])
-        case "colima": (content, settings) = ("the Colima virtual machines are", [("COLIMA_HOME", "")])
+        case "rustup": content = "the Rust toolchains are"
+        case "pnpm": content = "the pnpm store is"
+        case "colima": content = "the Colima virtual machines are"
         default: return nil
         }
         self.id = id
@@ -159,16 +185,66 @@ struct ToolMount {
         return command.map(Self.storeCommands.contains) == true
     }
 
-    func require(_ arguments: [String], config: StorageConfig, saved: MountConfiguration, environment: [String: String]) throws {
-        guard saved.components?.contains(id) == true, let mount = Components.mounts(ids: [id], config: config).first else { return }
-        for (key, ending) in settings {
-            guard let value = environment[key], !value.isEmpty else { continue }
-            if PathMatching.same(value + ending, mount.mountPoint) { break }
-            return
+    /// Programs that install other programs in their folder. Nil: any program but brew.
+    private static let managers: [(id: String, programs: Set<String>?)] = [("nvm", ["npm", "npx", "pnpm", "bun", "bunx"]), ("mise", nil)]
+
+    /// The installed ones that can have `name` and are not mounted now.
+    static func awayManagers(of name: String, ids: [String], config: StorageConfig) -> [String] {
+        managers.map(\.id).filter { id in
+            guard ids.contains(id), let manager = managers.first(where: { $0.id == id }),
+                  manager.programs?.contains(name) ?? (name != "brew"),
+                  let mount = Components.mounts(ids: [id], config: config).first else { return false }
+            return !isMounted(mount.mountPoint, home: config.home)
         }
-        guard needsFolder(arguments), !Self.isMounted(mount.mountPoint, home: config.home) else { return }
+    }
+
+    /// The value after an option of pnpm, as `--name value` or `--name=value`.
+    private static func value(of names: [String], in arguments: [String]) -> String? {
+        let words = Array(arguments.prefix { $0 != "--" })
+        for (index, word) in words.enumerated() {
+            if names.contains(word), index + 1 < words.count { return words[index + 1] }
+            for name in names where word.hasPrefix(name + "=") { return String(word.dropFirst(name.count + 1)) }
+        }
+        return nil
+    }
+
+    /// Whether the user keeps the pnpm store somewhere else. Which files set it depends on the
+    /// version, so ask pnpm. Nil when it does not say.
+    ///
+    /// `config get` only reads. `store path` would make files to try links with, and pnpm 10
+    /// would download the version that the project names.
+    static func hasOwnStore(_ program: String, _ arguments: [String], mountPoint: String, home: String,
+                            timeoutSeconds: TimeInterval = 10) -> Bool? {
+        func isElsewhere(_ store: String) -> Bool {
+            let path = store.hasPrefix("~/") ? home + store.dropFirst() : store
+            return !PathMatching.same(path, mountPoint) && !PathMatching.isDescendant(path, of: mountPoint)
+        }
+        if let given = value(of: ["--store-dir"], in: arguments) { return isElsewhere(given) }
+        let project = value(of: ["-C", "--dir"], in: arguments).map { ["--dir", $0] } ?? []
+        let environment = [
+            WrapperRunner.bypassVariable: "1", "npm_config_manage_package_manager_versions": "false", "pnpm_config_pm_on_fail": "ignore",
+            "COREPACK_ENABLE_NETWORK": "0", "COREPACK_ENABLE_AUTO_PIN": "0", "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"
+        ]
+        guard let result = try? SystemCommandRunner().run(program, arguments: project + ["config", "get", "store-dir"],
+                                                          environment: environment, timeoutSeconds: timeoutSeconds),
+              result.succeeded else { return nil }
+        let store = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if store.isEmpty || store == "undefined" { return false }
+        // Anything else, such as a message of a version manager, is no answer.
+        return ["/", "~/", "."].contains { store.hasPrefix($0) } && !store.contains("\n") ? isElsewhere(store) : nil
+    }
+
+    func require(_ arguments: [String], program: String, config: StorageConfig, saved: MountConfiguration, environment: [String: String]) throws {
+        guard saved.components?.contains(id) == true, let mount = Components.mounts(ids: [id], config: config).first else { return }
+        guard Components.otherFolder(id, than: mount.mountPoint, home: config.home, environment: environment) == nil,
+              needsFolder(arguments), !Self.isMounted(mount.mountPoint, home: config.home) else { return }
+        var bypass = ""
+        if id == "pnpm" {
+            if Self.hasOwnStore(program, arguments, mountPoint: mount.mountPoint, home: config.home) == true { return }
+            bypass = ". If your store is somewhere else, run it with \(WrapperRunner.bypassVariable)=1"
+        }
         throw CommandError("macos-offload: \(content) on the SSD, which is not ready. Connect it and try again. "
-            + "If it is connected, run macos-offload mounts status", exitCode: 69)
+            + "If it is connected, run macos-offload mounts status" + bypass, exitCode: 69)
     }
 
     /// After an unplug the mount can stay for a moment, but nothing in it can be read.
@@ -223,7 +299,7 @@ public struct LauncherCall {
     public func run(_ arguments: [String]) throws -> Never {
         let environment = ProcessInfo.processInfo.environment
         guard let (program, guardValue) = Self.next(name, environment: environment, isLauncher: Self.isThisTool) else {
-            throw CommandError("macos-offload: \(name) not found after the launcher on PATH", exitCode: 127)
+            throw notFound()
         }
         setenv(Self.variable, guardValue, 1)
         guard environment[WrapperRunner.bypassVariable] != "1" else {
@@ -237,11 +313,27 @@ public struct LauncherCall {
         let known = (try? saved.get()).flatMap { $0 }
         let config = known.map { place.replacingRoot($0.rootPath) } ?? place
         let folder = name == "cargo" && ToolMount.isFromRustup(program) ? ToolMount("rustup") : ToolMount(id)
-        if let known { try folder?.require(name == "cargo" ? [] : arguments, config: config, saved: known, environment: environment) }
+        if let known { try folder?.require(name == "cargo" ? [] : arguments, program: program, config: config, saved: known, environment: environment) }
         if ToolMount(id) != nil {
             try WrapperRunner().exec(program, arguments: arguments, environment: [Self.variable: guardValue])
         }
         try MountActions().runTools([id], command: [program] + arguments, config: config, shim: true)
+    }
+
+    /// The program can be in a folder of nvm or mise that is on the disk.
+    private func notFound() -> CommandError {
+        let place = StorageConfig(root: "/", home: home)
+        guard let saved = (try? MountLifecycleFiles.loadConfiguration(config: place, fileManager: .default)) ?? nil,
+              let manager = ToolMount.awayManagers(of: name, ids: saved.components ?? [], config: place).first else {
+            return CommandError("macos-offload: \(name) not found after the launcher on PATH", exitCode: 127)
+        }
+        let actions = MountActions()
+        let config = place.replacingRoot(saved.rootPath)
+        var isAway = false
+        do { _ = try actions.resolvedConfig(config) } catch { isAway = actions.storageProblem(error, config: config).isAway }
+        return CommandError("macos-offload: \(name) not found. It may be on the SSD, " + (isAway
+            ? "which is offline. Connect it and try again"
+            : "where \(manager) is not mounted. Run macos-offload mounts status"), exitCode: 69)
     }
 
     private static let variable = "MACOS_OFFLOAD_LAUNCHED"

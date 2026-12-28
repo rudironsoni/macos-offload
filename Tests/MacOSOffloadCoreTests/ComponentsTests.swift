@@ -220,8 +220,9 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
 
 @Test func oneComponentCanBeRemovedWhileTheRestStays() throws {
     let world = try ComponentWorld()
-    _ = try world.install(ComponentRequest(only: ["devices", "derived-data", "archives"]))
     let archives = world.config.mountArchivesMount
+    try FileManager.default.createDirectory(atPath: archives, withIntermediateDirectories: true)
+    _ = try world.install(ComponentRequest(only: ["devices", "derived-data", "archives"]))
 
     let actions = try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: world.config, dryRun: false)
 

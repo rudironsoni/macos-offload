@@ -399,15 +399,18 @@ extension MountActions {
                 // Everything in these stores can be made again, and brew may be what reinstalls
                 // or repairs this tool. Never stop a build over them.
                 let name = ids == ["homebrew"] ? "Homebrew" : ids.joined(separator: ",")
-                let reason = describe(error)
-                let line = (error as? CommandError)?.exitCode == 69 && !reason.contains("locked")
+                let (isAway, reason) = storageProblem(error, config: given)
+                let line = isAway
                     ? "SSD offline, \(name) is using normal cache"
                     : "\(name) is using normal cache: \(reason). Run macos-offload mounts status"
                 FileHandle.standardError.write(Data("macos-offload: \(line)\n".utf8))
                 (args, env) = (command, [:])
                 unset = tools.flatMap { $0.madeSettings(current, given) }
             } else if let error = error as? CommandError, error.exitCode == 69 {
-                throw CommandError("\(ids.joined(separator: ",")) offline: \(error.message)", exitCode: 69)
+                let (isAway, reason) = storageProblem(error, config: given)
+                let name = ids.joined(separator: ",")
+                throw CommandError(isAway || reason.contains("locked") ? "\(name) offline: \(reason)"
+                    : "\(name) cannot use the SSD: \(reason). Run macos-offload mounts status", exitCode: 69)
             } else {
                 throw error
             }
@@ -415,6 +418,15 @@ extension MountActions {
         // A launcher passes a full path. env would take one that contains "=" for a variable.
         if shim { try WrapperRunner().exec(args[0], arguments: Array(args.dropFirst()), environment: env, removing: unset) }
         try WrapperRunner().exec("/usr/bin/env", arguments: ["--"] + args, environment: env)
+    }
+
+    /// Whether the disk is not connected, and the reason in words. A disk can also be there without
+    /// its folder.
+    func storageProblem(_ error: Error, config: StorageConfig) -> (isAway: Bool, reason: String) {
+        let reason = describe(error)
+        guard reason.hasPrefix(Self.rootUnavailable), !reason.hasPrefix(Self.lockedVolume) else { return (false, reason) }
+        guard offlineCheck(error, config: config) == nil else { return (true, reason) }
+        return (false, reason.replacingOccurrences(of: Self.rootUnavailable + ":", with: "the SSD is connected, but this folder is missing:"))
     }
 
     /// The usual case, without the time that diskutil needs. Anything else gets the full check.

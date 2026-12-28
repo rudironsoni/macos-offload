@@ -225,7 +225,7 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
     #expect(world.attached.isEmpty)
     #expect(world.saved() == nil)
     #expect(world.snapshot() == nil)
-    #expect(try enginePermissions(world.config.mountArchivesMount) == 0o755)
+    #expect(!FileManager.default.fileExists(atPath: world.config.mountArchivesMount), "it did not exist before")
     #expect(FileManager.default.fileExists(atPath: world.config.mountArchivesImage))
 
     _ = try world.install(ComponentRequest(only: ["archives"]))

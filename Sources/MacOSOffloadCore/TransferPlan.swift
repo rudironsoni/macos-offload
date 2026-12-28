@@ -168,10 +168,17 @@ public struct TransferPlan: Equatable, Sendable {
 }
 
 extension MountActions {
+    /// What an install sets up: the request without the folders that are linked or not in use.
+    func installTarget(_ request: ComponentRequest, config: StorageConfig, installed: [String]) throws -> (target: [String], notes: [String]) {
+        let unlinked = try Components.leaveOutLinks(componentPlan(request, config: config), named: request.named, installed: installed, config: config)
+        return try Components.leaveOutUnused(unlinked, named: request.named, installed: installed, config: config, environment: environment)
+    }
+
     /// Reads only. An error is left to the install itself, which explains it.
     public func installPlan(config: StorageConfig, request: ComponentRequest, policy: LocalDataPolicy) -> TransferPlan {
-        guard let target = try? componentPlan(request, config: config).target, let table = try? state.mounts() else { return TransferPlan() }
         let saved = (try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)).flatMap { $0 }
+        guard let target = try? installTarget(request, config: config, installed: saved?.components ?? []).target,
+              let table = try? state.mounts() else { return TransferPlan() }
         let current = effectiveConfig(config)
         let installed = saved.flatMap { try? Components.installedIDs(saved: $0) } ?? []
         let way: String
