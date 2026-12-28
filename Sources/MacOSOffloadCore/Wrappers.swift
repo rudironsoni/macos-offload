@@ -11,6 +11,9 @@ public enum WrapperPlan: Equatable, Sendable {
 
 public struct WrapperRunner {
     public static let bypassVariable = "MACOS_OFFLOAD_SHIM_BYPASS"
+    /// The process id that started `xcrun simctl`. xcrun keeps its id when it runs the tool, so
+    /// only the same process coming back here is a loop. Children inherit it without effect.
+    static let simctlVariable = "MACOS_OFFLOAD_SIMCTL_PID"
 
     private let runner: CommandRunning
     private let fileManager: FileManager
@@ -38,6 +41,10 @@ public struct WrapperRunner {
     /// Runs the real simctl in place of this process, like xcrun: its input, signals, live
     /// output and exit code are its own. Nothing is buffered and there is no time limit.
     public func runSimctl(arguments: [String], config: StorageConfig) throws -> Never {
+        let environment = ProcessInfo.processInfo.environment
+        if environment[Self.simctlVariable] == String(getpid()) {
+            try perform(.refuse(message: Self.noSimctl(environment: environment), exitCode: 72))
+        }
         try perform(plan(.simctl, arguments: arguments, config: config))
     }
 
@@ -72,7 +79,8 @@ public struct WrapperRunner {
             environment: ProcessInfo.processInfo.environment,
             mounts: (try? selection.get()) ?? ManagedMounts.catalogue(config: config),
             customDerivedData: { customDerivedData(arguments, config: config) },
-            missingXcode: { Self.missingXcode(environment: ProcessInfo.processInfo.environment) }
+            missingXcode: { Self.missingXcode(environment: ProcessInfo.processInfo.environment) },
+            selectedXcode: { Self.selectedXcode(environment: ProcessInfo.processInfo.environment) }
         ) {
             _ = try selection.get()
             return try dryRun ? lookAtEnvironment(config: config) : prepareEnvironment(config: config)
@@ -89,6 +97,7 @@ public struct WrapperRunner {
     /// It is called only for commands that use the disk.
     /// `customDerivedData` is asked only when the disk is not ready, `missingXcode` only when an
     /// install has the Xcode apps on the disk and the command does not need the disk.
+    /// `selectedXcode` is asked when an install has the Xcode apps on the disk. Nil is not known.
     public static func plan(
         _ kind: WrapperKind,
         arguments: [String],
@@ -97,6 +106,7 @@ public struct WrapperRunner {
         mounts: [ManagedMount]? = nil,
         customDerivedData: () -> String? = { nil },
         missingXcode: () -> String? = { nil },
+        selectedXcode: () -> String? = { nil },
         prepare: () throws -> StorageConfig
     ) -> WrapperPlan {
         let executable = kind == .xcodebuild ? "/usr/bin/xcodebuild" : "/usr/bin/xcrun"
@@ -120,9 +130,10 @@ public struct WrapperRunner {
         let tool = ShimPolicy.toolName(kind, arguments: arguments)
         let simctlIndex = kind == .simctl ? 0 : (ShimPolicy.xcrunToolIndex(arguments) ?? 0)
         let usesXcodeApps = managed.contains { $0.id == "xcode-apps" }
-        if tool == "xcodebuild", need != .passThrough, usesXcodeApps {
-            need = .requiresStorage
-        }
+        let selected = tool == "xcodebuild" && need != .passThrough && usesXcodeApps ? selectedXcode() : nil
+        let needsXcode = tool == "xcodebuild" && need != .passThrough && usesXcodeApps
+            && !isOnThisMac(selected, config: config)
+        if needsXcode { need = .requiresStorage }
         guard need != .passThrough else {
             guard usesXcodeApps, let line = missingXcode() else { return untouched }
             return .exec(executable: executable, arguments: toolArguments, environment: [:], warning: line)
@@ -147,7 +158,7 @@ public struct WrapperRunner {
             let message = (error as? CommandError)?.message ?? error.localizedDescription
             let reason = message.split(separator: "\n").first.map(String.init) ?? "unknown"
             var custom: String?
-            if let words = xcodebuildArguments, !usesXcodeApps, ShimPolicy.value(of: "-derivedDataPath", in: words) == nil {
+            if let words = xcodebuildArguments, !needsXcode, ShimPolicy.value(of: "-derivedDataPath", in: words) == nil {
                 custom = customDerivedData()
                 need = ShimPolicy.xcodebuild(words, config: config, mounts: mounts, derivedData: custom)
             }
@@ -165,6 +176,9 @@ public struct WrapperRunner {
             // Only a missing disk is a missing disk. A lock that is held, a damaged
             // configuration or a full volume keep their own exit code and get other advice.
             let diskIsAway = message.hasPrefix(MountActions.rootUnavailable)
+            if needsXcode, diskIsAway {
+                return .refuse(message: xcodeRefusal(tool: tool, reason: reason, selected: selected, environment: environment), exitCode: 69)
+            }
             return .refuse(
                 message: refusal(
                     tool: tool,
@@ -190,6 +204,30 @@ public struct WrapperRunner {
             added["TMPDIR"] = ready.tmp.hasSuffix("/") ? ready.tmp : "\(ready.tmp)/"
         }
         return .exec(executable: executable, arguments: finalArguments, environment: added, warning: nil)
+    }
+
+    private static func isOnThisMac(_ folder: String?, config: StorageConfig) -> Bool {
+        guard let folder, FileManager.default.fileExists(atPath: folder) else { return false }
+        return ![config.root, config.appMount].contains { PathMatching.isDescendant(folder, of: $0) }
+    }
+
+    /// The active developer folder, found without starting a process.
+    static func selectedXcode(environment: [String: String], link: String = "/var/db/xcode_select_link") -> String? {
+        if let folder = environment["DEVELOPER_DIR"], !folder.isEmpty { return folder }
+        return try? FileManager.default.destinationOfSymbolicLink(atPath: link)
+    }
+
+    private static func xcodeRefusal(tool: String, reason: String, selected: String?, environment: [String: String]) -> String {
+        let fromVariable = environment["DEVELOPER_DIR"].map { !$0.isEmpty } ?? false
+        return """
+        macos-offload: \(tool) was not started.
+        Reason: \(reason)
+        The Xcode apps of this install are on the external disk\(selected.map { ", and the selected Xcode is not on this Mac: \($0)" } ?? "").
+        Connect the disk and run the command again. Until then you can select something on this Mac:\(fromVariable ? "\n  unset DEVELOPER_DIR" : "")
+          \(XcodesCompatibilityActions.recovery)
+        This brings back git and the compilers, but has no xcodebuild. For xcodebuild select an Xcode that is on this Mac:
+          sudo xcode-select -s /Applications/Xcode.app
+        """
     }
 
     /// False when the user chose a folder. The one of macOS is /var/folders/xx/yyyy/T.
@@ -225,6 +263,18 @@ public struct WrapperRunner {
         guard let folder = try? manager.destinationOfSymbolicLink(atPath: link), !manager.fileExists(atPath: folder) else { return nil }
         return "macos-offload: the selected Xcode is not there: \(folder). Connect the external disk or run: "
             + XcodesCompatibilityActions.recovery
+    }
+
+    /// Without a simctl in the selected developer folder xcrun takes the one on PATH, which is
+    /// the wrapper. The first line is what xcrun says when there is none.
+    static func noSimctl(environment: [String: String]) -> String {
+        let folder = environment["DEVELOPER_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+        return """
+        xcrun: error: unable to find utility "simctl", not a developer tool or in PATH
+        macos-offload: simctl comes with Xcode, and \(folder.map { "DEVELOPER_DIR is \($0)" } ?? "the selected developer folder has none").
+        \(folder == nil ? "Select" : "Run unset DEVELOPER_DIR. If that is not enough, select") an Xcode: sudo xcode-select -s /Applications/Xcode.app
+        If your Xcode is on the external disk, connect the disk first.
+        """
     }
 
     /// Says what Xcode would have said less clearly.
@@ -275,6 +325,10 @@ public struct WrapperRunner {
         case .exec(let executable, let arguments, let environment, let warning):
             if let warning {
                 FileHandle.standardError.write(Data("\(warning)\n".utf8))
+            }
+            var environment = environment
+            if executable == "/usr/bin/xcrun", ShimPolicy.toolName(.xcrun, arguments: arguments) == "simctl" {
+                environment[Self.simctlVariable] = String(getpid())
             }
             try exec(executable, arguments: arguments, environment: environment)
         }

@@ -23,18 +23,12 @@ private func productTool() -> String? {
     return nil
 }
 
-private func start(_ command: [String], _ config: StorageConfig) throws -> (code: Int32, out: String, err: String) {
-    let process = Process()
-    let (out, err) = (Pipe(), Pipe())
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    process.arguments = ["-u", "MACOS_OFFLOAD_SHIM_BYPASS", "-u", "XCODE_SHIM_DRY_RUN", "HOME=" + config.home,
-                         "PATH=" + config.shimDirectory + ":/usr/bin:/bin"] + command
-    process.standardOutput = out
-    process.standardError = err
-    try process.run()
-    let texts = [out, err].map { String(decoding: $0.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) }
-    process.waitUntilExit()
-    return (process.terminationStatus, texts[0], texts[1])
+/// A command that starts itself again and again must not hang the tests: the limit gives code 124.
+private func start(_ command: [String], _ config: StorageConfig, _ environment: [String] = []) throws -> (code: Int32, out: String, err: String) {
+    let arguments = ["-u", "MACOS_OFFLOAD_SHIM_BYPASS", "-u", "XCODE_SHIM_DRY_RUN", "-u", "MACOS_OFFLOAD_ROOT", "HOME=" + config.home,
+                     "PATH=" + config.shimDirectory + ":/usr/bin:/bin"] + environment + command
+    let result = try SystemCommandRunner().run("/usr/bin/env", arguments: arguments, environment: [:], timeoutSeconds: 60)
+    return (result.exitCode, result.stdout, result.stderr)
 }
 
 private func install(_ config: StorageConfig, _ tool: String) throws {
@@ -72,6 +66,14 @@ private func save(_ config: StorageConfig, _ ids: [String] = ["devices", "derive
     try write(legacy, "xcodebuild")
     try install(c, "/opt/homebrew/bin/macos-offload")
     for name in names { #expect(target(c, name) == "/opt/homebrew/bin/macos-offload") }
+    // The script from before the loop check.
+    let current = ShimTemplates.simctl(toolPath: "/opt/homebrew/bin/macos-offload", config: old)
+    let before = current.replacingOccurrences(of: ShimTemplates.loopCheck, with: "")
+    #expect(before != current && !before.contains("exit 72"))
+    try fm.removeItem(atPath: c.simctlShim)
+    try write(before, "simctl")
+    try install(c, "/opt/homebrew/bin/macos-offload")
+    #expect(target(c, "simctl") == "/opt/homebrew/bin/macos-offload")
 
     // Nothing is replaced when one file is not ours, whether a file or a link.
     let foreign = c.shimDirectory + "/xcrun"
@@ -133,7 +135,8 @@ private func save(_ config: StorageConfig, _ ids: [String] = ["devices", "derive
     let version = try start(["xcrun", "--version"], c)
     #expect(version.code == 0 && version.out.contains("xcrun version") && version.err.isEmpty)
     #expect(try start(["xcrun", "sh", "-c", "exit 41"], c).code == 41)
-    #expect(try start(["simctl", "help"], c).code == 0)
+    let real = try start(["/usr/bin/xcrun", "simctl", "help"], c, ["PATH=/usr/bin:/bin"])
+    #expect(try start(["simctl", "help"], c).code == real.code)
     // A command that would need the disk is not refused either.
     #expect(!(try start(["xcodebuild", "-project", "/nowhere.xcodeproj"], c)).err.contains("was not started"))
 }
@@ -171,6 +174,113 @@ private func save(_ config: StorageConfig, _ ids: [String] = ["devices", "derive
     try install(c, c.home + "/gone/macos-offload")
     #expect(try start(["xcrun", "--version"], c).out.contains("xcrun version"))
     #expect(try start(["zsh", "-fc", "xcrun --version"], c).out.contains("xcrun version"))
+}
+
+// MARK: - no simctl in the selected developer folder
+
+/// xcrun remembers where it found simctl, whatever PATH says now. Tests must not share that.
+private let ownLookup = "xcrun_nocache=1"
+private let commandLineTools = ["DEVELOPER_DIR=/Library/Developer/CommandLineTools", ownLookup]
+
+private let hasCommandLineTools = FileManager.default.fileExists(atPath: "/Library/Developer/CommandLineTools")
+
+/// xcrun then takes the first simctl on PATH, which is the wrapper.
+@Test(.enabled(if: hasCommandLineTools), arguments: ["no install", "disk away", "disk there"])
+func simctlWithoutAnXcodeStopsAtOnce(_ state: String) throws {
+    let (tool, c) = try lab()
+    try install(c, tool)
+    if state != "no install" { try save(c, ["archives"]) }
+    if state == "disk there" { try FileManager.default.createDirectory(atPath: c.root, withIntermediateDirectories: true) }
+    for command in [["simctl", "help"], ["simctl", "list"], ["xcrun", "simctl", "list", "runtimes"], ["xcrun", "--sdk", "macosx", "simctl", "help"],
+                    ["/usr/bin/xcrun", "simctl", "help"], ["sh", "-c", "/usr/bin/xcrun simctl help; exit $?"],
+                    ["env", "MACOS_OFFLOAD_SHIM_BYPASS=1", "simctl", "help"]] {
+        let result = try start(command, c, commandLineTools)
+        try #require(result.code == 72, "\(command): \(result.code)")
+        #expect(result.out.isEmpty && result.err.contains("unable to find utility \"simctl\""), "\(command)")
+        #expect(result.err.contains("DEVELOPER_DIR") && result.err.contains("/Library/Developer/CommandLineTools"), "\(command)")
+    }
+}
+
+@Test(.enabled(if: hasCommandLineTools), arguments: [true, false])
+func scriptWrappersStopAtOnceToo(_ hasTool: Bool) throws {
+    let (tool, c) = try lab()
+    try FileManager.default.createDirectory(atPath: c.shimDirectory, withIntermediateDirectories: true)
+    for template in ShimTemplates.renderAll(config: c, toolPath: hasTool ? tool : c.home + "/gone/macos-offload") {
+        let path = c.shimDirectory + "/" + template.name
+        try template.body.write(toFile: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    }
+    for command in [["simctl", "help"], ["xcrun", "simctl", "help"], ["/usr/bin/xcrun", "simctl", "help"]] {
+        let result = try start(command, c, commandLineTools)
+        try #require(result.code == 72, "\(command): \(result.code)")
+        #expect(result.err.contains("unable to find utility \"simctl\"") && result.err.contains("xcode-select -s"))
+    }
+}
+
+/// A simctl that starts another one, as a build script does, below a made-up Xcode.
+@Test func aNestedSimctlIsNotALoop() throws {
+    let (tool, c) = try lab()
+    try install(c, tool)
+    let bin = c.home + "/Fake.app/Contents/Developer/usr/bin"
+    try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+    let scripts = ["xcrun": "shift\nexec \(bin.shellQuoted)/simctl \"$@\"\n",
+                   "simctl": "echo \"real $1\"\ncase $1 in\nouter) simctl middle;;\nmiddle) /usr/bin/xcrun simctl inner;;\n*) exit 5;;\nesac\n"]
+    for (name, body) in scripts {
+        try ("#!/bin/sh\n" + body).write(toFile: bin + "/" + name, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin + "/" + name)
+    }
+    let result = try start(["simctl", "outer"], c, ["DEVELOPER_DIR=" + c.home + "/Fake.app/Contents/Developer", ownLookup])
+    #expect(result.code == 5 && result.out == "real outer\nreal middle\nreal inner\n", "\(result)")
+}
+
+@Test func theLoopMessageFitsWhatSelectedTheFolder() {
+    for environment in [[:], ["DEVELOPER_DIR": ""]] {
+        let text = WrapperRunner.noSimctl(environment: environment)
+        #expect(text.contains("Select an Xcode: sudo xcode-select -s") && !text.contains("DEVELOPER_DIR"))
+    }
+}
+
+// MARK: - the Xcode apps on the disk
+
+@Test func theLinksNameTheXcodeOnTheDiskAndUseOneOnThisMac() throws {
+    let (tool, c) = try lab()
+    try install(c, tool)
+    try save(c, ["xcode-apps"])
+    // Always with DEVELOPER_DIR, so that the Xcode of this Mac never starts.
+    let away = try start(["xcodebuild", "-list"], c, ["DEVELOPER_DIR=" + c.root + "/Xcode.app/Contents/Developer"])
+    #expect(away.code == 69 && away.err.contains(c.root + "/Xcode.app") && away.err.contains("unset DEVELOPER_DIR"), "\(away)")
+    #expect(!away.err.contains("derivedDataPath"))
+    let here = c.home + "/Xcode.app/Contents/Developer"
+    try FileManager.default.createDirectory(atPath: here, withIntermediateDirectories: true)
+    let build = try start(["xcodebuild", "-scheme", "App", "-derivedDataPath", "/tmp/dd", "build"], c, ["XCODE_SHIM_DRY_RUN=1", "DEVELOPER_DIR=" + here])
+    #expect(build.code == 0 && build.out.contains("/usr/bin/xcodebuild -scheme App"), "\(build)")
+}
+
+@Test func theSelectedXcodeComesFromTheVariableOrTheLink() throws {
+    let link = try engineTemporaryDirectory() + "/link"
+    #expect(WrapperRunner.selectedXcode(environment: [:], link: link) == nil)
+    try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "/A.app/Contents/Developer")
+    #expect(WrapperRunner.selectedXcode(environment: ["DEVELOPER_DIR": ""], link: link) == "/A.app/Contents/Developer")
+    #expect(WrapperRunner.selectedXcode(environment: ["DEVELOPER_DIR": "/B.app"], link: link) == "/B.app")
+}
+
+// MARK: - install-shims without an install
+
+@Test func installShimsSaysWhenTheWrappersDoNotUseTheDisk() throws {
+    let (tool, c) = try lab()
+    try FileManager.default.createDirectory(atPath: c.root, withIntermediateDirectories: true)
+    func installShims(_ extra: [String] = []) throws -> (code: Int32, out: String, err: String) {
+        try start([tool, "install-shims", "--root", c.root, "--home", c.home] + extra, c)
+    }
+    for extra in [["--dry-run"], []] {
+        let result = try installShims(extra)
+        #expect(result.code == 0 && result.out.contains("without the disk") && result.out.contains("macos-offload setup"), "\(result)")
+    }
+    // A script carries the root and uses it.
+    let script = try installShims(["--shim-dir", c.home + "/other bin"])
+    #expect(script.code == 0 && !script.out.contains("without the disk"))
+    try save(c)
+    #expect(try !installShims().out.contains("without the disk"))
 }
 
 // MARK: - speed

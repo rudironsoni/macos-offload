@@ -53,9 +53,10 @@ extension XcodesCompatibilityActions {
     }
 
     /// The unfinished copies can be the reason that the disk is full.
-    private func requireSpace(_ bytes: Int64, on config: StorageConfig, unfinished: [String]) throws {
+    private func requireSpace(_ bytes: Int64, on config: StorageConfig, unfinished: [String],
+                              freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes) throws {
         do {
-            try StorageTransfer.checkSpace(needed: bytes, available: SpaceReserve.volumeFreeBytes(at: config.root), path: config.root)
+            try StorageTransfer.checkSpace(needed: bytes, available: freeBytes(config.root), path: config.root)
         } catch let error as CommandError {
             throw CommandError(([error.message] + unfinished).joined(separator: "\n"), exitCode: error.exitCode)
         }
@@ -173,7 +174,8 @@ extension XcodesCompatibilityActions {
     }
 
     public func adopt(_ source: String, config given: StorageConfig, dryRun: Bool,
-                      confirmRemoval: ((String) -> Bool)? = nil) throws -> [String] {
+                      confirmRemoval: ((String) -> Bool)? = nil,
+                      freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes) throws -> [String] {
         let config = try storage(given, apps: true)
         let path = URL(fileURLWithPath: source).standardizedFileURL.path
         let directory = try config.appsDirectory()
@@ -185,7 +187,7 @@ extension XcodesCompatibilityActions {
         let copied = try StorageTransfer.info(dest) != nil
         try EjectPreparation(runner: runner).requireIdleSessions()
         let unfinished = unfinishedCopies(in: directory, prefix: ".offload-")
-        if !copied { try requireSpace(StorageTransfer.bytes(path), on: config, unfinished: unfinished) }
+        if !copied { try requireSpace(StorageTransfer.bytes(path), on: config, unfinished: unfinished, freeBytes: freeBytes) }
         var plan = (copied ? ["Use the copy that is already at \(dest)", "Verify its Apple signature, version and build"]
             : ["Copy \(path) to \(dest)", "Verify Apple signature, version and build before publishing"]) + unfinished
         guard !dryRun else { return plan }
@@ -252,7 +254,14 @@ extension XcodesCompatibilityActions {
                 folder = mount.mountPoint
             }
             let dest = folder + "/" + (image ? "Runtime.dmg" : (path as NSString).lastPathComponent)
-            if image, try StorageTransfer.info(dest) != nil {
+            let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+            let isInstalled = try saved.map { try Components.installedIDs(saved: $0).contains("runtime-image") } ?? false
+            let use = "macos-offload mounts install --profile yolo --only runtime-image" + place(config, saved: saved != nil) + (saved == nil ? " --load" : "")
+            if image, let stored = try StorageTransfer.info(dest) {
+                guard stored.st_dev != node.st_dev || stored.st_ino != node.st_ino else {
+                    throw CommandError("this runtime image is already in place at \(dest). There is nothing to import."
+                        + (isInstalled ? "" : "\nTo use it: " + use), exitCode: 78)
+                }
                 throw CommandError(try replaceSteps(dest, source: path, config: config), exitCode: 78)
             }
             guard try StorageTransfer.info(dest) == nil, !PathMatching.isDescendant(folder, of: path) else {
@@ -264,7 +273,7 @@ extension XcodesCompatibilityActions {
             let clone = try image && StorageTransfer.info(config.root)?.st_dev == node.st_dev
             if !clone { try requireSpace(bytes, on: config, unfinished: unfinished) }
             let plan = ["\(clone ? "Clone" : "Copy") and verify \(path) at \(dest)", "Keep the original runtime"] + unfinished
-                + (image ? ["To use it: macos-offload mounts install --profile yolo --only runtime-image"] : [])
+                + (image ? ["To use it: " + use] : [])
                 + ["Experimental: not tested with a real Apple runtime"]
             if dryRun { return plan }
             if image { try fileManager.createDirectory(atPath: folder, withIntermediateDirectories: true) }
@@ -283,16 +292,30 @@ extension XcodesCompatibilityActions {
         return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
     }
 
+    /// The options that a printed command needs. A saved configuration already names the disk.
+    private func place(_ config: StorageConfig, saved: Bool = false) -> String {
+        (saved ? "" : " --root \(config.root.shellQuoted)") + (PathMatching.same(config.home, NSHomeDirectory()) ? "" : " --home \(config.home.shellQuoted)")
+    }
+
     /// One read-only image can be in use. Its replacement is never automatic.
     private func replaceSteps(_ dest: String, source: String, config: StorageConfig) throws -> String {
         let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
         let ids = try saved.map { try Components.installedIDs(saved: $0) } ?? []
-        let uninstall = "macos-offload mounts uninstall" + (ids.count > 1 ? " --only runtime-image" : "")
-        let steps = (ids.contains("runtime-image") ? [uninstall] : [])
-            + ["rm \(dest.shellQuoted)", "macos-offload xcodes runtime-import \(source.shellQuoted)",
-               "macos-offload mounts install --profile yolo --only runtime-image"]
+        // Removing the only component is a full uninstall: the agent, the saved disk and the
+        // wrappers go too, so the later steps bring them back.
+        let whole = ids == ["runtime-image"]
+        let place = place(config, saved: saved != nil && !whole)
+        let loaded = try whole && MountActions(runner: runner).agentIsLoaded(config: config)
+        let hasWrappers = whole && StorageActions.hasShims(config: config)
+        var steps = ["rm \(dest.shellQuoted)", "macos-offload xcodes runtime-import \(source.shellQuoted)\(place)",
+                     "macos-offload mounts install --profile yolo --only runtime-image\(place)" + (loaded ? " --load" : "")]
+        if ids.contains("runtime-image") {
+            steps.insert("macos-offload mounts uninstall" + (whole ? " --unload" : " --only runtime-image") + self.place(config, saved: true), at: 0)
+        }
+        if hasWrappers { steps.append("macos-offload install-shims\(place)") }
         return "a runtime image is already at \(dest). To replace it, run these one after the other:\n"
             + steps.map { "  " + $0 }.joined(separator: "\n")
+            + (whole ? "\nThe first one also removes the macos-offload lines from your .zshrc. If you have them, copy them first and put them back at the end." : "")
     }
 
     public func run(_ app: String, command: [String], config given: StorageConfig) throws {

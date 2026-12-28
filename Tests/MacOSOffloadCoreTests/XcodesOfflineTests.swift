@@ -280,6 +280,166 @@ func otherRuntimesStillComeFromXcodes(_ version: String) throws {
     #expect(try String(contentsOfFile: config.runtimeInstallers + "/Runtime.dmg", encoding: .utf8) == "new")
 }
 
+/// Does what the command line does with one printed step. Only `rm` and this tool are known.
+private func follow(_ step: String, _ c: StorageConfig, _ actions: MountActions, _ tool: XcodesCompatibilityActions, load: Bool) throws {
+    var words = step.split(separator: " ").map { $0.trimmingCharacters(in: ["'"]) }
+    func option(_ name: String) -> String? {
+        guard let index = words.firstIndex(of: name), index + 1 < words.count else { return nil }
+        defer { words.removeSubrange(index...(index + 1)) }
+        return words[index + 1]
+    }
+    func flag(_ name: String) -> Bool {
+        defer { words.removeAll { $0 == name } }
+        return words.contains(name)
+    }
+    if words.first == "rm" {
+        try #require(words.count == 2 && words[1].hasPrefix(c.root + "/"))
+        return try FileManager.default.removeItem(atPath: words[1])
+    }
+    // Without --home the command would use the home of this Mac.
+    let home = try #require(option("--home"), "\(step)")
+    try #require(home == c.home)
+    let root = try RootResolver.resolveRoot(explicitRoot: option("--root"), home: home, environment: [:])
+    let config = StorageConfig(root: root, home: home)
+    let profile = option("--profile")
+    let only = option("--only")
+    let request = try ComponentRequest.parse(profile: profile, only: only, except: nil)
+    let (loads, unloads) = (flag("--load"), flag("--unload"))
+    switch words.dropFirst().joined(separator: " ") {
+    case "mounts uninstall" where !request.isEmpty:
+        _ = try actions.uninstall(components: request, config: config, dryRun: false)
+    case "mounts uninstall":
+        _ = try actions.uninstall(config: config, scope: .user, unload: unloads, dryRun: false)
+    case "mounts install":
+        #expect(loads == load, "\(step)")
+        _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: loads, dryRun: false, components: request)
+    case "install-shims":
+        _ = try StorageActions(runner: tool.runner).installShims(config: config, toolPath: "/tmp/macos-offload", dryRun: false)
+    default:
+        try #require(words.count == 4 && Array(words[1...2]) == ["xcodes", "runtime-import"], "\(step)")
+        _ = try tool.importRuntime(words[3], config: config, dryRun: false)
+    }
+}
+
+/// launchd with the one agent of a home.
+private func fakeLaunchd(_ loaded: LockedBox<Bool>, _ arguments: [String]) -> ProcessResult {
+    switch arguments.first {
+    case "print" where !loaded.value: return ProcessResult(exitCode: 113, stdout: "", stderr: "")
+    case "bootstrap": loaded.update { $0 = true }
+    case "bootout": loaded.update { $0 = false }
+    default: break
+    }
+    return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+}
+
+private func steps(_ message: String?) -> [String] {
+    (message ?? "").split(separator: "\n").filter { $0.hasPrefix("  ") }.map { String($0.dropFirst(2)) }
+}
+
+@Test(arguments: [["runtime-image"], ["archives", "runtime-image"]], [true, false])
+func theStepsForAnotherRuntimeImageWorkInOrder(_ ids: [String], _ load: Bool) throws {
+    let loaded = LockedBox(load)
+    let world = try ComponentWorld { exe, args in exe == "/bin/launchctl" ? fakeLaunchd(loaded, args) : nil }
+    let (c, fm) = (world.config, FileManager.default)
+    let image = c.runtimeInstallers + "/Runtime.dmg"
+    try fm.removeItem(atPath: image)
+    try "old".write(toFile: image, atomically: true, encoding: .utf8)
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: c.root, volumeUUID: "local:" + c.root, components: ids), config: c, fileManager: .default)
+    Components.mounts(ids: ids, config: c).forEach(world.state.attach)
+    _ = try StorageActions(runner: world.runner).installShims(config: c, toolPath: "/tmp/macos-offload", dryRun: false)
+    let source = c.home + "/New.dmg"
+    try "new".write(toFile: source, atomically: true, encoding: .utf8)
+    let tool = XcodesCompatibilityActions(runner: world.runner)
+
+    let message = #expect(throws: CommandError.self) { try tool.importRuntime(source, config: c, dryRun: false) }?.message
+    #expect(message?.contains(".zshrc") == (ids.count == 1))
+    var list = steps(message)
+    let wrappers = list.last?.contains("install-shims") == true ? list.removeLast() : nil
+    #expect((wrappers != nil) == (ids.count == 1))
+    try #require(list.count > 2)
+    let install = list.removeLast()
+    for step in list { try follow(step, c, world.actions, tool, load: load) }
+    #expect(try String(contentsOfFile: image, encoding: .utf8) == "new")
+    #expect(!world.attached.contains("runtime-image") && world.attached.count == ids.count - 1)
+    // A mount in memory is not read-only, so the last check of the install stops it here. The
+    // whole way runs with a real image below.
+    let stop = #expect(throws: CommandError.self) { try follow(install, c, world.actions, tool, load: load && ids.count == 1) }
+    #expect(stop?.message.contains("expected a read-only runtime mount") == true, "\(stop?.message ?? "")")
+    if let wrappers { try follow(wrappers, c, world.actions, tool, load: load) }
+    #expect(try fm.contentsOfDirectory(atPath: c.shimDirectory).sorted() == ["simctl", "xcodebuild", "xcrun"])
+}
+
+/// Real disk images, a made-up launchd.
+private struct DiskRunner: CommandRunning {
+    let loaded: LockedBox<Bool>
+    func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
+        try run(executable, arguments: arguments, environment: environment, timeoutSeconds: 300)
+    }
+    func run(_ executable: String, arguments: [String], environment: [String: String], timeoutSeconds: TimeInterval) throws -> ProcessResult {
+        if executable == "/bin/launchctl" { return fakeLaunchd(loaded, arguments) }
+        return try SystemCommandRunner().run(executable, arguments: arguments, environment: environment, timeoutSeconds: timeoutSeconds)
+    }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func aRealRuntimeImageIsReplacedWithThePrintedSteps() throws {
+    let (c, fm) = (try lab().0, FileManager.default)
+    func image(_ name: String) throws -> String {
+        let folder = try engineTemporaryDirectory()
+        let bundle = folder + "/Library/Developer/CoreSimulator/Profiles/Runtimes/\(name).simruntime"
+        try fm.createDirectory(atPath: bundle, withIntermediateDirectories: true)
+        try name.write(toFile: bundle + "/marker", atomically: true, encoding: .utf8)
+        let result = try SystemCommandRunner().run("/usr/bin/hdiutil", arguments: ["create", "-fs", "APFS", "-format", "UDZO", "-srcfolder", folder, c.home + "/\(name).dmg"])
+        try #require(result.succeeded, "\(result.stderr)")
+        return c.home + "/\(name).dmg"
+    }
+    let loaded = LockedBox(false)
+    let runner = DiskRunner(loaded: loaded)
+    let actions = MountActions(runner: runner, state: SystemMountState(), reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    let tool = XcodesCompatibilityActions(runner: runner)
+    let mount = try #require(Components.mounts(ids: ["runtime-image"], config: c).first)
+    defer { _ = try? actions.unmount(managedMount: mount, dryRun: false) }
+    _ = try tool.importRuntime(try image("Old"), config: c, dryRun: false)
+    _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: true, dryRun: false,
+                            components: ComponentRequest(profile: .yolo, only: ["runtime-image"]))
+    #expect(fm.fileExists(atPath: c.imageProfiles + "/Runtimes/Old.simruntime/marker") && loaded.value)
+    let new = try image("New")
+    let list = steps(#expect(throws: CommandError.self) { try tool.importRuntime(new, config: c, dryRun: false) }?.message)
+    #expect(list.count == 4)
+    for step in list { try follow(step, c, actions, tool, load: true) }
+    #expect(try fm.contentsOfDirectory(atPath: c.imageProfiles + "/Runtimes") == ["New.simruntime"])
+    #expect(loaded.value)
+    _ = try actions.uninstall(config: c, scope: .user, unload: true, dryRun: false)
+}
+
+@Test func theStoredRuntimeImageIsNotImportedOverItself() throws {
+    let (c, _) = try lab()
+    let fm = FileManager.default
+    let stored = c.runtimeInstallers + "/Runtime.dmg"
+    try fm.createDirectory(atPath: c.runtimeInstallers, withIntermediateDirectories: true)
+    try "only copy".write(toFile: stored, atomically: true, encoding: .utf8)
+    let tool = XcodesCompatibilityActions(runner: EngineRunner())
+    // The same file by another name: other letters, another path, a hard link.
+    try fm.createSymbolicLink(atPath: c.home + "/disk", withDestinationPath: c.root)
+    try fm.linkItem(atPath: stored, toPath: c.root + "/Linked.dmg")
+    for ids in [nil, ["devices", "runtime-image"]] {
+        if let ids {
+            try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: c.root, volumeUUID: "local:" + c.root, components: ids),
+                                          config: c, fileManager: .default)
+        }
+        for path in [stored, stored.replacingOccurrences(of: "Runtime.dmg", with: "RUNTIME.DMG"), c.root + "/Linked.dmg",
+                     c.home + "/disk" + stored.dropFirst(c.root.count)] {
+            for dryRun in [true, false] {
+                let error = #expect(throws: CommandError.self) { try tool.importRuntime(path, config: c, dryRun: dryRun) }
+                #expect(error?.exitCode == 78 && error?.message.contains("already in place") == true, "\(path)")
+                #expect(error?.message.contains("rm ") == false)
+                #expect(error?.message.contains("mounts install") == (ids == nil))
+            }
+        }
+    }
+    #expect(try String(contentsOfFile: stored, encoding: .utf8) == "only copy")
+}
+
 @Test func untestedComponentsSaySo() {
     for id in ["runtimes", "runtime-image", "xcode-apps"] {
         #expect(Components.all.first { $0.id == id }?.title.contains("experimental, not tested with a real") == true, "\(id)")

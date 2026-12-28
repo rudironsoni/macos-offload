@@ -213,7 +213,8 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments, explicitShimDir: explicitShimDir)
         try arguments.rejectUnknown()
 
-        let actions = try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: dryRun)
+        let shims = StorageActions()
+        let actions = try shims.installShims(config: config, toolPath: toolPath, dryRun: dryRun) + shims.shimNotice(config: config, toolPath: toolPath)
         printActions(actions, verbose: verbose)
     }
 

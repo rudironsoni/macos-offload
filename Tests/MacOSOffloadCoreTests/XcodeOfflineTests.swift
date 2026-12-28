@@ -106,6 +106,34 @@ private func refusal(_ plan: WrapperPlan) -> String {
     #expect(plan(.xcrun, ["git"], ids: ["xcode-apps"], environment: [WrapperRunner.bypassVariable: "1"]) == nil)
 }
 
+/// Only the Xcode that is selected decides, not the one that is on the disk as well.
+@Test func aRefusalForTheXcodeOnTheDiskNamesTheWayOutThatWorks() throws {
+    let mac = try engineTemporaryDirectory() + "/Xcode.app/Contents/Developer"
+    try FileManager.default.createDirectory(atPath: mac, withIntermediateDirectories: true)
+    func plan(_ arguments: [String], selected: String?, ids: [String] = ["xcode-apps", "derived-data"], environment: [String: String] = [:],
+              kind: WrapperKind = .xcodebuild) -> WrapperPlan {
+        WrapperRunner.plan(kind, arguments: arguments, config: config, environment: environment, mounts: Components.mounts(ids: ids, config: config),
+                           selectedXcode: { selected }) { throw away }
+    }
+    let onDisk = config.appMount + "/Xcode.app/Contents/Developer"
+    let elsewhere = ["-scheme", "App", "-derivedDataPath", "/tmp/dd", "build"]
+    for selected in [onDisk, config.root + "/Xcode.app/Contents/Developer", "/Applications/Gone.app/Contents/Developer", nil] {
+        for (kind, arguments) in [(WrapperKind.xcodebuild, elsewhere), (.xcodebuild, ["-list"]), (.xcrun, ["xcodebuild", "-list"])] {
+            let text = refusal(plan(arguments, selected: selected, kind: kind))
+            #expect(text.contains("Xcode") && text.contains("external disk") && text.contains(XcodesCompatibilityActions.recovery), "\(text)")
+            #expect(!text.contains("derivedDataPath") && !text.contains("DerivedData") && !text.contains(WrapperRunner.bypassVariable), "\(text)")
+            if let selected { #expect(text.contains(selected)) }
+        }
+    }
+    let variable = refusal(plan(["-list"], selected: onDisk, environment: ["DEVELOPER_DIR": onDisk]))
+    #expect(variable.contains("unset DEVELOPER_DIR"))
+
+    // After the user selected one on this Mac, the command needs only what it needs anyway.
+    #expect(warning(plan(elsewhere, selected: mac))?.contains("running xcodebuild without it") == true)
+    #expect(warning(plan(["-list"], selected: mac)) != nil)
+    #expect(refusal(plan(["-scheme", "App", "build"], selected: mac)).contains("DerivedData"))
+}
+
 @Test func theMissingXcodeIsFoundWithoutStartingAnything() throws {
     let work = try engineTemporaryDirectory()
     let link = work + "/link"
