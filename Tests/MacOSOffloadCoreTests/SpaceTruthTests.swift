@@ -34,36 +34,18 @@ private func setupLines(_ world: ComponentWorld, applications: String? = nil, _ 
     try fill(folder + "/a", megabytes: 5)
     for name in ["b", "c", "d"] { try fm.linkItem(atPath: folder + "/a", toPath: folder + "/" + name) }
     #expect((5_000_000..<6_000_000).contains(DiskUsage.bytes(folder)))
-    #expect(try (5_000_000..<6_000_000).contains(StorageTransfer.measure(folder).bytes))
+    // A copy makes a separate file of every name, so it needs the space of all of them.
+    #expect(try StorageTransfer.measure(folder).bytes >= 20_000_000)
 }
 
-@Test func aCopyKeepsHardLinks() throws {
-    let source = try engineTemporaryDirectory(), copy = try engineTemporaryDirectory(), outside = try engineTemporaryDirectory()
+@Test func aCopyMakesAFileOfEveryName() throws {
+    let source = try engineTemporaryDirectory(), copy = try engineTemporaryDirectory()
     try fill(source + "/a", megabytes: 1)
-    try fm.createDirectory(atPath: source + "/deep/er", withIntermediateDirectories: true)
-    try fm.linkItem(atPath: source + "/a", toPath: source + "/deep/er/b")
-    try fm.linkItem(atPath: source + "/a", toPath: outside + "/elsewhere")
-    // A locked file refuses new names until it is unlocked.
-    try fill(source + "/locked", megabytes: 1)
-    try fm.linkItem(atPath: source + "/locked", toPath: source + "/deep/locked")
-    #expect(chflags(source + "/locked", UInt32(UF_IMMUTABLE)) == 0)
-    defer { for folder in [source, copy] { _ = chflags(folder + "/locked", 0) } }
-
+    try fm.linkItem(atPath: source + "/a", toPath: source + "/b")
     try StorageTransfer.copy(source, to: copy)
-
-    #expect(try inode(copy + "/a") == inode(copy + "/deep/er/b"))
-    #expect(try inode(copy + "/locked") == inode(copy + "/deep/locked"))
-    #expect(try inode(copy + "/a") != inode(source + "/a"))
-    let locked = try #require(try StorageTransfer.info(copy + "/locked"))
-    #expect(locked.st_nlink == 2 && locked.st_flags & UInt32(UF_IMMUTABLE) != 0)
-    #expect(try StorageTransfer.info(copy + "/a")?.st_nlink == 2)
-
-    // The same bytes in two files instead of one are not the same folder.
-    try StorageTransfer.verify(source, copy, links: true)
-    try fm.removeItem(atPath: copy + "/deep/er/b")
-    try fm.copyItem(atPath: copy + "/a", toPath: copy + "/deep/er/b")
+    #expect(try inode(copy + "/a") != inode(copy + "/b"))
+    #expect(try StorageTransfer.info(copy + "/a")?.st_nlink == 1)
     try StorageTransfer.verify(source, copy)
-    #expect(throws: CommandError.self) { try StorageTransfer.verify(source, copy, links: true) }
 }
 
 // MARK: - simulator runtimes
@@ -267,7 +249,7 @@ private let otherSupport = ["device-support-watchos", "device-support-tvos", "de
 
 /// Real disk images in temporary folders. The agent is never loaded.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
-func linksSurviveARealRoundTripAndClonesAreReported() throws {
+func aRealCopyReportsFilesThatSharedSpace() throws {
     let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
     let actions = MountActions(runner: QuietRunner())
     let folder = config.mountArchivesMount
@@ -277,15 +259,12 @@ func linksSurviveARealRoundTripAndClonesAreReported() throws {
         }
     }
     try fill(folder + "/a", megabytes: 60)
-    try fm.linkItem(atPath: folder + "/a", toPath: folder + "/link")
     for name in ["c1", "c2"] { #expect(clonefile(folder + "/a", folder + "/" + name, 0) == 0) }
     let install = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false,
                                       components: ComponentRequest(only: ["archives"]), localData: .migrate)
     #expect(install.filter { $0.hasPrefix("The copy of archives uses 180 MB instead of 60 MB") }.count == 1, "\(install)")
-    #expect(try inode(folder + "/a") == inode(folder + "/link"))
     let used = try #require(VolumeUse.used(folder))
     #expect((180_000_000..<230_000_000).contains(used), "\(used)")
     _ = try actions.restore(config: config, dryRun: false)
-    #expect(try inode(folder + "/a") == inode(folder + "/link"))
     #expect((180_000_000..<182_000_000).contains(DiskUsage.bytes(folder)))
 }

@@ -92,12 +92,6 @@ enum StorageTransfer {
 
     /// The space a copy needs, and the paths below `path` that `copy` leaves out.
     static func measure(_ path: String, image: Bool = false) throws -> (bytes: Int64, skipped: [String]) {
-        var links: Set<FileID> = []
-        return try measure(path, image: image) { links.insert(FileID($0)).inserted }
-    }
-
-    /// `isNew` is false for a file that already counted under another name.
-    private static func measure(_ path: String, image: Bool, isNew: (stat) -> Bool) throws -> (bytes: Int64, skipped: [String]) {
         var total: Int64 = 4096
         var skipped: [String] = []
         for name in try entries(path, image: image) {
@@ -105,10 +99,9 @@ enum StorageTransfer {
             guard let node = try info(file) else { throw CommandError("file disappeared: \(file)") }
             switch node.st_mode & S_IFMT {
             case S_IFDIR:
-                let inner = try measure(file, image: false, isNew: isNew)
+                let inner = try measure(file)
                 total += inner.bytes
                 skipped += inner.skipped.map { name + "/" + $0 }
-            case S_IFREG where node.st_nlink > 1 && !isNew(node): break
             case S_IFLNK, S_IFREG: total += max(4096, isSparse(node) ? Int64(node.st_blocks) * 512 : node.st_size)
             case S_IFSOCK, S_IFIFO: skipped.append(name)
             default: throw CommandError("unsupported special file: \(file)")
@@ -121,9 +114,9 @@ enum StorageTransfer {
         skipped.isEmpty ? [] : ["Skip in \(name) (sockets and pipes hold no data): \(skipped.joined(separator: ", "))"]
     }
 
-    /// For copies that must be complete, such as an app bundle. `copyItem` makes a file of every name.
+    /// For copies that must be complete, such as an app bundle.
     static func bytes(_ path: String) throws -> Int64 {
-        let size = try measure(path, image: false) { _ in true }
+        let size = try measure(path)
         if let special = size.skipped.first { throw CommandError("unsupported special file: \(path)/\(special)") }
         return size.bytes
     }
@@ -135,8 +128,6 @@ enum StorageTransfer {
 
     private final class CopyDelegate: NSObject, FileManagerDelegate {
         var failure: CommandError?
-        /// Where the first name of a file went.
-        private var links: [FileID: String] = [:]
         private var large: (path: String, bytes: Int64, start: UInt64)?
         private var bytes: Int64 = 0
         private var nanoseconds: UInt64 = 0
@@ -148,13 +139,6 @@ enum StorageTransfer {
             // An unreadable item is not skipped: the copy itself reports the error.
             guard (try? holdsNoData(source)) != true else { return false }
             guard let node = try? info(source), node.st_mode & S_IFMT == S_IFREG else { return true }
-            if node.st_nlink > 1 {
-                if let first = links[FileID(node)] {
-                    failure = Self.addName(destination, to: first)
-                    return false
-                }
-                links[FileID(node)] = destination
-            }
             // Small files say little about the disk.
             let used = Int64(node.st_blocks) * 512
             if used >= 8_000_000 { large = (destination, used, DispatchTime.now().uptimeNanoseconds) }
@@ -178,20 +162,6 @@ enum StorageTransfer {
             bytes += file.bytes
             nanoseconds += DispatchTime.now().uptimeNanoseconds - file.start
         }
-
-        private static func addName(_ path: String, to first: String) -> CommandError? {
-            if link(first, path) == 0 { return nil }
-            var reason = errno
-            // The copy of a locked file is locked too, and then takes no other name.
-            let locks = UInt32(UF_IMMUTABLE | UF_APPEND)
-            if reason == EPERM, let node = try? info(first), node.st_flags & locks != 0, lchflags(first, node.st_flags & ~locks) == 0 {
-                let linked = link(first, path) == 0
-                reason = errno
-                _ = lchflags(first, node.st_flags)
-                if linked { return nil }
-            }
-            return CommandError("cannot link \(path): \(String(cString: strerror(reason)))")
-        }
     }
 
     @discardableResult
@@ -213,7 +183,7 @@ enum StorageTransfer {
         }
         delegate.finishLarge()
         try fm.setAttributes([.posixPermissions: Int(sourceMode & 0o777)], ofItemAtPath: destination)
-        try verify(source, destination, fromImage: fromImage, intoImage: intoImage, links: true)
+        try verify(source, destination, fromImage: fromImage, intoImage: intoImage)
         return delegate.speed
     }
 
@@ -230,31 +200,9 @@ enum StorageTransfer {
         return growthNote(id, from: from, to: to, clones: shared >= (to - from) / 2)
     }
 
-    /// Every name of a file in the source has to be a name of one file in the copy, and the other way round.
-    private struct LinkMap {
-        private var copies: [FileID: FileID] = [:]
-        private var sources: [FileID: FileID] = [:]
-
-        mutating func matches(_ a: stat, _ b: stat) -> Bool {
-            guard a.st_nlink > 1 || b.st_nlink > 1 else { return true }
-            let left = FileID(a), right = FileID(b)
-            if copies[left] == nil, sources[right] == nil {
-                copies[left] = right
-                sources[right] = left
-            }
-            return copies[left] == right && sources[right] == left
-        }
-    }
-
     // Compare every filename, type, link target and regular file byte without following links.
     // Sockets and pipes are left out on both sides, as in `copy`.
-    // With `links`, files with several names must have them in the copy too.
-    static func verify(_ source: String, _ destination: String, fromImage: Bool = false, intoImage: Bool = false, links: Bool = false) throws {
-        var map = links ? LinkMap() : nil
-        try verify(source, destination, fromImage: fromImage, intoImage: intoImage, links: &map)
-    }
-
-    private static func verify(_ source: String, _ destination: String, fromImage: Bool, intoImage: Bool, links: inout LinkMap?) throws {
+    static func verify(_ source: String, _ destination: String, fromImage: Bool = false, intoImage: Bool = false) throws {
         let names = try dataEntries(source, image: fromImage)
         guard try dataEntries(destination, image: intoImage) == names,
               let a = try info(source), let b = try info(destination), a.st_mode & 0o777 == b.st_mode & 0o777 else {
@@ -266,11 +214,10 @@ enum StorageTransfer {
             let failure = CommandError("copy verification failed: \(right)")
             guard let a = try info(left), let b = try info(right), a.st_mode == b.st_mode else { throw failure }
             switch a.st_mode & S_IFMT {
-            case S_IFDIR: try verify(left, right, fromImage: false, intoImage: false, links: &links)
+            case S_IFDIR: try verify(left, right)
             case S_IFLNK:
                 guard try fm.destinationOfSymbolicLink(atPath: left) == fm.destinationOfSymbolicLink(atPath: right) else { throw failure }
             case S_IFREG:
-                guard links?.matches(a, b) != false else { throw failure }
                 guard try sameContents(left, a, right, b) else { throw failure }
             default: throw failure
             }
