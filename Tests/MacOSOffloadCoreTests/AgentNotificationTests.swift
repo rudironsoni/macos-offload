@@ -116,12 +116,12 @@ private extension ComponentWorld {
 /// A held lock means that the journal belongs to an operation that still runs.
 @Test func aRunningOperationIsNotCalledInterrupted() throws {
     let world = try installedWorld()
-    let agent = world.agent(lockTimeout: 0.1)
     try Data().write(to: URL(fileURLWithPath: MountOperation.path(world.config)))
     try MountLifecycleFiles.withLock(config: world.config, fileManager: .default) {
         // Another process, so nothing here may know that this one holds the lock.
         let done = DispatchSemaphore(value: 0)
         DispatchQueue(label: "other").async {
+            let agent = world.agent(lockTimeout: 0.1)
             let error = #expect(throws: CommandError.self) { try agent.reconcile() }
             #expect(error?.message.contains("still running") == true)
             for checks in [world.check().checks, world.doctor().checks] {
