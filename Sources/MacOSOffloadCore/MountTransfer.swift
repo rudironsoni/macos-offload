@@ -2,8 +2,9 @@ import Darwin
 import Foundation
 
 extension MountActions {
-    private func requireIdle(_ config: StorageConfig) throws {
+    private func requireIdle(_ config: StorageConfig, moving ids: [String]) throws {
         try StorageTransfer.requireIdle(runner)
+        try EjectPreparation(runner: runner).requireIdleTools(ids, home: config.home)
         let prep = EjectPreparation(runner: runner, profiles: try ManagedMounts.installed(config: config).profileArguments(config))
         for set in Components.mounts(ids: ["devices", "test-devices"], config: config) {
             try StorageTransfer.checkPath(set.mountPoint, below: config.home)
@@ -61,7 +62,7 @@ extension MountActions {
             actions += try reconcileLocked(config: given, dryRun: dryRun, createImages: true, selection: selection, finish: finish)
             return actions + removeLeftovers(of: mounts, config: config, dryRun: dryRun)
         }
-        try requireIdle(config)
+        try requireIdle(config, moving: sources.map(\.id))
         var bytes: Int64 = 0
         for mount in sources {
             let size = try StorageTransfer.measure(mount.mountPoint)
@@ -95,7 +96,7 @@ extension MountActions {
                 try fileManager.createDirectory(atPath: backup, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 try StorageTransfer.copy(path, to: backup)
                 try "id=\(mount.id)\nmountPoint=\(path)\nbackup=\(backup)\n".write(toFile: backup + ".manifest", atomically: true, encoding: .utf8)
-                try requireIdle(config)
+                try requireIdle(config, moving: [mount.id])
                 let current = try state.mounts()
                 guard current.entry(at: path) == nil, current.nested(under: path).isEmpty,
                       try StorageTransfer.info(path)?.st_ino == inode else { throw CommandError("source changed: \(path)") }
@@ -222,7 +223,7 @@ extension MountActions {
             }
             // Checked again after the copy, which gives the user time to open the application.
             func requireRestorable() throws {
-                try requireIdle(config)
+                try requireIdle(config, moving: ids)
                 if !dryRun, remaining.isEmpty || ids.contains("xcode-apps") {
                     try XcodesSettings(config: config, runner: runner).requireRemovable()
                 }
@@ -290,6 +291,7 @@ extension MountActions {
                 }
                 try journal.finish(config)
                 plans += ToolLaunchers(config: given, ids: ids).remove()
+                if remaining.isEmpty { plans += ShellSettings(config: given).remove() }
             } catch {
                 try failAndUndo(error, journal, config)
             }
@@ -324,7 +326,7 @@ extension MountActions {
                 throw CommandError("recovery volume UUID mismatch", exitCode: 78)
             }
             if dryRun { return plans }
-            try requireIdle(target)
+            try requireIdle(target, moving: journal.ids)
             return try plans + undo(journal, target)
         }
         return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)

@@ -23,8 +23,9 @@ private let defaults = ["devices", "derived-data", "archives", "device-support",
     for mount in mounts {
         // Only folders of the user, only images on the disk.
         #expect(mount.scope == .user, "\(mount.id)")
-        #expect(mount.mountPoint.hasPrefix("/Users/someone/Library/Developer/"), "\(mount.id)")
-        #expect(mount.imagePath.hasPrefix("/Volumes/Disk/Xcode/") && mount.imagePath.hasSuffix(mount.readOnlyRuntime ? ".dmg" : ".sparsebundle"), "\(mount.id)")
+        #expect(mount.mountPoint.hasPrefix("/Users/someone/Library/Developer/")
+            || ["/Users/someone/.rustup", "/Users/someone/Library/Caches/JetBrains"].contains(mount.mountPoint), "\(mount.id)")
+        #expect(mount.imagePath.hasPrefix(["rustup", "jetbrains"].contains(mount.id) ? "/Volumes/Disk/Tools/" : "/Volumes/Disk/Xcode/") && mount.imagePath.hasSuffix(mount.readOnlyRuntime ? ".dmg" : ".sparsebundle"), "\(mount.id)")
         // No mount inside another mount: the outer one would hide or trap the inner one.
         for other in mounts where other.id != mount.id {
             #expect(!PathMatching.isDescendant(mount.mountPoint, of: other.mountPoint), "\(mount.id) in \(other.id)")
@@ -34,7 +35,7 @@ private let defaults = ["devices", "derived-data", "archives", "device-support",
     for forbidden in ["/Library/Developer/CommandLineTools", "/Library/Developer/CoreSimulator", "/Applications"] {
         #expect(!mounts.contains { $0.mountPoint.hasPrefix(forbidden) })
     }
-    #expect(Components.all.filter { $0.tier == .yolo && !$0.mounts(config: config).isEmpty }.map(\.id) == ["xcode-apps", "runtimes", "runtime-image"])
+    #expect(Components.all.filter { $0.tier == .yolo && !$0.mounts(config: config).isEmpty }.map(\.id) == ["xcode-apps", "runtimes", "runtime-image", "rustup", "jetbrains"])
 }
 
 // MARK: - choosing
@@ -1455,7 +1456,7 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     _ = try world.install()
     #expect(world.attached == ["devices"])
     _ = try world.install(ComponentRequest(profile: .yolo))
-    #expect(world.attached == ["xcode-apps","runtimes"] + defaults)
+    #expect(world.attached == ["xcode-apps","runtimes"] + defaults + ["rustup", "jetbrains"])
     let before = world.runner.commands.filter { $0.contains("image attach") }.count
     _ = try world.install(ComponentRequest(profile: .yolo))
     #expect(world.runner.commands.filter { $0.contains("image attach") }.count == before)
@@ -1567,7 +1568,7 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
         return nil
     }
     let failure = #expect(throws: CommandError.self) {
-        try XcodesCompatibilityActions(runner: runner).installProfile(config: world.config, toolPath: "/tmp/offload",
+        try XcodesCompatibilityActions(runner: runner).installProfile(config: world.config, toolPath: "/tmp/macos-offload",
             load: false, dryRun: false, shell: true)
     }
     #expect(failure?.message.contains("validation failed") == true)
@@ -1594,6 +1595,7 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
 @Test func phaseEightRejectsLinkedStorageBeforeAddingAnything() throws {
     let w = try ComponentWorld()
     _ = try w.install(ComponentRequest(only: ["archives"]))
+    try FileManager.default.removeItem(atPath: w.config.root + "/Tools")
     try FileManager.default.createSymbolicLink(atPath: w.config.root + "/Tools", withDestinationPath: w.config.home)
     #expect(throws: CommandError.self) { try w.install(ComponentRequest(only: ["go"])) }
     #expect(w.saved()?.components == ["archives"])
@@ -1620,7 +1622,7 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
         return nil
     }
     #expect(throws: CommandError.self) {
-        try MountActions(runner: failure, state: w.state).install(config: w.config, toolPath: "/tmp/offload",
+        try MountActions(runner: failure, state: w.state).install(config: w.config, toolPath: "/tmp/macos-offload",
             scope: .user, load: false, dryRun: false, components: ComponentRequest(only:["homebrew"]))
     }
     #expect(!FileManager.default.fileExists(atPath: path))

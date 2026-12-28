@@ -632,7 +632,7 @@ func preReleaseVerificationRejectsUncertainSessionAndExistingSettings(_ scenario
     }
     if scenario == "cargo-launcher" {
         try FileManager.default.createDirectory(atPath: home + "/.local/bin", withIntermediateDirectories: true)
-        try "#!/bin/zsh -f\n# macos-offload-tool: /tmp/macos-offload\n".write(toFile: home + "/.local/bin/cargo", atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: home + "/.local/bin/cargo", withDestinationPath: "/tmp/macos-offload")
     }
     if scenario == "linked-parent" {
         try FileManager.default.createSymbolicLink(atPath: home + "/Library", withDestinationPath: try temporaryVerificationDirectory())

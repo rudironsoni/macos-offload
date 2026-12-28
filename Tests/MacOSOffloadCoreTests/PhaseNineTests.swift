@@ -120,7 +120,7 @@ func phaseNineRealImageSurvivesCompaction() throws {
             _ = try? actions.unmount(managedMount: mount, dryRun: false)
         }
     }
-    _ = try actions.install(config: c, toolPath: "/tmp/offload", scope: .user, load: false,
+    _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false,
                             dryRun: false, components: ComponentRequest(only: [mount.id]))
     try #require(actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint))
     let marker = URL(fileURLWithPath: mount.mountPoint + "/marker")

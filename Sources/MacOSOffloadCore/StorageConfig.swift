@@ -176,6 +176,7 @@ public struct StorageConfig: Codable, Equatable, Sendable {
 public enum RootResolver {
     public static func resolveRoot(
         explicitRoot: String?,
+        home: String? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         runner: CommandRunning = SystemCommandRunner()
     ) throws -> String {
@@ -203,7 +204,12 @@ public enum RootResolver {
             return "/Volumes/\(volumeName)"
         }
 
-        throw CommandError("missing storage root. Pass --root PATH or set MACOS_OFFLOAD_ROOT.", exitCode: 78)
+        // What setup or install saved. Every use of it still checks the volume's UUID.
+        if let home, let saved = try MountLifecycleFiles.loadConfiguration(config: StorageConfig(root: "/", home: home), fileManager: .default) {
+            return saved.rootPath
+        }
+
+        throw CommandError("no disk is set up for \(home ?? "this user"). Run macos-offload setup, or pass --root PATH or set MACOS_OFFLOAD_ROOT.", exitCode: 78)
     }
 }
 

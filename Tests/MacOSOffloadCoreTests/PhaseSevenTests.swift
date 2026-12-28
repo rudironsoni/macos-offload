@@ -20,7 +20,7 @@ private func sevenConfig() throws -> StorageConfig {
     let readOnly = try #require(Components.mounts(ids: ["runtime-image"], config: c).first)
     #expect(readOnly.imagePath.hasSuffix("/RuntimeInstallers/Runtime.dmg"))
     #expect(throws: CommandError.self) {
-        try MountActions(runner: EngineRunner(), state: FakeMountState()).install(config: c, toolPath: "/tmp/offload",
+        try MountActions(runner: EngineRunner(), state: FakeMountState()).install(config: c, toolPath: "/tmp/macos-offload",
             scope: .user, load: false, dryRun: false, components: ComponentRequest(profile: .yolo, only: ["runtime-image"]))
     }
     #expect(!FileManager.default.fileExists(atPath: c.mountConfigurationPath))
@@ -153,7 +153,7 @@ func phaseSevenRealImageReadOnlyRuntimeSleepAndWake() throws {
             _ = try? actions.unmount(managedMount: mount, dryRun: false)
         }
     }
-    _ = try actions.install(config: c, toolPath: "/tmp/offload", scope: .user, load: false,
+    _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false,
         dryRun: false, components: ComponentRequest(profile: .yolo, only: ["runtime-image"]))
     let marker = c.imageProfiles + "/Runtimes/Fixture.simruntime/marker"
     #expect(try String(contentsOfFile: marker, encoding: .utf8) == "fixture")
@@ -213,7 +213,7 @@ func phaseSevenRealImageWritableRuntimeAndXcodeStorage() throws {
             _ = try? actions.unmount(managedMount: mount, dryRun: false)
         }
     }
-    _ = try actions.install(config: c, toolPath: "/tmp/offload", scope: .user, load: false,
+    _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false,
         dryRun: false, components: ComponentRequest(profile: .yolo, only: ["runtimes","xcode-apps"]))
     let fixture = try engineTemporaryDirectory() + "/Sample.simruntime"
     try FileManager.default.createDirectory(atPath: fixture, withIntermediateDirectories: false)

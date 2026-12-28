@@ -60,6 +60,13 @@
           With a saved selection, <code>doctor</code> checks the installed stores, mounted images, APFS state and backing paths. A mount-only install does not require the auxiliary folders created by <code>init</code>. Use <code>--strict</code> for launchd checks or <code>--skip-simctl</code> to skip simulator queries.
         </p>
 
+        <h2>Setup</h2>
+        <pre><code>macos-offload setup [--root PATH] [--home PATH] [--add rustup,jetbrains,npm] [--clean-caches|--keep-caches] [--shell|--no-shell] [--no-load] [--yes] [--dry-run]</code></pre>
+        <p>
+          <code>setup</code> finds the SSD, shows the space each folder uses, asks what to move and does the whole install. Run it again at any time. With <code>--yes</code> it asks nothing, needs <code>--root</code> the first time and leaves out every option you do not name.
+          Later commands find the SSD by themselves.
+        </p>
+
         <h2>Repair</h2>
         <pre><code>macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]</code></pre>
         <p>
@@ -123,7 +130,7 @@ macos-offload components [--home PATH] [--json]</code></pre>
           A first <code>mounts install</code> selects the default profile. <code>--only</code> and <code>--except</code> take component names separated by commas. On an existing install, <code>mounts install</code> and <code>mounts repair</code> add what you name and never remove anything.
           On an existing install, <code>--except</code> alone adds nothing. Use <code>--profile default --except LIST</code> to add the rest of the profile.
           <code>mounts uninstall --only LIST</code> removes the named components. <code>mounts uninstall --except LIST</code> keeps those components and removes the others. Both leave the data in the images.
-          Use <code>mounts uninstall --scope user --unload</code> to remove the whole user install and its saved list.
+          Use <code>mounts uninstall --unload</code> to remove the whole user install and its saved list.
         </p>
         <p>
           <code>mounts compact</code> reclaims space in detached, writable sparsebundles. Use <code>--only</code> to select installed images and <code>--dry-run</code> to check them without making changes. No image is ejected. Compaction has no time limit.
@@ -134,9 +141,10 @@ macos-offload components [--home PATH] [--json]</code></pre>
         <h2>Tool storage</h2>
         <pre><code>macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
 macos-offload tools env [--root PATH] [--home PATH]
+macos-offload tools clean [--root PATH] [--home PATH] [--dry-run]
 macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]</code></pre>
         <p>Use <code>components</code> to list the IDs and macOS requirements. The JSON fields <code>minimumMacOS</code> and <code>supported</code> describe the OS version check. A default install makes launchers in <code>~/.local/bin</code> for brew, cargo, uv, uvx, go, pip, pip3, swift, bun, bunx and gradle, if the program is installed. Selecting <code>npm</code> adds npm and npx. This directory must precede the tools on PATH. With the disk absent, the default tools warn and use their normal folders. npm and npx stop. The launchers leave user configuration files alone.</p>
-        <p><code>tools env</code> prints shell settings for programs that no launcher reaches, such as <code>./gradlew</code> and pip in a virtual environment. Add <code>eval "$(macos-offload tools env --root PATH)"</code> to <code>~/.zshrc</code>.</p>
+        <p><code>tools env</code> prints shell settings for programs that no launcher reaches, such as <code>./gradlew</code> and pip in a virtual environment. Add <code>eval "$(macos-offload tools env)"</code> to <code>~/.zshrc</code>.</p>
         <p>For one command, or for the YOLO tools, use <code>tools run</code> to set storage for the child process. For example, <code>macos-offload tools run go -- go env GOCACHE</code> prints the chosen build cache. A missing store blocks the command. Use <code>adopt</code> for an existing directory under the root. Import and export verify copies and preserve originals. Export first if you need a local copy before uninstall.</p>
         <p>Use each VM product to move its own disks. Stop virtual machines before adopting their directories or ejecting. A managed Docker Desktop or OrbStack launch checks the configured path and disk file. Direct GUI launches bypass these checks.</p>
 

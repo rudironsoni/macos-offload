@@ -74,7 +74,7 @@ import Testing
             exe == "/usr/bin/xcrun" ? ProcessResult(exitCode: 0, stdout: response, stderr: "") : nil
         }
         #expect(throws: (any Error).self) {
-            try MountActions(runner: runner).install(config: config, toolPath: "/tmp/tool", scope: .user, load: false,
+            try MountActions(runner: runner).install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false,
                 dryRun: true, components: ComponentRequest(only: ["archives"]), localData: .migrate)
         }
         #expect(!runner.commands.contains { $0.contains("shutdown") })

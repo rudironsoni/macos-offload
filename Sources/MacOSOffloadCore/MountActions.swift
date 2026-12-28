@@ -231,6 +231,7 @@ public struct MountActions {
     /// The agent and shims can outlive an uninstall. Check under the same lock so a
     /// queued wakeup cannot recreate a configuration or mount old images.
     func reconcileInstalled(config: StorageConfig) throws {
+        if try MountLifecycleFiles.withLock(config: config, fileManager: fileManager, shared: true, operation: { isReady(config) }) { return }
         try MountLifecycleFiles.withLock(config: config, fileManager: fileManager) {
             try MountOperation.requireClear(config)
             guard try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) != nil else {
@@ -238,6 +239,17 @@ public struct MountActions {
             }
             _ = try reconcileLocked(config: config, dryRun: false, createImages: false, selection: nil)
         }
+    }
+
+    /// Everything is mounted from the right images and answers. Any doubt is false.
+    private func isReady(_ config: StorageConfig) -> Bool {
+        guard (try? MountOperation.requireClear(config)) != nil,
+              let snapshot = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager),
+              snapshot.state == .ready, snapshot.lastError == nil,
+              let current = try? resolvedConfig(config),
+              let mounts = try? ManagedMounts.installed(config: current, fileManager: fileManager),
+              (try? verifiedMountedIDs(mounts: mounts)) != nil else { return false }
+        return !mounts.contains { probe.isDead(mountPoint: $0.mountPoint) }
     }
 
     func reconcileLocked(
@@ -684,7 +696,7 @@ public struct MountActions {
                     try journal?.record(id, config: config)
                 }
                 try journal?.finish(config)
-                if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() }
+                if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() + ShellSettings(config: config).remove() }
                 return actions
             } catch {
                 guard journal != nil else { throw error }
@@ -1486,10 +1498,10 @@ public struct MountActions {
 
     /// The root that a managed image lives under: its path minus the fixed part below "Xcode".
     private func root(of managedMount: ManagedMount) -> String {
-        guard let range = managedMount.imagePath.range(of: "/Xcode/", options: .backwards) else {
-            return managedMount.imagePath
-        }
-        return String(managedMount.imagePath[..<range.lowerBound])
+        // Images are in one of two folders of the disk, whose own path can hold the same names.
+        let image = managedMount.imagePath
+        let ends = ["/Xcode/", "/Tools/"].compactMap { image.range(of: $0, options: .backwards)?.lowerBound }
+        return ends.max().map { String(image[..<$0]) } ?? image
     }
 
     /// Called only after proving this managed image dead. Never query a bare device
@@ -1807,7 +1819,7 @@ public struct MountActions {
     }
 
     private func rejectSymlink(_ path: String) throws {
-        if let marker = path.range(of: "/Library/Developer/", options: .backwards) {
+        if let marker = path.range(of: "/Library/Developer/", options: .backwards) ?? path.range(of: "/Library/Caches/", options: .backwards) {
             let home = String(path[..<marker.lowerBound])
             try StorageTransfer.checkPath((path as NSString).deletingLastPathComponent, below: home)
         }

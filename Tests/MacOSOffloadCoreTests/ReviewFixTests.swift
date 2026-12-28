@@ -300,8 +300,8 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
     let new = StorageConfig(root: "/tmp/new", home: home)
     let shims = StorageActions(runner: EngineRunner())
     _ = try shims.installShims(config: old, toolPath: "/tmp/old-tool", dryRun: false)
-    _ = try shims.installShims(config: new, toolPath: "/tmp/tool", dryRun: false)
-    for shim in ShimTemplates.renderAll(config: new, toolPath: "/tmp/tool") {
+    _ = try shims.installShims(config: new, toolPath: "/tmp/macos-offload", dryRun: false)
+    for shim in ShimTemplates.renderAll(config: new, toolPath: "/tmp/macos-offload") {
         #expect(text(new.shimDirectory + "/" + shim.name) == shim.body)
     }
     // 0.3.3 wrote no marker line.
@@ -314,26 +314,26 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
     let otherHome = ours.replacingOccurrences(of: "--home \(home)", with: "--home /Users/somebody")
     for changed in [ours + "\necho edited", injected, otherHome] {
         try put(changed, at: path)
-        #expect(throws: CommandError.self) { try shims.installShims(config: old, toolPath: "/tmp/tool", dryRun: false) }
+        #expect(throws: CommandError.self) { try shims.installShims(config: old, toolPath: "/tmp/macos-offload", dryRun: false) }
         #expect(text(path) == changed)
     }
 }
 
-@Test func launchersWithAnotherRootAreUpdatedAndRemoved() throws {
+@Test func launchersOfAMovedToolAreUpdatedAndRemoved() throws {
     let home = try engineTemporaryDirectory()
-    let old = StorageConfig(root: "/tmp/It's an old disk", home: home)
-    let new = StorageConfig(root: "/tmp/new", home: home)
-    let ids = ["homebrew", "npm"]
+    let config = StorageConfig(root: "/tmp/It's a disk", home: home)
+    let launchers = ToolLaunchers(config: config, ids: ["homebrew", "npm"])
+    let path = home + "/.local/bin/brew"
+    func target() -> String? { try? FileManager.default.destinationOfSymbolicLink(atPath: path) }
     var undo: [() throws -> Void] = []
-    _ = try ToolLaunchers(config: old, ids: ids).install("/tmp/tool", dryRun: false, undo: &undo)
-    let before = try #require(text(home + "/.local/bin/brew"))
+    _ = try launchers.install("/old/macos-offload", dryRun: false, undo: &undo)
     undo = []
-    _ = try ToolLaunchers(config: new, ids: ids).install("/tmp/tool", dryRun: false, undo: &undo)
-    #expect(text(home + "/.local/bin/brew")?.contains("--root /tmp/new -- ") == true)
+    _ = try launchers.install("/new/macos-offload", dryRun: false, undo: &undo)
+    #expect(target() == "/new/macos-offload")
     for revert in undo.reversed() { try revert() }
-    #expect(text(home + "/.local/bin/brew") == before)
-    #expect(ToolLaunchers(config: new, ids: ids).remove().isEmpty)
-    #expect(!FileManager.default.fileExists(atPath: home + "/.local/bin/brew"))
+    #expect(target() == "/old/macos-offload")
+    #expect(launchers.remove().isEmpty)
+    #expect(target() == nil)
 }
 
 /// A disk that came back as "Name 1" is a temporary address. Scripts that name it would stop
@@ -350,13 +350,12 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
             ? ProcessResult(exitCode: 0, stdout: "Volume UUID: SSD\nMount Point: \(current.root)\n", stderr: "") : nil
     }
     let shims = StorageActions(runner: runner)
-    _ = try shims.installShims(config: configured, toolPath: "/tmp/tool", dryRun: false)
-    _ = try shims.installShims(config: current, toolPath: "/tmp/tool", dryRun: false)
+    _ = try shims.installShims(config: configured, toolPath: "/tmp/macos-offload", dryRun: false)
+    _ = try shims.installShims(config: current, toolPath: "/tmp/macos-offload", dryRun: false)
     #expect(text(home + "/.local/bin/simctl")?.contains(configured.root) == true)
 
     _ = try MountActions(runner: runner, state: FakeMountState(), reserve: SpaceReserve(freeBytes: { _ in 0 }))
-        .install(config: current, toolPath: "/tmp/tool", scope: .user, load: false, dryRun: false)
-    #expect(text(home + "/.local/bin/brew")?.contains("--root \(configured.root) ") == true)
+        .install(config: current, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false)
     #expect(text(configured.mountUserLaunchAgentPath)?.contains("<string>\(configured.root)</string>") == true)
 }
 

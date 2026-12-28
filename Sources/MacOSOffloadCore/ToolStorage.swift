@@ -1,7 +1,8 @@
 import Darwin
 import Foundation
 
-/// Per-process settings and product-owned stores. No image is mounted over a tool's home.
+/// Per-process settings and product-owned stores. Tools that also start without a launcher,
+/// such as IDEs, have a mounted folder instead. See `Components`.
 struct ToolStorage: Sendable {
     let id: String
     let title: String
@@ -25,7 +26,6 @@ struct ToolStorage: Sendable {
         .init("gradle", "Gradle user home", .standard, "GRADLE_USER_HOME"),
         .init("npm", "npm and npx cache", .yolo, "npm_config_cache", "NPM_CONFIG_CACHE"),
         .init("pnpm", "pnpm store", .yolo),
-        .init("rustup", "Rust toolchains", .yolo, "RUSTUP_HOME"),
         .init("uv-python", "uv managed Pythons", .yolo, "UV_PYTHON_INSTALL_DIR"),
         .init("mise", "mise runtime data", .yolo, "MISE_DATA_DIR"),
         .init("nvm", "nvm directory", .yolo, "NVM_DIR"),
@@ -36,8 +36,7 @@ struct ToolStorage: Sendable {
         .init("ollama", "Ollama server models", .yolo, "OLLAMA_MODELS"),
         .init("huggingface", "Hugging Face model caches", .yolo),
         .init("docker", "Docker Desktop disk location", .yolo),
-        .init("colima", "Colima home", .yolo, "COLIMA_HOME"),
-        .init("jetbrains", "JetBrains IDE system directory", .yolo)
+        .init("colima", "Colima home", .yolo, "COLIMA_HOME")
     ]
 
     /// Stores that need nothing but variables, for programs the launchers cannot reach.
@@ -65,10 +64,11 @@ struct ToolStorage: Sendable {
     /// The settings among `current` that this tool made. If its configuration cannot be read,
     /// a folder on the disk that is not there counts too, because it cannot be used.
     func madeSettings(_ current: [String: String], _ config: StorageConfig) -> [String] {
+        let below = config.root == "/" ? "/" : config.root + "/" // A launcher knows no root then.
         let saved = Result { try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) }
         return settings.filter { key in
             guard let value = current[key] else { return false }
-            if case .failure = saved, value.hasPrefix(config.root + "/"), !FileManager.default.fileExists(atPath: value) { return true }
+            if case .failure = saved, value.hasPrefix(below), !FileManager.default.fileExists(atPath: value) { return true }
             return made(value, config, (try? saved.get()) ?? nil)
         }
     }
@@ -307,7 +307,6 @@ extension ToolStorage {
             env["HF_HUB_CACHE"] = path + "/hub"
             env["HF_XET_CACHE"] = path + "/xet"
             env["HF_ASSETS_CACHE"] = path + "/assets"
-        case "rustup": env["RUSTUP_AUTO_INSTALL"] = "0"
         case "uv-python": env["UV_PYTHON_DOWNLOADS"] = "never"
         case "mise": env["MISE_AUTO_INSTALL"] = "false"
         case "swiftpm":
@@ -324,13 +323,6 @@ extension ToolStorage {
             }
             command = ["/bin/bash","--noprofile","--norc","-c",
                        #". "$NVM_DIR/nvm.sh" --no-use && nvm "$@""#, "nvm"] + command.dropFirst()
-        case "jetbrains":
-            if !has("-Didea.system.path") {
-                guard !["",".","..","/"].contains(name) else { throw CommandError("expected an IDE executable") }
-                let system = path + "/" + name
-                try StorageTransfer.checkPath(system, below: path)
-                command.insert("-Didea.system.path=" + system, at: 1)
-            }
         default: break
         }
     }
@@ -414,7 +406,7 @@ extension MountActions {
         do {
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default) else { return ([], nil) }
             try MountOperation.requireClear(given)
-            let config = try resolvedConfig(given)
+            let config = try isSavedRoot(given, saved) ? given : resolvedConfig(given)
             var env: [String:String] = [:]
             for tool in tools where saved.components?.contains(tool.id) == true {
                 let path = try tool.directory(config, saved)

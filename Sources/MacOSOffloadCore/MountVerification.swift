@@ -216,7 +216,8 @@ public struct MountVerification {
         // Every folder this version can manage, installed or not.
         for mount in ManagedMounts.catalogue(config: config) {
             do {
-                try StorageTransfer.checkPath((mount.mountPoint as NSString).deletingLastPathComponent, below: config.home)
+                let parent = (mount.mountPoint as NSString).deletingLastPathComponent
+                if !PathMatching.same(parent, config.home) { try StorageTransfer.checkPath(parent, below: config.home) }
             } catch {
                 findings.append(describe(error))
                 continue
@@ -238,7 +239,7 @@ public struct MountVerification {
         for (_, name) in ToolLaunchers.commands where name != "brew" {
             let path = config.home + "/.local/bin/" + name
             // A program can live here too. Only a launcher of this tool counts.
-            if let text = try? String(contentsOfFile: path, encoding: .utf8), ShimTemplates.toolPath(inShim: text) != nil {
+            if ToolLaunchers.isLauncher(path) {
                 findings.append("\(path) exists (an existing launcher)")
             }
         }

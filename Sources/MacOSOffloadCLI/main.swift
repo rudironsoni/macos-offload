@@ -1,11 +1,14 @@
 import Foundation
+import Darwin
 import MacOSOffloadCore
 
 @main
 enum Main {
     static func main() {
         do {
-            try CLI().run(Array(CommandLine.arguments.dropFirst()))
+            let arguments = Array(CommandLine.arguments.dropFirst())
+            if let launcher = LauncherCall() { try launcher.run(arguments) }
+            try CLI().run(arguments)
         } catch let exit as ExitRequested {
             Foundation.exit(exit.code)
         } catch let error as CommandError {
@@ -30,6 +33,8 @@ struct CLI {
             print(Version.current.displayString)
         case "doctor":
             try doctor(arguments: &arguments)
+        case "setup":
+            try setup(arguments: &arguments)
         case "repair":
             try repair(arguments: &arguments)
         case "init":
@@ -69,6 +74,32 @@ struct CLI {
         default:
             throw CommandError("unknown command: \(command)\n\nRun macos-offload help.", exitCode: 64)
         }
+    }
+
+    private func setup(arguments: inout Arguments) throws {
+        var options = Setup.Options(toolPath: arguments.popOption("--tool-path") ?? defaultToolPath())
+        options.dryRun = arguments.popFlag("--dry-run")
+        options.yes = arguments.popFlag("--yes")
+        options.load = !arguments.popFlag("--no-load")
+        options.add = try ComponentRequest.parse(profile: nil, only: arguments.popOption("--add"), except: nil).only
+        if arguments.popFlag("--clean-caches") { options.cleanCaches = true }
+        if arguments.popFlag("--keep-caches") { options.cleanCaches = false }
+        if arguments.popFlag("--shell") { options.shell = true }
+        if arguments.popFlag("--no-shell") { options.shell = false }
+        let root = arguments.popOption("--root")
+        let home = arguments.popOption("--home") ?? NSHomeDirectory()
+        try arguments.rejectUnknown()
+        let terminal = isatty(STDIN_FILENO) == 1
+        guard terminal || options.yes || options.dryRun else {
+            throw CommandError("setup asks questions. Run it in a terminal, or add --yes, or preview with --dry-run.", exitCode: 64)
+        }
+        let setup = Setup(ask: { question in
+            print(question, terminator: "")
+            fflush(stdout)
+            return readLine()
+        }, say: { print($0) })
+        let config = StorageConfig(root: try setup.chooseRoot(home: home, explicit: root, interactive: terminal && !options.yes), home: home)
+        try setup.run(config: config, options: options)
     }
 
     private func doctor(arguments: inout Arguments) throws {
@@ -336,10 +367,11 @@ struct CLI {
 
     private func mountsUninstall(arguments: inout Arguments) throws {
         let scopeValue = arguments.popOption("--scope")
-        let scope = try launchdScope(scopeValue ?? "all")
         let dryRun = arguments.popFlag("--dry-run")
         let unload = arguments.popFlag("--unload")
         let onReboot = arguments.popFlag("--on-reboot")
+        // System mounts are only left by old releases, and can only go at a restart.
+        let scope = try launchdScope(scopeValue ?? (onReboot ? "all" : "user"))
         let verbose = arguments.popFlag("--verbose")
         let request = try componentRequest(arguments: &arguments)
         let config = try makeConfig(arguments: &arguments)
@@ -543,6 +575,13 @@ struct CLI {
 
     private func tools(arguments: inout Arguments) throws {
         let action = arguments.popCommand()
+        if action == "clean" {
+            let dryRun = arguments.popFlag("--dry-run")
+            let config = try makeConfig(arguments: &arguments)
+            try arguments.rejectUnknown()
+            try MountActions().cleanToolCaches(config: config, dryRun: dryRun).forEach { print($0) }
+            return
+        }
         if action == "env" {
             let config = try makeConfig(arguments: &arguments)
             try arguments.rejectUnknown()
@@ -555,7 +594,7 @@ struct CLI {
             throw CommandError("expected tools env or tools run ID[,ID] -- COMMAND or tools adopt|import|export ID PATH", exitCode: 64)
         }
         let storage = MountActions()
-        if action == "run" || action == "shim" {
+        if action == "run" {
             let rest = arguments.remaining
             guard let index = rest.firstIndex(of: "--"), index + 1 < rest.count else {
                 throw CommandError("expected -- COMMAND", exitCode: 64)
@@ -564,7 +603,7 @@ struct CLI {
             let config = try makeConfig(arguments: &options)
             try options.rejectUnknown()
             try storage.runTools(id.components(separatedBy: ","), command: Array(rest.dropFirst(index + 1)),
-                                 config: config, shim: action == "shim")
+                                 config: config, shim: false)
         }
         guard ["adopt","import","export"].contains(action), let path = arguments.popCommand(), !path.hasPrefix("-") else {
             throw CommandError("expected tools adopt|import|export ID PATH", exitCode: 64)
@@ -816,7 +855,7 @@ struct CLI {
     private func wrapper(arguments: [String], kind: WrapperKind) throws {
         // Only the options the shim put in front are ours. The rest is the user's command.
         let invocation = WrapperInvocation.split(arguments)
-        let root = try RootResolver.resolveRoot(explicitRoot: invocation.root)
+        let root = try RootResolver.resolveRoot(explicitRoot: invocation.root, home: invocation.home ?? NSHomeDirectory())
         let config = StorageConfig(root: root, home: invocation.home ?? NSHomeDirectory())
         let dryRun = ProcessInfo.processInfo.environment["XCODE_SHIM_DRY_RUN"] == "1"
         let runner = WrapperRunner()
@@ -865,7 +904,7 @@ struct CLI {
     private func makeConfig(arguments: inout Arguments, explicitShimDir: String? = nil) throws -> StorageConfig {
         let explicitRoot = arguments.popOption("--root")
         let explicitHome = arguments.popOption("--home")
-        let root = try RootResolver.resolveRoot(explicitRoot: explicitRoot)
+        let root = try RootResolver.resolveRoot(explicitRoot: explicitRoot, home: explicitHome ?? NSHomeDirectory())
         return StorageConfig(root: root, home: explicitHome ?? NSHomeDirectory(), shimDirectory: explicitShimDir)
     }
 
@@ -907,6 +946,7 @@ struct CLI {
             macos-offload manages external Xcode and CoreSimulator storage.
 
             Usage:
+              macos-offload setup [--root PATH] [--home PATH] [--add rustup,jetbrains,npm] [--clean-caches|--keep-caches] [--shell|--no-shell] [--no-load] [--yes] [--dry-run]
               macos-offload doctor [--root PATH] [--home PATH] [--require-shims] [--skip-simctl] [--strict] [--json]
               macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]
               macos-offload init [--root PATH] [--dry-run] [--no-create-images] [--verbose]
@@ -930,6 +970,7 @@ struct CLI {
               macos-offload components [--home PATH] [--json]
               macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
               macos-offload tools env [--root PATH] [--home PATH]
+              macos-offload tools clean [--root PATH] [--home PATH] [--dry-run]
               macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]
               macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
               macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]

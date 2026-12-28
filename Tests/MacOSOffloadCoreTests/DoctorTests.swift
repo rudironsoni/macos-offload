@@ -188,8 +188,8 @@ import Testing
         validateSimctl: true
     )
 
-    #expect(!report.passed)
-    #expect(report.checks.contains(DoctorCheck(.fail, "simctl runtimes has available runtimes", detail: "== Runtimes ==")))
+    #expect(report.passed)
+    #expect(report.checks.contains(DoctorCheck(.warn, "No simulator runtime is installed", detail: "simulators need one: Xcode > Settings > Components")))
 }
 
 private struct DoctorRunner: CommandRunning {

@@ -1,5 +1,13 @@
 ## 1.0.0 (unreleased)
 
+- Add `macos-offload setup`: find the SSD, show the space each folder uses, choose optional tools, delete old caches, edit `~/.zshrc` and install, in one command.
+- Remember the SSD. Commands no longer need `--root` or `MACOS_OFFLOAD_ROOT` after the first install.
+- Add `tools clean` to delete the old caches of tools that now use the SSD.
+- Move Rust toolchains and JetBrains caches as disk images at their normal paths, so that they work from the Dock too.
+- Start `simctl` and builds at once while the agent writes to a slow or busy disk. They could be refused after a minute.
+- Keep `DYLD_*` variables for programs that start through a launcher.
+- Warn instead of failing in `doctor` when no simulator runtime is installed. Say in one line when nothing is set up yet.
+- Let `mounts uninstall` remove the user install without `--scope user`.
 - Verify image ownership before formatting or detaching. Preserve unrelated shims and reject linked storage and lifecycle paths.
 - Protect user data and existing agents during verification. Keep scratch storage when cleanup cannot be verified.
 - Track the SSD by UUID, lock bare mount folders, flush images, reserve free space and recover on wake or reconnect. Report encrypted volumes that need unlocking.

@@ -81,6 +81,9 @@ public struct Doctor {
             return DoctorReport(checks: checks + [DoctorCheck(.fail, "External SSD identity", detail: actions.describe(error))])
         }
         checks.append(pathExists(config.root, label: "External SSD exists"))
+        if saved == nil, !requireShims, fileManager.fileExists(atPath: config.root), !fileManager.fileExists(atPath: config.xcodeRoot) {
+            return DoctorReport(checks: checks + [DoctorCheck(.fail, "Not set up yet", detail: "run macos-offload setup")])
+        }
         if saved == nil {
             // Legacy init creates these auxiliary paths. A mount-only install does not.
             checks.append(pathExists(config.xcodeRoot, label: "External Xcode root exists"))
@@ -350,7 +353,8 @@ public struct Doctor {
             if result.succeeded {
                 if arguments == ["list", "runtimes"],
                    !result.stdout.contains("com.apple.CoreSimulator.SimRuntime") {
-                    return DoctorCheck(.fail, "simctl runtimes has available runtimes", detail: result.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+                    // Nothing is wrong with the storage. Many people build only for the Mac.
+                    return DoctorCheck(.warn, "No simulator runtime is installed", detail: "simulators need one: Xcode > Settings > Components")
                 }
                 return DoctorCheck(.pass, label)
             }

@@ -57,6 +57,19 @@ struct EjectPreparation {
         return busy
     }
 
+    /// Programs that write to these folders at any moment, so a copy would not be complete.
+    func requireIdleTools(_ ids: [String], home: String) throws {
+        let ides: Set<String> = ["idea", "pycharm", "webstorm", "phpstorm", "goland", "rubymine", "clion", "rider", "datagrip",
+                                 "dataspell", "rustrover", "aqua", "gateway", "fleet"]
+        guard ids.contains("rustup") || ids.contains("jetbrains") else { return }
+        for tool in try processes() where tool.uid == getuid() {
+            let name = (tool.path as NSString).lastPathComponent
+            let toolchain = ids.contains("rustup") && (tool.path.hasPrefix(home + "/.rustup/") || ["rustup", "rustc", "cargo", "rust-analyzer"].contains(name))
+            let editor = ids.contains("jetbrains") && ides.contains(name)
+            if toolchain || editor { throw CommandError("quit \(tool.path) (PID \(tool.pid)) before moving its files", exitCode: 75) }
+        }
+    }
+
     func requireStoppedVMs(_ ids: [String]) throws {
         let vms = Set(ids).intersection(["docker","orbstack","colima","android-avd"])
         guard !vms.isEmpty else { return }

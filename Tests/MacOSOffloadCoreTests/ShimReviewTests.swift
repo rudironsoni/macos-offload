@@ -531,8 +531,8 @@ private func reviewTemporaryDirectory() throws -> String {
 }
 
 private let standardTools = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle"]
-private let riskyTools = ["npm","pnpm","rustup","uv-python","mise","nvm","android-sdk","android-avd",
-                          "playwright","orbstack","ollama","huggingface","docker","colima","jetbrains"]
+private let riskyTools = ["npm","pnpm","uv-python","mise","nvm","android-sdk","android-avd",
+                          "playwright","orbstack","ollama","huggingface","docker","colima"]
 
 @Test func phaseEightCatalogueSelectsToolsWithoutMountingHomeFolders() throws {
     let common = try Components.select(.none)
@@ -574,7 +574,7 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
 }
 
 @Test func phaseEightPerCommandEnvironmentAndExit() throws {
-    let (tool,c) = try selectedTool(["go","uv","pip","mise","rustup","uv-python","android-sdk","android-avd"])
+    let (tool,c) = try selectedTool(["go","uv","pip","mise","uv-python","android-sdk","android-avd"])
     let opt = ["--root",c.root,"--home",c.home,"--"]
     let plan = try run(tool, ["tools","run","go,uv,pip"] + opt + ["/usr/bin/env"])
     #expect(plan.exitCode == 0)
@@ -585,8 +585,8 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     #expect(child.exitCode == 43)
     let refused = try run(tool, ["tools","run","pip,gradle"] + opt + ["/usr/bin/true"])
     #expect(refused.exitCode == 78)
-    let runtimes = try run(tool, ["tools","run","rustup,uv-python,mise"] + opt + ["/usr/bin/env"])
-    for value in ["MISE_AUTO_INSTALL=false","RUSTUP_AUTO_INSTALL=0","UV_PYTHON_DOWNLOADS=never"] {
+    let runtimes = try run(tool, ["tools","run","uv-python,mise"] + opt + ["/usr/bin/env"])
+    for value in ["MISE_AUTO_INSTALL=false","UV_PYTHON_DOWNLOADS=never"] {
         #expect(runtimes.stdout.contains(value))
     }
     let sdk = try run(tool, ["tools","run","android-sdk,android-avd"] + opt + ["/usr/bin/env"])
@@ -695,7 +695,7 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     let mapping = ["bun":"BUN_INSTALL_CACHE_DIR","cargo":"CARGO_HOME","gradle":"GRADLE_USER_HOME",
                    "nvm":"NVM_DIR","playwright":"PLAYWRIGHT_BROWSERS_PATH","ollama":"OLLAMA_MODELS",
                    "colima":"COLIMA_HOME","huggingface":"HF_HUB_CACHE","uv-python":"UV_PYTHON_INSTALL_DIR",
-                   "rustup":"RUSTUP_HOME","mise":"MISE_DATA_DIR"]
+                   "mise":"MISE_DATA_DIR"]
     let ids = mapping.keys.sorted()
     let (tool,c) = try selectedTool(ids + ["go"])
     let opt = ["--root",c.root,"--home",c.home,"--"]
@@ -732,17 +732,6 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     #expect(try run(tool, opt).stdout == "exec|arg with spaces")
 }
 
-@Test func phaseEightJetBrainsSystemPathsDoNotCollide() throws {
-    let (tool,c) = try selectedTool(["jetbrains"])
-    for name in ["idea","pycharm"] {
-        let path = c.home + "/" + name
-        try "#!/bin/sh\nprintf '%s' \"$1\"\n".write(toFile: path, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath: path)
-        let result = try run(tool, ["tools","run","jetbrains","--root",c.root,"--home",c.home,"--",path])
-        #expect(result.stdout == "-Didea.system.path=" + c.root + "/Tools/jetbrains/" + name)
-    }
-}
-
 @Test func phaseNineCompactRejectsUnselectedAndLinkedImages() throws {
     let (tool,c) = try selectedTool(["device-support"])
     let opt = ["mounts","compact","--root",c.root,"--home",c.home,"--dry-run"]
@@ -766,20 +755,25 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
 
 @Test func brewKeepsWorkingDuringAnUnfinishedOperationOrWithADamagedConfiguration() throws {
     let (tool,c) = try selectedTool(["homebrew","npm"])
-    func shim(_ id: String) throws -> Output {
-        try run(tool, ["tools","shim",id,"--home",c.home,"--root",c.root,"--","/bin/sh","-c","printf '%s' \"$HOMEBREW_CACHE\""],
-                environment: ["HOMEBREW_CACHE":"local"])
+    let bin = c.home + "/bin"
+    try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+    for name in ["brew","npm","npx"] {
+        try "#!/bin/sh\nprintf '%s' \"$HOMEBREW_CACHE\"\n".write(toFile: bin + "/" + name, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin + "/" + name)
     }
-    #expect(try shim("homebrew").stdout == c.root + "/Tools/homebrew")
+    let env = ["HOMEBREW_CACHE":"local", "PATH": c.shimDirectory + ":" + bin + ":/usr/bin:/bin"]
+    try #require(run(tool, ["mounts","install","--scope","user","--root",c.root,"--home",c.home], environment: env).exitCode == 0)
+    func start(_ name: String) throws -> Output { try run("/usr/bin/env", [name], environment: env) }
+    #expect(try start("brew").stdout == c.root + "/Tools/homebrew")
     try "{}".write(toFile: MountOperation.path(c), atomically: true, encoding: .utf8)
-    let busy = try shim("homebrew")
+    let busy = try start("brew")
     #expect(busy.exitCode == 0 && busy.stdout == "local")
     #expect(busy.stderr.contains("using normal cache"))
-    #expect(try shim("npm").exitCode == 75)
+    #expect(try start("npm").exitCode == 75)
     try FileManager.default.removeItem(atPath: MountOperation.path(c))
     try "broken".write(toFile: c.mountConfigurationPath, atomically: true, encoding: .utf8)
-    #expect(try shim("homebrew").stdout == "local")
-    #expect(try shim("npm").exitCode == 78)
+    #expect(try start("brew").stdout == "local")
+    #expect(try start("npm").exitCode == 78)
 }
 
 // MARK: - launchers for the other default tools
@@ -999,4 +993,33 @@ func relativePathsInCargoSettingsKeepTheirMeaning(settings: String) throws {
     }
     #expect(try cargo(in: c.root).contains("CARGO_HOME=\(c.home)/.cargo\n"))
     #expect(try cargo(in: c.home).contains("CARGO_HOME=\(c.root)/Tools/cargo\n"))
+}
+
+/// macOS removes these from every script. Programs that load their own libraries need them.
+@Test func aLauncherKeepsDYLDVariables() throws {
+    let (tool, c, env, _) = try launcherLab(programs: ["go"])
+    let program = c.home + "/bin/go"
+    let source = c.home + "/go.c"
+    try "#include <stdio.h>\n#include <stdlib.h>\nint main(){printf(\"%s|%s\",getenv(\"DYLD_LIBRARY_PATH\"),getenv(\"GOCACHE\"));}\n"
+        .write(toFile: source, atomically: true, encoding: .utf8)
+    try FileManager.default.removeItem(atPath: program)
+    try #require(run("/usr/bin/cc", ["-o", program, source]).exitCode == 0)
+    // env and sh are Apple programs, which lose the variable. Start the launcher itself.
+    let result = try run(c.shimDirectory + "/go", [], environment: env.merging(["DYLD_LIBRARY_PATH": "/mine"]) { $1 })
+    #expect(result.stdout == "/mine|\(c.root)/Tools/go/build", "\(result)")
+    _ = tool
+}
+
+/// brew may be what installs this tool again.
+@Test func programsStillRunWhenTheToolIsGone() throws {
+    let (tool, c, env, _) = try launcherLab()
+    let copy = c.home + "/tool/macos-offload"
+    try FileManager.default.createDirectory(atPath: c.home + "/tool", withIntermediateDirectories: true)
+    try FileManager.default.copyItem(atPath: tool, toPath: copy)
+    try #require(run(copy, ["mounts","repair","--scope","user","--root",c.root,"--home",c.home], environment: env).exitCode == 0)
+    #expect(try run("/usr/bin/env", ["brew", "x"], environment: env).stdout.contains("args=x\n"))
+    try FileManager.default.removeItem(atPath: copy)
+    for shell in ["/bin/sh", "/bin/zsh"] {
+        #expect(try run(shell, ["-c", "brew x"], environment: env).stdout.contains("args=x\n"), "\(shell)")
+    }
 }

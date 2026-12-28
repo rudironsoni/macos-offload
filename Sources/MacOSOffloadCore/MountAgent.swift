@@ -91,13 +91,16 @@ extension MountAgent {
         let timer = DispatchSource.makeTimerSource(
             queue: DispatchQueue(label: "io.github.rudironsoni.macos-offload.mount-flush", qos: .utility)
         )
-        timer.schedule(deadline: .now() + flushInterval, repeating: flushInterval, leeway: .seconds(1))
-        timer.setEventHandler { [flusher, actions] in
+        timer.schedule(deadline: .now() + flushInterval, leeway: .seconds(1))
+        timer.setEventHandler { [flusher, actions, flushInterval, weak timer] in
+            // Count from the end. After a slow flush the next one would start at once, and a
+            // repair or eject would never get the lock.
+            defer { timer?.schedule(deadline: .now() + flushInterval, leeway: .seconds(1)) }
             guard let window = context.awakeWindow() else { return }
             let failure: String?
             do {
                 failure = try PowerWindow.$current.withValue(window) {
-                    try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 0) {
+                    try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 0, shared: true) {
                         let current = effectiveRoot.value { actions.effectiveConfig(config) }
                         return try flusher.flush(config: current)
                             .compactMap { outcome in outcome.error.map { "\(outcome.path): \($0)" } }

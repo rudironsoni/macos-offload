@@ -75,33 +75,17 @@
         </div>
 
         <h2>Basic setup</h2>
-        <pre><code>export MACOS_OFFLOAD_ROOT="/Volumes/YourExternalVolume"
-
-macos-offload repair \
-  --root "$MACOS_OFFLOAD_ROOT" \
-  --home "$HOME" \
-  --scope user \
-  --migrate --install-shims \
-  --dry-run
-
-macos-offload repair \
-  --root "$MACOS_OFFLOAD_ROOT" \
-  --home "$HOME" \
-  --scope user \
-  --migrate --install-shims \
-  --load
-
-macos-offload doctor \
-  --root "$MACOS_OFFLOAD_ROOT" \
-  --require-shims \
-  --strict</code></pre>
+        <p>Connect an APFS SSD, quit Xcode and Simulator, and run one command. It finds the SSD, shows how much space each folder uses and asks before it changes anything.</p>
+        <pre><code>macos-offload setup --dry-run
+macos-offload setup
+macos-offload doctor</code></pre>
 
         <h2>Mount mode</h2>
         <p>
           Use <code>mounts</code> when you want the default Apple paths backed directly by APFS sparsebundles:
         </p>
-        <pre><code>macos-offload mounts install --migrate --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --load
-macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope all</code></pre>
+        <pre><code>macos-offload mounts install --migrate --load
+macos-offload mounts status</code></pre>
 
         <div class="warning">
           <strong>CoreSimulator system paths stay internal.</strong>

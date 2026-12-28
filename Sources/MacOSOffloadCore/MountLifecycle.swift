@@ -173,10 +173,13 @@ enum MountLifecycleFiles {
         )
     }
 
+    /// Whoever changes mounts needs the lock alone. A flush, and a tool that only checks that
+    /// everything is mounted, can share it: a flush takes minutes on a slow or busy disk.
     static func withLock<T>(
         config: StorageConfig,
         fileManager: FileManager,
-        timeoutSeconds: TimeInterval = 60,
+        timeoutSeconds: TimeInterval = 180,
+        shared: Bool = false,
         operation: () throws -> T
     ) throws -> T {
         try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
@@ -193,11 +196,11 @@ enum MountLifecycleFiles {
             close(descriptor)
         }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+        while flock(descriptor, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0 {
             try PowerWindow.check()
             guard errno == EWOULDBLOCK, Date() < deadline else {
                 throw CommandError(
-                    "timed out waiting for mount lifecycle lock: \(config.mountLockPath)",
+                    "another macos-offload operation is still running, or the disk is still writing (lock: \(config.mountLockPath))",
                     exitCode: 75
                 )
             }

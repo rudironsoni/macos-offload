@@ -33,51 +33,37 @@ brew install macos-offload
 - Runtime installer downloads and optional external simulator runtimes
 - optional `xcrun`, `simctl`, and `xcodebuild` shims that check the external disk before a command runs
 
-The storage root is your choice:
-
-```sh
-export MACOS_OFFLOAD_ROOT="/Volumes/YourExternalVolume"
-```
-
-`macos-offload` never guesses a machine-specific volume.
-
 ## Quick Start
 
-Install `macos-offload`, then set the external storage root:
+You need an external SSD formatted as APFS. Quit Xcode, Simulator and running builds, then run:
+
+```sh
+macos-offload setup
+```
+
+It finds the SSD and asks before it uses it. It shows how much space each folder uses now and what you can choose:
+
+- **Always moved:** simulators, Xcode build data, archives, device support files and previews. New downloads and caches of Homebrew, Cargo, uv, Go, pip, SwiftPM, Bun and Gradle also go to the SSD.
+- **You choose:** Rust toolchains, JetBrains caches and the npm cache. These tools stop working while the SSD is unplugged.
+- **You choose:** delete the old caches on your Mac. The tools download or build them again.
+- **You choose:** add a marked block to `~/.zshrc`, so that new terminals use the SSD.
+- **You do it yourself:** OrbStack and Docker Desktop move their own data. Setup shows how much they use and where that setting is.
+
+Every file is copied, compared and also kept as a backup on the SSD. A large simulator folder can take a long time. Preview everything with `macos-offload setup --dry-run`. Nothing is changed until you confirm.
+
+The tool remembers the SSD, so later commands need no path:
+
+```sh
+macos-offload mounts status   # is everything on the SSD?
+macos-offload doctor          # check the whole setup
+macos-offload eject           # before you unplug the SSD
+macos-offload mounts restore --unload   # move everything back and stop using the SSD
+```
+
+For scripts, name every choice: `macos-offload setup --root /Volumes/YourExternalVolume --yes --add rustup --clean-caches --shell`. Without `--add`, `--clean-caches` or `--shell`, `--yes` leaves that part out. Setup never picks an SSD without your answer. The other commands take the same `--root`, or read `MACOS_OFFLOAD_ROOT`. The examples below use it:
 
 ```sh
 export MACOS_OFFLOAD_ROOT="/Volumes/YourExternalVolume"
-```
-
-The examples below use `--migrate` to copy local files to empty images and retain a backup. Read [Existing local files](#existing-local-files) before choosing. Preview the user-level plan with the external disk connected.
-
-```sh
-macos-offload repair \
-  --root "$MACOS_OFFLOAD_ROOT" \
-  --home "$HOME" \
-  --scope user \
-  --migrate --install-shims \
-  --dry-run
-```
-
-Install the user LaunchAgent and shims:
-
-```sh
-macos-offload repair \
-  --root "$MACOS_OFFLOAD_ROOT" \
-  --home "$HOME" \
-  --scope user \
-  --migrate --install-shims \
-  --load
-```
-
-Check the result:
-
-```sh
-macos-offload doctor \
-  --root "$MACOS_OFFLOAD_ROOT" \
-  --require-shims \
-  --strict
 ```
 
 ## APFS Mount Mode
@@ -149,6 +135,8 @@ Each managed folder is a component. `macos-offload components` lists them, says 
 | `xcode-apps` (yolo) | `~/Library/Developer/Offload/Xcodes` |
 | `runtimes` (yolo) | `~/Library/Developer/CoreSimulator/Profiles/Runtimes` |
 | `runtime-image` (explicit yolo choice) | `~/Library/Developer/Offload/RuntimeImage` |
+| `rustup` (yolo) | `~/.rustup` |
+| `jetbrains` (yolo) | `~/Library/Caches/JetBrains` |
 
 A first `mounts install` selects the six standard mounts, the installer directory and the default tool stores. To start with fewer folders, use `--only devices,derived-data` or exclude folders with `--except archives`. The `yolo` profile also allows components that can break running tools when unplugged. An explicit `mounts install --profile yolo` adds any missing standard components, the Xcode image, the writable runtime image and YOLO tool stores. If you already chose the read-only runtime it keeps that variant. A plain repeat install keeps the saved selection. Existing local data still requires a migration choice.
 
@@ -156,7 +144,7 @@ The agent, status, flush, doctor and shims read the selection from `mounts.json`
 
 - **Add folders** with `mounts install --only previews` or select a profile with `mounts repair --profile default --except previews`. Both commands keep existing components. On an existing install, `--except` alone adds nothing.
 - **Remove folders** with `mounts uninstall --only archives`. To keep just the named components and remove the rest, use `mounts uninstall --except devices,archives`. The data stays in the images. Removal unlocks the empty folders on the Mac. Removing or restoring `xcode-apps` also restores the Xcodes settings managed by this tool, even if other components remain installed.
-- **Remove the whole user install** with `mounts uninstall --scope user --unload`. This removes the agent and saved selection after all the mounts detach. Specify the same root and home you installed with.
+- **Remove the whole user install** with `mounts uninstall --unload`. This removes the agent and saved selection after all the mounts detach. It also removes the block that setup added to `~/.zshrc`.
 
 If adding components fails, the tool tries to detach the additions and restore the original folders and previous selection. If a mount stays busy, close the tool using it. Follow the recovery instructions when a journal remains.
 
@@ -168,10 +156,10 @@ The default tools keep their usual command names. The tool installs launchers in
 
 Put `~/.local/bin` first on PATH. Except for `brew`, `npm` and `npx`, a launcher is only made for a program that is already installed. Run `mounts repair` after you install another one.
 
-Some programs do not go through a launcher, such as `pip` in a virtual environment, `python3 -m pip`, `./gradlew` and a `uv` that is installed in `~/.local/bin`. To cover them in your terminal, add this line to `~/.zshrc` with your own root:
+Some programs do not go through a launcher, such as `pip` in a virtual environment, `python3 -m pip`, `./gradlew` and a `uv` that is installed in `~/.local/bin`. To cover them in your terminal, let setup edit `~/.zshrc`, or add this line yourself:
 
 ```sh
-eval "$(macos-offload tools env --root "/Volumes/YourExternalVolume")"
+eval "$(macos-offload tools env)"
 ```
 
 It sets the storage of uv, Go, pip, Bun and Gradle for that shell. If the SSD is absent, it warns and sets nothing. If you unplug the SSD while the shell is open, run the line again or open a new shell.
@@ -179,22 +167,17 @@ It sets the storage of uv, Go, pip, Bun and Gradle for that shell. If the SSD is
 - Your own setting wins if you already set a variable such as `GOCACHE` or `CARGO_HOME`. This does not apply to Homebrew and npm.
 - Cargo keeps sign-ins, `config.toml` and installed programs in `~/.cargo`. Gradle keeps `gradle.properties` and its init scripts in `~/.gradle`. The SSD holds links to them.
 - If `~/.cargo/config.toml` contains relative paths, Cargo uses `~/.cargo` for projects outside your home, so that the paths keep their meaning.
-- macOS removes `DYLD_*` variables when a script starts, and a launcher is a script. To keep them, start the program by its full path.
 - `swift` uses the SSD for `build`, `test`, `run` and `package`. Everything else runs exactly as typed.
 - Applications such as Xcode and Android Studio do not use the launchers.
 
-**Free the old caches.** Existing caches stay on the Mac. You can delete them, because the tools download or build them again. Run these commands with `MACOS_OFFLOAD_SHIM_BYPASS=1` in front, in a shell without the `tools env` line:
+**Free the old caches.** Existing caches stay on the Mac until you delete them. The tools download or build them again. Setup offers this, and you can do it later:
 
-| Tool | Command |
-| --- | --- |
-| Homebrew | `brew cleanup --prune=all -s` |
-| Go | `go clean -cache -modcache` |
-| uv | `uv cache clean` |
-| pip | `pip cache purge` |
-| Bun | `bun pm cache rm` |
-| Cargo | `rm -rf ~/.cargo/registry ~/.cargo/git` |
-| Gradle | `rm -rf ~/.gradle/caches ~/.gradle/wrapper/dists` |
-| SwiftPM | `rm -rf ~/Library/Caches/org.swift.swiftpm` |
+```sh
+macos-offload tools clean --dry-run
+macos-offload tools clean
+```
+
+It only deletes the usual cache folders in your home, and only for tools whose storage on the SSD is in use. It leaves folders behind links, on other volumes or in a place you chose yourself.
 
 - Check `command -v brew`, `brew --cache` and `go env GOCACHE`. Absolute executable paths and applications with a separate PATH bypass the launchers. Homebrew settings files can override the cache location.
 - When their storage is unavailable, the launchers of default tools warn and use the normal folders on the Mac. This covers an absent SSD, an unfinished operation and a damaged configuration. The npm and npx launchers stop in all these cases, with exit code 69 when the SSD is absent. A running server started through npx may still need files in that cache. Stop it before ejecting.
@@ -212,11 +195,10 @@ New Homebrew, Go, pip, uv, SwiftPM and Bun cache folders use `ID.noindex` as a S
 | Default | `cargo`, `gradle` | Cargo home including its registry, Gradle user home |
 | Default | `swiftpm` | Shared SwiftPM cache for build, test, run and package commands |
 | YOLO | `npm`, `pnpm` | npm and npx cache, pnpm store |
-| YOLO | `rustup`, `uv-python`, `mise`, `nvm` | Toolchain homes, with automatic downloads disabled where supported |
+| YOLO | `uv-python`, `mise`, `nvm` | Toolchain homes, with automatic downloads disabled where supported |
 | YOLO | `android-sdk`, `android-avd`, `playwright` | SDK, virtual devices and browser binaries |
 | YOLO | `ollama`, `huggingface` | Models for the Ollama server and Hugging Face caches |
 | YOLO | `orbstack`, `docker`, `colima` | Product-owned virtual disks and Colima home |
-| YOLO | `jetbrains` | IDE system directory per executable name |
 
 ```sh
 macos-offload mounts install --profile yolo --only homebrew,npm,go,gradle,android-sdk,android-avd --dry-run
@@ -229,7 +211,7 @@ macos-offload tools export go "$HOME/RecoveredGoCaches" --dry-run
 
 Set `MACOS_OFFLOAD_ROOT` or pass `--root PATH` before the command separator. Apply a previewed install before using its stores. Close the affected tools before transferring data. `tools adopt` records an existing directory under the storage root by relative path. `tools import` copies into a fresh directory, verifies the copy and saves its location. Neither replaces a populated store. `tools export` copies to an unused path whose parent exists. The original stays in place. Export before removing a tool selection if you want a local copy. Restore and uninstall stop redirection and leave these directories on the SSD.
 
-Review whole tool homes before copying. Cargo and Gradle homes may contain credentials, settings and executable scripts. Use only a trusted disk. Keep the same pnpm store for a project, since changing it can cause pnpm to recreate dependencies. Run `tools run nvm -- nvm exec VERSION COMMAND` with an adopted nvm installation. Use `tools run ollama -- ollama serve` for the server. Pass the IDE executable directly for JetBrains and quit existing instances first.
+Review whole tool homes before copying. Cargo and Gradle homes may contain credentials, settings and executable scripts. Use only a trusted disk. Keep the same pnpm store for a project, since changing it can cause pnpm to recreate dependencies. Run `tools run nvm -- nvm exec VERSION COMMAND` with an adopted nvm installation. Use `tools run ollama -- ollama serve` for the server.
 
 Use the product's storage controls to relocate virtual disks. Stop the product before adopting its existing directory. Docker Desktop and OrbStack require their configured directory and a nonempty `Docker.raw` or `data.img.raw` there before a managed command starts. Colima uses `COLIMA_HOME`. Use the Android device manager to move AVDs with absolute paths. VM stores support adoption only. The eject command checks for running VM processes and asks you to stop them. Launching a GUI directly bypasses the command checks.
 
@@ -418,6 +400,7 @@ Both `sim recreate` and `sim reset` replace a simulator by exact name. Multiple 
 ## Command Groups
 
 ```text
+macos-offload setup
 macos-offload doctor
 macos-offload repair
 macos-offload init
@@ -425,6 +408,7 @@ macos-offload mount devices
 macos-offload unmount devices
 macos-offload install-shims
 macos-offload mounts install|repair|status|verify|uninstall|restore|recover|eject|compact|flush|reserve
+macos-offload tools run|env|clean|adopt|import|export
 macos-offload xcodes install-profile|uninstall-profile|doctor|env|install|adopt|run|runtime-download|runtime-import
 macos-offload sim runtimes|devices|recreate|reset|verify|open
 ```

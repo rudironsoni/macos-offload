@@ -1,8 +1,7 @@
 import Darwin
 import Foundation
 
-/// Resolve the next executable on every call so PATH-based version managers still work.
-/// A missing offload binary must not strand the package manager needed to reinstall it.
+/// The commands in `~/.local/bin` that start other tools with their storage on the disk.
 struct ToolLaunchers {
     let config: StorageConfig
     let ids: [String]
@@ -30,65 +29,27 @@ struct ToolLaunchers {
         }
     }
 
-    private func body(_ id: String, _ name: String, _ binary: String, root: String) -> String {
-        """
-        #!/bin/bash -p
-        \(ShimTemplates.toolMarker)\(binary)
-        # Plain names would replace exported variables. bash -p keeps all others, zsh does not.
-        # A version manager can start this launcher again in the same process, and so can a
-        # program such as cargo-lint. Only after five starts of one program within ten seconds
-        # is it a loop. Then go on to the next program on PATH and count again.
-        _offload_count=0 _offload_since= _offload_tried=
-        if [[ "${MACOS_OFFLOAD_LAUNCHED:-}" == "$$:\(name):"* ]]; then
-          _offload_tried="${MACOS_OFFLOAD_LAUNCHED#"$$:\(name):"}"
-          _offload_count="${_offload_tried%%:*}" _offload_tried="${_offload_tried#*:}"
-          _offload_since="${_offload_tried%%:*}" _offload_tried="${_offload_tried#*:}"
-          _offload_now="$(/bin/date +%s)"
-          if [[ "$_offload_count" != [1-5] || "$_offload_since" == *[!0-9]* ]] || (( _offload_now - ${_offload_since:-$_offload_now} > 10 )); then
-            _offload_count=0 _offload_since= _offload_tried=
-          fi
-          _offload_since="${_offload_since:-$_offload_now}"
-        fi
-        _offload_rest="$PATH:"
-        while [[ -n "$_offload_rest" ]]; do
-          _offload_program="${_offload_rest%%:*}/\(name)"
-          _offload_rest="${_offload_rest#*:}"
-          [[ "$_offload_program" == /* && -x "$_offload_program" && -f "$_offload_program" && ! "$_offload_program" -ef "$0" ]] || continue
-          if [[ ":$_offload_tried:" == *":$_offload_program:"* ]]; then
-            [[ "$_offload_tried" == *":$_offload_program" ]] && (( _offload_count < 5 )) || continue
-          else
-            _offload_count=0 _offload_since= _offload_tried="$_offload_tried:$_offload_program"
-          fi
-          export MACOS_OFFLOAD_LAUNCHED="$$:\(name):$(( _offload_count + 1 )):$_offload_since:$_offload_tried"
-          if [[ -x \(binary.shellQuoted) && -f \(config.mountConfigurationPath.shellQuoted) && "${MACOS_OFFLOAD_SHIM_BYPASS:-}" != 1 ]]; then
-            exec \(binary.shellQuoted) tools shim \(id) --home \(config.home.shellQuoted) --root \(root.shellQuoted) -- "$_offload_program" "$@"
-          fi
-          exec "$_offload_program" "$@"
-        done
-        echo 'macos-offload: \(name) not found after the launcher on PATH' >&2
-        exit 127
-        """
+    /// Every launcher is a link to this tool, which reads its own name. A script would lose the
+    /// `DYLD_*` variables. Without the tool the link leads nowhere, and shells go on to the next
+    /// program on PATH, so a missing tool never strands the package manager that installs it.
+    static func isLauncher(_ path: String) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: path)).map { ($0 as NSString).lastPathComponent } == "macos-offload"
     }
 
-    private func existing(_ id: String, _ name: String) throws -> String? {
+    private func existing(_ name: String) throws -> String? {
         let path = directory + "/" + name
         try StorageTransfer.checkPath(directory, below: config.home)
-        guard let node = try StorageTransfer.info(path) else { return nil }
-        guard node.st_mode & S_IFMT == S_IFREG, node.st_uid == getuid(), node.st_nlink == 1,
-              node.st_size < 65536, let text = try? String(contentsOfFile: path, encoding: .utf8),
-              let binary = ShimTemplates.toolPath(inShim: text),
-              // A launcher for another storage root is still ours.
-              let root = ShimTemplates.argument(in: text, after: " --home \(config.home.shellQuoted) --root ", before: " -- \"$_offload_program\""),
-              text == body(id, name, binary, root: root) else {
-            throw CommandError("preserving unrelated or edited launcher at \(path)", exitCode: 78)
+        guard try StorageTransfer.info(path) != nil else { return nil }
+        guard Self.isLauncher(path) else {
+            throw CommandError("preserving unrelated file at \(path)", exitCode: 78)
         }
-        return text
+        return try FileManager.default.destinationOfSymbolicLink(atPath: path)
     }
 
     func install(_ binary: String, dryRun: Bool, undo: inout [() throws -> Void]) throws -> [String] {
         guard !commands.isEmpty else { return [] }
-        guard !binary.contains("\n"), !config.home.contains("\n"), !config.root.contains("\n") else {
-            throw CommandError("invalid newline in launcher path", exitCode: 78)
+        guard binary.hasPrefix("/"), (binary as NSString).lastPathComponent == "macos-offload" else {
+            throw CommandError("launchers need the full path of macos-offload, not \(binary)", exitCode: 78)
         }
         var plan: [String] = []
         var skipped: Set<String> = []
@@ -106,35 +67,32 @@ struct ToolLaunchers {
                 skipped.insert(name)
                 continue
             }
-            do { pending.append((id, name, try existing(id, name))) } catch { try skip(id, name, error) }
+            do { pending.append((id, name, try existing(name))) } catch { try skip(id, name, error) }
         }
         for (id, name, old) in pending {
-            do { try write(id, name, old) } catch { try skip(id, name, error) }
+            do { try link(id, name, old) } catch { try skip(id, name, error) }
         }
-        func write(_ id: String, _ name: String, _ old: String?) throws {
+        func link(_ id: String, _ name: String, _ old: String?) throws {
             let path = directory + "/" + name
-            let text = body(id, name, binary, root: config.root)
             let use = "Use \(path) for \(id) storage"
-            if dryRun || old == text { plan.append(use); return }
+            if dryRun || old == binary { plan.append(use); return }
             try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
-            let stage = directory + "/.offload-" + UUID().uuidString
-            defer { unlink(stage) }
-            try Data(text.utf8).write(to: URL(fileURLWithPath: stage), options: .withoutOverwriting)
-            try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath: stage)
-            if let old {
-                guard try existing(id,name) == old, rename(stage,path) == 0 else {
-                    throw CommandError("cannot update launcher \(path)")
-                }
+            func replace(with target: String) throws {
+                let stage = directory + "/.offload-" + UUID().uuidString
+                defer { unlink(stage) }
+                try FileManager.default.createSymbolicLink(atPath: stage, withDestinationPath: target)
+                guard rename(stage, path) == 0 else { throw CommandError("cannot update launcher \(path)") }
+            }
+            if old == nil {
+                // Never replaces a file that appeared meanwhile.
+                try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: binary)
             } else {
-                try StorageTransfer.renameExclusive(stage, path)
+                try replace(with: binary)
             }
             plan.append(use)
             undo.append {
-                guard try existing(id,name) == text else { return }
-                if let old {
-                    try old.write(toFile: path, atomically: true, encoding: .utf8)
-                    try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath: path)
-                } else { try FileManager.default.removeItem(atPath: path) }
+                guard try existing(name) == binary else { return }
+                if let old { try replace(with: old) } else { try FileManager.default.removeItem(atPath: path) }
             }
         }
         if !absent.isEmpty {
@@ -151,12 +109,97 @@ struct ToolLaunchers {
 
     func remove() -> [String] {
         var warnings: [String] = []
-        for (id,name) in commands {
+        for (_, name) in commands {
             do {
-                guard try existing(id,name) != nil else { continue }
+                guard try existing(name) != nil else { continue }
                 try FileManager.default.removeItem(atPath: directory + "/" + name)
             } catch { warnings.append("Kept \(directory)/\(name): \(error)") }
         }
         return warnings
+    }
+}
+
+/// This tool, started under the name of another one.
+public struct LauncherCall {
+    let id: String
+    let name: String
+    let path: String
+
+    /// Nil when this process was started as macos-offload.
+    public init?() {
+        var size = UInt32(PATH_MAX)
+        var buffer = [CChar](repeating: 0, count: Int(size))
+        guard _NSGetExecutablePath(&buffer, &size) == 0 else { return nil }
+        // The path as it was started, with links in it. The first argument can be anything.
+        self.init(path: URL(fileURLWithPath: buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }).standardizedFileURL.path)
+    }
+
+    init?(path: String) {
+        let name = (path as NSString).lastPathComponent
+        guard let id = ToolLaunchers.commands.first(where: { $0.1 == name })?.0 else { return nil }
+        (self.id, self.name, self.path) = (id, name, path)
+    }
+
+    private var home: String {
+        let ending = "/.local/bin/" + name
+        return path.hasSuffix(ending) ? String(path.dropLast(ending.count)) : NSHomeDirectory()
+    }
+
+    /// Resolved on every call, so that version managers on PATH still work.
+    public func run(_ arguments: [String]) throws -> Never {
+        let environment = ProcessInfo.processInfo.environment
+        guard let (program, guardValue) = Self.next(name, environment: environment, isLauncher: Self.isThisTool) else {
+            throw CommandError("macos-offload: \(name) not found after the launcher on PATH", exitCode: 127)
+        }
+        setenv(Self.variable, guardValue, 1)
+        guard environment[WrapperRunner.bypassVariable] != "1" else {
+            try WrapperRunner().exec(program, arguments: arguments, environment: [Self.variable: guardValue])
+        }
+        let place = StorageConfig(root: "/", home: home)
+        let saved = Result { try MountLifecycleFiles.loadConfiguration(config: place, fileManager: .default) }
+        if case .success(nil) = saved {
+            try WrapperRunner().exec(program, arguments: arguments, environment: [Self.variable: guardValue])
+        }
+        let config = (try? saved.get()).flatMap { $0 }.map { place.replacingRoot($0.rootPath) } ?? place
+        try MountActions().runTools([id], command: [program] + arguments, config: config, shim: true)
+    }
+
+    private static let variable = "MACOS_OFFLOAD_LAUNCHED"
+
+    private static func isThisTool(_ path: String) -> Bool {
+        func file(_ path: String) -> stat? { var node = stat(); return stat(path, &node) == 0 ? node : nil }
+        guard let mine = Bundle.main.executablePath.flatMap(file), let other = file(path) else { return false }
+        return mine.st_dev == other.st_dev && mine.st_ino == other.st_ino || ToolLaunchers.isLauncher(path)
+    }
+
+    /// The next program of this name on PATH, and what the next launcher must know about it.
+    ///
+    /// A version manager can start this launcher again in the same process, and so can a program
+    /// such as cargo-lint. Only after five starts of one program within ten seconds is it a loop.
+    /// Then go on to the next program on PATH and count again.
+    static func next(_ name: String, environment: [String: String], pid: Int32 = getpid(),
+                     now: Int = Int(Date().timeIntervalSince1970), isLauncher: (String) -> Bool) -> (program: String, value: String)? {
+        let owner = "\(pid):\(name):"
+        var count = 0, since = now
+        var tried: [String] = []
+        if let value = environment[variable], value.hasPrefix(owner) {
+            let parts = value.dropFirst(owner.count).split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            if parts.count > 2, let starts = Int(parts[0]), let first = Int(parts[1]), 1...5 ~= starts, 0...10 ~= now - first {
+                (count, since, tried) = (starts, first, Array(parts.dropFirst(2)))
+            }
+        }
+        for folder in (environment["PATH"] ?? "").components(separatedBy: ":") where folder.hasPrefix("/") {
+            let program = folder + "/" + name
+            var node = stat()
+            guard stat(program, &node) == 0, node.st_mode & S_IFMT == S_IFREG, access(program, X_OK) == 0, !isLauncher(program) else { continue }
+            if tried.contains(program) {
+                guard tried.last == program, count < 5 else { continue }
+            } else {
+                (count, since) = (0, now)
+                tried.append(program)
+            }
+            return (program, owner + "\(count + 1):\(since):" + tried.joined(separator: ":"))
+        }
+        return nil
     }
 }

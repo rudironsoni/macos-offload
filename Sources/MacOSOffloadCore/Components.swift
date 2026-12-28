@@ -185,6 +185,19 @@ public enum Components {
                 volumeName: "XcodeTestDevices", defaultSize: "200g", requiredOwner: "user", requiredMode: "0755"
             )]
         },
+        Component(id: "rustup", title: "Rust toolchains", tier: .yolo,
+                  whenUnplugged: "rustc and cargo from rustup stop until the SSD returns") { config in
+            [ManagedMount(id: "rustup", scope: .user, imagePath: config.root + "/Tools/Rustup.sparsebundle",
+                mountPoint: config.home + "/.rustup", volumeName: "OffloadRustup", defaultSize: "100g",
+                requiredOwner: "user", requiredMode: "0755")]
+        },
+        // An IDE that starts from the Dock has no launcher, so its folder has to be there itself.
+        Component(id: "jetbrains", title: "JetBrains IDE caches and indexes", tier: .yolo,
+                  whenUnplugged: "a running JetBrains IDE can crash, and none starts until the SSD returns") { config in
+            [ManagedMount(id: "jetbrains", scope: .user, imagePath: config.root + "/Tools/JetBrains.sparsebundle",
+                mountPoint: config.home + "/Library/Caches/JetBrains", volumeName: "OffloadJetBrains", defaultSize: "200g",
+                requiredOwner: "user", requiredMode: "0755")]
+        },
         Component(id: "runtime-installers", title: "Runtime installer downloads", tier: .standard,
                    whenUnplugged: "downloads wait for the SSD, installed runtimes stay available") { _ in [] }
     ] + ToolStorage.all.map(\.component)

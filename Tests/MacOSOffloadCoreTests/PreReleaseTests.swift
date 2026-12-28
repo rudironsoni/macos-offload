@@ -152,7 +152,7 @@ func preReleaseFormatRequiresExclusiveVerifiedAttachment(_ scenario: String) thr
     let original = "#!/bin/sh\necho mine\n"
     try original.write(toFile: c.xcodebuildShim, atomically: true, encoding: .utf8)
     #expect(throws: CommandError.self) {
-        try actions.installShims(config: c, toolPath: "/tmp/offload", dryRun: false)
+        try actions.installShims(config: c, toolPath: "/tmp/macos-offload", dryRun: false)
     }
     #expect(!fm.fileExists(atPath: c.xcrunShim))
     #expect(try String(contentsOfFile: c.xcodebuildShim, encoding: .utf8) == original)
@@ -241,7 +241,7 @@ func preReleaseFormatRequiresExclusiveVerifiedAttachment(_ scenario: String) thr
     #expect(throws: CommandError.self) { try actions.recover(config: c, dryRun: false) }
     #expect(throws: CommandError.self) {
         try StorageActions(runner: EngineRunner()).installLaunchd(
-            config: c, toolPath: "/tmp/offload", scope: .user, load: false, dryRun: false)
+            config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false)
     }
     #expect(try StorageTransfer.entries(outside).isEmpty)
     #expect(fm.fileExists(atPath: MountOperation.path(c)))

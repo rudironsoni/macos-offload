@@ -157,6 +157,12 @@ public enum ActionLogFormatter {
         if normalized.contains("UserData/Previews") || normalized.contains("Previews.sparsebundle") {
             return "SwiftUI preview data"
         }
+        if normalized.hasSuffix("/.rustup") || normalized.contains("Rustup.sparsebundle") {
+            return "Rust toolchains"
+        }
+        if normalized.contains("Caches/JetBrains") || normalized.contains("JetBrains.sparsebundle") {
+            return "JetBrains IDE caches and indexes"
+        }
         if normalized.contains("XCTestDevices") {
             return "Simulator devices made by test runs"
         }
