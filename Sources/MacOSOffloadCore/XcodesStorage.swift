@@ -315,6 +315,7 @@ extension XcodesCompatibilityActions {
         if hasWrappers { steps.append("macos-offload install-shims\(place)") }
         return "a runtime image is already at \(dest). To replace it, run these one after the other:\n"
             + steps.map { "  " + $0 }.joined(separator: "\n")
+            + (whole ? "\nThe first one also removes the macos-offload lines from your .zshrc. If you have them, copy them first and put them back at the end." : "")
     }
 
     public func run(_ app: String, command: [String], config given: StorageConfig) throws {

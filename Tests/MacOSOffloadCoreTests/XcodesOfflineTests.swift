@@ -351,7 +351,9 @@ func theStepsForAnotherRuntimeImageWorkInOrder(_ ids: [String], _ load: Bool) th
     try "new".write(toFile: source, atomically: true, encoding: .utf8)
     let tool = XcodesCompatibilityActions(runner: world.runner)
 
-    var list = steps(#expect(throws: CommandError.self) { try tool.importRuntime(source, config: c, dryRun: false) }?.message)
+    let message = #expect(throws: CommandError.self) { try tool.importRuntime(source, config: c, dryRun: false) }?.message
+    #expect(message?.contains(".zshrc") == (ids.count == 1))
+    var list = steps(message)
     let wrappers = list.last?.contains("install-shims") == true ? list.removeLast() : nil
     #expect((wrappers != nil) == (ids.count == 1))
     try #require(list.count > 2)
