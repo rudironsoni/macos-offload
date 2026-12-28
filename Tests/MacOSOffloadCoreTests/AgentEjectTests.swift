@@ -190,6 +190,47 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         #expect(desk.attachments.value == 0, "macOS still ejects")
     }
 
+    /// The command ejects next to the agent, is refused, and mounts everything again.
+    private func afterAFailedCommand(_ desk: Desk) throws -> [ManagedMount] {
+        let mounts = try ManagedMounts.installed(config: desk.world.config)
+        let command = try OtherHolder(desk.world.config)
+        desk.world.detachAll()
+        #expect(desk.ask().text == nil)
+        mounts.forEach(desk.world.state.attach)
+        command.release()
+        desk.syncer.forget()
+        return mounts
+    }
+
+    @Test func aPlainEjectWorksRightAfterAFailedCommand() throws {
+        let desk = try Desk()
+        let mounts = try afterAFailedCommand(desk)
+        #expect(desk.ask().text == nil)
+        #expect(desk.world.attached.isEmpty)
+        #expect(Set(desk.syncer.paths).isSuperset(of: mounts.map(\.mountPoint)))
+        #expect(desk.attachments.value == 0)
+    }
+
+    /// Each image that comes back is an event.
+    @Test func theFlushGoesOnRightAfterAFailedCommand() throws {
+        let desk = try Desk()
+        let mounts = try afterAFailedCommand(desk)
+        #expect(desk.context.awakeWindow() == nil)
+        desk.context.trigger()
+        waitFor("the flush may run", 5) { desk.context.awakeWindow() != nil }
+        #expect(desk.world.attached == mounts.map(\.id))
+        #expect(desk.alerts.isEmpty)
+    }
+
+    /// An agent or a command that ended in the middle leaves images that are attached and not mounted.
+    @Test func anImageWithoutAMountIsClosedToo() throws {
+        let desk = try Desk()
+        let mounts = try ManagedMounts.installed(config: desk.world.config)
+        mounts.forEach(desk.world.state.keepOnlyTheImage)
+        #expect(desk.ask().text == nil)
+        #expect(try desk.world.state.attachments().isEmpty)
+    }
+
     @Test func aShortCheckOfAnotherProcessRefusesNothing() throws {
         let desk = try Desk()
         let tool = try OtherHolder(desk.world.config, shared: true)

@@ -89,6 +89,7 @@ extension MountAgentContext {
     func mayUnmount(device: String) -> String? {
         let answer = EjectAnswer()
         guard let job = job(for: DiskFamily.name(device), answer: answer) else { return nil }
+        endFailedHold()
         let first: [AgentState.Action] = eventLock.withLock {
             ejectAnswer = answer
             // A second request during `finishing` waits for the same work.
@@ -299,6 +300,18 @@ extension MountAgentContext {
         }) else { return }
         // The event of the loss can still be on its way.
         if hooks.volume(job.mountPoint)?.device == job.device { send(.holdEnded(hold)) } else { send(.pathLost(device: job.device)) }
+    }
+
+    /// Without the lock we agreed for the eject of another process. When that one gives up it mounts
+    /// everything again: the images need their flush, and the next eject has to close them.
+    func endFailedHold() {
+        let current = eventLock.withLock { () -> (hold: Int, job: EjectJob)? in
+            guard heldLock == nil, case .handedOver(_, let hold) = state.eject, let ejectJob else { return nil }
+            return (hold, ejectJob)
+        }
+        guard let current, let installed = try? ManagedMounts.installed(config: current.job.config),
+              let returned = try? attached(installed), !returned.isEmpty else { return }
+        send(.imagesReturned(current.hold))
     }
 
     /// Nobody asks macOS any more, so the agent does. Our own approval says yes at once.

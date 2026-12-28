@@ -292,7 +292,12 @@ final class MountAgentContext: @unchecked Sendable {
         }
     }
 
-    func trigger() { send(.diskChanged) }
+    func trigger() {
+        send(.diskChanged)
+        // An image that is attached is an event too.
+        guard eventLock.withLock({ heldLock == nil && state.eject != .none && !state.isStopping }) else { return }
+        queue.async { [self] in endFailedHold() }
+    }
 
     func mountSoon() {
         guard let window = awakeWindow(), eventLock.withLock({

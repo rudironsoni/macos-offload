@@ -61,6 +61,18 @@ private extension AgentState {
     #expect(state.next(.closed) == [.approve, .startHold(1)], "macOS ejects it, so the agent does not")
 }
 
+/// The command that ejected the SSD gave up and mounted everything again.
+@Test func imagesThatCameBackEndTheHold() {
+    var state = AgentState(after: [.requested(device: ssd), .closed])
+    #expect(state.next(.imagesReturned(1)) == [.freeLock, .mount])
+    #expect(state.mayMount)
+    #expect(state.next(.imagesReturned(1)) == [])
+    #expect(state.next(.requested(device: ssd)) == [.cancelMounts, .release])
+    #expect(state.next(.imagesReturned(1)) == [], "a release that runs is not touched")
+    #expect(state.next(.closed) == [.approve, .startHold(2)])
+    #expect(state.next(.imagesReturned(1)) == [], "a newer hold")
+}
+
 @Test func onlyTheHeldDiskEndsTheHold() {
     var state = AgentState(after: [.requested(device: ssd), .closed])
     #expect(state.next(.pathLost(device: "disk7s1")) == [])
@@ -117,7 +129,7 @@ private extension AgentState {
 /// Every order of up to six events.
 @Test func everyOrderOfEventsKeepsTheRules() {
     let events: [AgentState.Event] = [.willSleep, .hasPoweredOn, .requested(device: ssd), .closed, .blocked,
-                                      .outOfTime, .pathLost(device: ssd), .holdEnded(1), .holdEnded(2), .stop, .diskChanged]
+                                      .outOfTime, .pathLost(device: ssd), .holdEnded(1), .holdEnded(2), .imagesReturned(1), .stop, .diskChanged]
     var orders = 0
     var problems: [String] = []
 

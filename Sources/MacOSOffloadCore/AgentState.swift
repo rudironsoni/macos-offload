@@ -23,6 +23,8 @@ struct AgentState: Equatable, Sendable {
         case pathLost(device: String)
         /// The SSD is still there: nobody ejected it in time, or our own eject was refused.
         case holdEnded(Int)
+        /// Images of ours are attached again although we agreed, so this eject has failed.
+        case imagesReturned(Int)
     }
 
     enum Action: Equatable, Sendable {
@@ -81,6 +83,9 @@ struct AgentState: Equatable, Sendable {
         case .holdEnded(let ended):
             guard case .handedOver(_, ended) = eject else { return [] }
             return free() + report() + mount()
+        case .imagesReturned(let returned):
+            guard case .handedOver(_, returned) = eject else { return [] }
+            return free() + mount()
         case .stop:
             return stop()
         }
