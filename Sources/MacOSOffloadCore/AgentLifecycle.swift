@@ -17,6 +17,8 @@ final class AgentLifecycle {
     private var wasReady: Bool
     private var lost: String?
     private var refusal: String?
+    private var stuck: String?
+    private let cutOff = CutOffMounts()
     /// This agent had the lock and found the journal of an operation that ended halfway.
     private var interrupted = false
     /// After a start or a wake the disk can still be on its way.
@@ -28,6 +30,8 @@ final class AgentLifecycle {
     init(config: StorageConfig, actions: MountActions, flusher: MountFlusher, grace: TimeInterval = 60,
          lockTimeout: TimeInterval = 180) {
         self.config = config
+        var actions = actions
+        actions.onForcedRelease = { [cutOff] in cutOff.add($0) }
         self.actions = actions
         self.flusher = flusher
         self.grace = grace
@@ -51,6 +55,8 @@ final class AgentLifecycle {
         do {
             try reconcileMounts()
             refusal = nil
+            stuck = nil
+            if let loss = takeLoss() { _ = notify(loss, title: "SSD was disconnected") }
             announceUpdate()
         } catch {
             announceRefusal(error)
@@ -156,7 +162,29 @@ final class AgentLifecycle {
             wasReady = false
             lost = check.label.contains("locked") ? check.label : actions.disconnectedMessage(config: config, saved: saved)
         }
+        if let loss = takeLoss() { lost = [lost, loss].compactMap { $0 }.joined(separator: " ") }
         deliverDisconnect()
+    }
+
+    /// A forced release cuts off what the last flush did not save.
+    private func takeLoss() -> String? {
+        let folders = cutOff.take()
+        guard !folders.isEmpty else { return nil }
+        let ids = ManagedMounts.catalogue(config: config).filter { mount in folders.contains { PathMatching.same($0, mount.mountPoint) } }
+        logger.error("cut off dead mounts: \(folders.joined(separator: ", "), privacy: .public)")
+        return "The last changes in \(ids.map(\.id).joined(separator: ", ")) may be lost. Next time eject the SSD first."
+    }
+
+    /// The disk is there, and trying again for a minute did not help.
+    func announceStuck(_ error: Error) {
+        guard (error as? CommandError)?.exitCode != 78, !interrupted else { return }
+        let failures = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.failures ?? [:]
+        let parts = failures.isEmpty ? "its folders" : failures.keys.sorted().joined(separator: ", ")
+        let reason = actions.describe(error).split(separator: "\n").first.map(String.init) ?? ""
+        let message = "The SSD is connected, but \(parts) cannot be mounted. \(reason)\nRun macos-offload mounts status "
+            + "--root \(config.root.shellQuoted) --home \(config.home.shellQuoted)"
+        guard stuck != parts, notify(message) else { return }
+        stuck = parts
     }
 
     private func deliverDisconnect() {
@@ -416,4 +444,17 @@ final class AgentLifecycle {
 
 extension ManagedMount {
     var isDeviceSet: Bool { id == "devices" || id == "test-devices" }
+}
+
+private final class CutOffMounts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var folders: [String] = []
+
+    func add(_ attachment: DiskImageAttachment) { lock.withLock { folders += attachment.mountPoints } }
+    func take() -> [String] {
+        lock.withLock {
+            defer { folders = [] }
+            return folders
+        }
+    }
 }

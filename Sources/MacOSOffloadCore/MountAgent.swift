@@ -369,6 +369,7 @@ final class MountAgentContext: @unchecked Sendable {
             guard retryIndex < retryDelays.count || diskIsPresent() else { return }
             let delay = retryDelays[min(retryIndex, retryDelays.count - 1)]
             retryIndex += 1
+            if retryIndex == retryDelays.count, diskIsPresent() { lifecycle.announceStuck(error) }
             let workItem = DispatchWorkItem { [weak self] in
                 guard let self, window.valid() else { return }
                 self.retryWorkItem = nil

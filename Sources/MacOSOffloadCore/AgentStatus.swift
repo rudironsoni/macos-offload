@@ -229,12 +229,14 @@ extension MountActions {
     private func agentChecks(_ config: StorageConfig) -> [DoctorCheck] {
         let running = "Mount agent is running"
         let stopped = "Mount agent is not running"
+        // Finder's eject is answered by the agent.
+        let eject = ". Until then eject the SSD with macos-offload eject, not with Finder"
         do {
             guard let output = try agentPrint(config: config) else {
-                if agentIsTurnedOff(config) { return [DoctorCheck(.fail, "Mount agent is turned off", detail: Self.turnedOff)] }
+                if agentIsTurnedOff(config) { return [DoctorCheck(.fail, "Mount agent is turned off", detail: Self.turnedOff + eject)] }
                 guard fileManager.fileExists(atPath: config.mountUserLaunchAgentPath) else { return [] }
                 // An install without --load leaves the agent off until the next login.
-                return [DoctorCheck(.warn, running, detail: "no, it starts at the next login. To start it now, run macos-offload mounts repair --load")]
+                return [DoctorCheck(.warn, running, detail: "no, it starts at the next login. To start it now, run macos-offload mounts repair --load" + eject)]
             }
             guard output.contains("\tpid = ") || output.contains("\n\tstate = running") else {
                 let log = "\(config.home)/Library/Logs/macos-offload-mounts-user.err"
@@ -246,10 +248,11 @@ extension MountActions {
             }
             let checks = [DoctorCheck(.pass, running)]
             let own = Version.current.version
+            // 0.3.3 and older wrote no record.
             let other = AgentRecord.version(config)
             guard other != own else { return checks }
             return checks + [DoctorCheck(.warn, "Mount agent is another version",
-                detail: "it runs \(other ?? "an older version"), this tool is \(own). Run macos-offload mounts repair --load")]
+                detail: "it runs \(other ?? "an older version"), this tool is \(own). Run macos-offload mounts repair --load" + (other == nil ? eject : ""))]
         } catch {
             return [DoctorCheck(.warn, running, detail: describe(error))]
         }

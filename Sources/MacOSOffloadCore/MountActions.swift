@@ -56,6 +56,8 @@ public struct MountActions {
     var environment = ProcessInfo.processInfo.environment
     /// Seconds to try again when macOS does not let go of an image or of the SSD.
     var ejectPatience: TimeInterval = 10
+    /// Called for each mount that was cut off by force because its disk is gone.
+    var onForcedRelease: (@Sendable (DiskImageAttachment) -> Void)?
     /// Called before each long copy.
     public var onStep: (@Sendable (String) -> Void)?
 
@@ -1675,6 +1677,7 @@ public struct MountActions {
                 }
             }
         }
+        if force, !dryRun { onForcedRelease?(attachment) }
         return [releaser.plan(attachment, device: device, at: nil, force: force)]
     }
 
