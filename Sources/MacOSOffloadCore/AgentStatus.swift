@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SQLite3
 
 /// The version of the agent that runs. `brew upgrade` replaces the file, not the process.
 struct AgentRecord: Codable {
@@ -126,10 +127,7 @@ extension MountActions {
         let xcode = ["xcode-apps", "runtimes", "runtime-image"]
         let installed = (try? Components.installedIDs(saved: saved)) ?? []
         // Their own settings decide. This tool does not move their data.
-        let vms = ["docker", "orbstack"].filter { id in
-            guard let data = VMData.location(id, home: config.home) else { return false }
-            return PathMatching.same(data, saved.rootPath) || PathMatching.isDescendant(data, of: VMData.volume(saved.rootPath))
-        }
+        let vms = ["docker", "orbstack"].filter { VMData.isOnDisk($0, home: config.home, root: saved.rootPath) }
         let tools = Components.all.filter { component in
             let id = component.id
             return vms.contains(id) || (installed.contains(id) && component.tier == .yolo && !xcode.contains(id))
@@ -172,6 +170,33 @@ extension MountActions {
         }
         if DoctorRecord.isOutdated(config) {
             checks.append(DoctorCheck(.warn, Self.macOSUpdated, detail: "run macos-offload doctor"))
+        }
+        return checks + productChecks(saved, config: given)
+    }
+
+    /// Products whose version or own settings can keep them from using the SSD safely.
+    private func productChecks(_ saved: MountConfiguration, config: StorageConfig) -> [DoctorCheck] {
+        var checks: [DoctorCheck] = []
+        let home = config.home
+        let usesOrbStack = saved.components?.contains("orbstack") == true && VMData.hasOrbStack(home: home)
+        if usesOrbStack || VMData.isOnDisk("orbstack", home: home, root: saved.rootPath),
+           let problem = VMData.orbStackProblem(home: home) {
+            checks.append(DoctorCheck(.warn, problem.label, detail: problem.detail))
+        }
+        guard saved.components?.contains("ollama") == true,
+              let folder = Components.mounts(ids: ["ollama"], config: config).first?.mountPoint else { return checks }
+        func isOther(_ path: String) -> Bool {
+            Components.otherFolder("ollama", than: folder, home: home, environment: ["OLLAMA_MODELS": path]) != nil
+        }
+        // The variables of this user say nothing about another home.
+        let isHome = environment["HOME"].map { PathMatching.same($0, home) } == true
+        if isHome, let path = environment["OLLAMA_MODELS"], isOther(path) {
+            checks.append(DoctorCheck(.warn, "Ollama is set to another folder", detail: "OLLAMA_MODELS is set to \(path), "
+                + "but the SSD is used at \(folder). To use it, remove that setting and restart Ollama"))
+        }
+        if let path = OllamaApp.models(home: home), isOther(path) {
+            checks.append(DoctorCheck(.warn, "The Ollama app is set to another folder", detail: "It uses \(path), "
+                + "but the SSD is used at \(folder). To use it, choose \(folder) as the model location in the settings of the Ollama app"))
         }
         return checks
     }
@@ -268,22 +293,75 @@ extension MountActions {
 
 /// Where Docker Desktop and OrbStack keep their disk, from their own settings.
 enum VMData {
+    static func settings(_ id: String, home: String) -> String {
+        home + (id == "docker" ? "/Library/Group Containers/group.com.docker/settings-store.json" : "/.orbstack/vmconfig.json")
+    }
+
     static func location(_ id: String, home: String) -> String? {
-        let docker = id == "docker"
-        let file = home + (docker ? "/Library/Group Containers/group.com.docker/settings-store.json" : "/.orbstack/vmconfig.json")
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)),
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: settings(id, home: home))),
               let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
         // Docker has written its keys in both spellings.
-        let keys = docker ? ["diskimagelocation", "datafolder"] : ["data_dir"]
+        let keys = id == "docker" ? ["diskimagelocation", "datafolder"] : ["data_dir"]
         for key in keys {
             if let value = settings.first(where: { $0.key.lowercased() == key })?.value as? String, value.hasPrefix("/") { return value }
         }
         return nil
     }
 
+    static func isOnDisk(_ id: String, home: String, root: String) -> Bool {
+        guard let data = location(id, home: home) else { return false }
+        return PathMatching.same(data, root) || PathMatching.isDescendant(data, of: volume(root))
+    }
+
+    /// `--profile yolo` selects OrbStack on every Mac, also where nobody uses it.
+    static func hasOrbStack(home: String) -> Bool {
+        (orbStackApps(home: home) + [settings("orbstack", home: home)]).contains { access($0, F_OK) == 0 }
+    }
+
+    private static func orbStackApps(home: String) -> [String] { [home, ""].map { $0 + "/Applications/OrbStack.app" } }
+
+    /// Why this OrbStack must not keep its data on a disk that can be unplugged. The release notes
+    /// of 2.2.4 say: "Fixed disconnected data drives being replaced with an empty disk".
+    static func orbStackProblem(home: String) -> (label: String, detail: String)? {
+        let danger = "can replace a disconnected data drive with an empty disk"
+        let app = orbStackApps(home: home).first { access($0, F_OK) == 0 }
+        let file: String = (app ?? "") + "/Contents/Info.plist"
+        let data: Data = (try? Data(contentsOf: URL(fileURLWithPath: file))) ?? Data()
+        let info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
+        guard let version = info?["CFBundleShortVersionString"] as? String, version.first?.isNumber == true else {
+            return ("The version of OrbStack is unknown", "Versions before 2.2.4 \(danger). "
+                + "Check in OrbStack that you have 2.2.4 or later before you keep its data on the SSD")
+        }
+        guard version.compare("2.2.4", options: .numeric) == .orderedAscending else { return nil }
+        return ("OrbStack is too old for the SSD", "OrbStack \(version) \(danger). "
+            + "Update it to 2.2.4 or later before you keep its data on the SSD")
+    }
+
     /// The volume of a saved root, also while it is away.
     static func volume(_ root: String) -> String {
         let parts = root.split(separator: "/")
         return parts.count > 2 && parts[0] == "Volumes" ? "/Volumes/" + parts[1] : root
+    }
+}
+
+/// The app of Ollama keeps its settings in a database, and starts its server with them. When the
+/// folder there is missing, the server uses the usual folder without a word.
+enum OllamaApp {
+    /// The model folder that the user chose. Nil without one, or when nobody can tell.
+    static func models(home: String) -> String? {
+        let file = home + "/Library/Application Support/Ollama/db.sqlite"
+        guard access(file, R_OK) == 0, let path = file.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+        // While the app runs, its last changes are in the log. Otherwise a reader would make the log.
+        let isOpen = ["-wal", "-shm"].allSatisfy { access(file + $0, F_OK) == 0 }
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        let options = isOpen ? "?mode=ro" : "?mode=ro&immutable=1"
+        guard sqlite3_open_v2("file:" + path + options, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else { return nil }
+        var query: OpaquePointer?
+        defer { sqlite3_finalize(query) }
+        guard sqlite3_prepare_v2(database, "SELECT models FROM settings LIMIT 1", -1, &query, nil) == SQLITE_OK,
+              sqlite3_step(query) == SQLITE_ROW, let text = sqlite3_column_text(query, 0) else { return nil }
+        let folder = String(cString: text)
+        return folder.isEmpty ? nil : folder
     }
 }
