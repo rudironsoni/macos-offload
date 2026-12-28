@@ -6,8 +6,9 @@ import Foundation
 struct DiskEjector: Sendable {
     var timeout: TimeInterval = 30
 
-    /// Why macOS refused, or nil. `device` is the volume. Everything on its physical disk leaves.
-    func eject(_ device: String) -> String? {
+    /// Why macOS refused, or nil. `volume` is "disk7s1" or "/dev/disk7s1". Everything on its physical disk leaves.
+    func eject(_ volume: String) -> String? {
+        let device = DiskFamily.name(volume)
         guard !DiskApproval.isCurrentQueue else { return "a disk cannot be ejected on the approval queue" }
         let chain = DiskFamily.chain(device)
         guard chain.count > 1, let physical = chain.last, let table = try? SystemMountState().mounts(),

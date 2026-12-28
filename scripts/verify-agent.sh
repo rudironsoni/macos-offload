@@ -6,7 +6,7 @@
 # By default the agent is a child of this script. With --load, launchd runs it, and the script also
 # checks restarts and Ctrl-C during a repair. That is for disposable CI machines only.
 set -euo pipefail
-# storagekitd of macOS can stop answering, and diskutil would then wait forever.
+# diskutil waits as long as macOS shows a password window for any disk image.
 diskutil() { perl -e 'alarm shift; exec @ARGV or die' 120 /usr/sbin/diskutil "$@"; }
 load=0
 if [ "${1:-}" = --load ]; then

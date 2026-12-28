@@ -9,7 +9,8 @@ protocol DiskExiting: Sendable {
     func isConnected(_ device: String) throws -> Bool
 }
 
-/// The way of Finder and of the agent. diskutil needs a macOS service that can stop answering.
+/// The way of Finder and of the agent. diskutil waits as long as macOS shows
+/// a password window for any disk image.
 struct ArbitrationDiskExit: DiskExiting {
     func eject(_ device: String) -> String? { DiskEjector().eject(device) }
 

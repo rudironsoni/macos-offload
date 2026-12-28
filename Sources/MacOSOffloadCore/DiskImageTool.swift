@@ -22,7 +22,7 @@ public struct DiskImageTool: Sendable {
         self.now = now
     }
 
-    /// The macOS service behind `diskutil image` can stop answering until the next restart, while
+    /// While macOS shows a password window for any disk image, `diskutil image` answers nobody and
     /// hdiutil still works. So a good answer counts for one round of mounts and not for the life of
     /// the agent. Without the feature the answer never changes.
     public var backend: Backend {
@@ -61,6 +61,7 @@ public struct DiskImageTool: Sendable {
     func attach(imagePath: String, mountPoint: String, readOnly: Bool = false, isAttached: () throws -> Bool) throws {
         let command = attachCommand(imagePath: imagePath, mountPoint: mountPoint, readOnly: readOnly)
         let mayHang = command[0] == "/usr/sbin/diskutil"
+        if mayHang { try Self.requireOwnMountPoint(mountPoint) }
         try PowerWindow.check()
         let result = try runner.run(command[0], arguments: Array(command.dropFirst()), environment: [:],
                                     timeoutSeconds: mayHang ? 60 : 300)
@@ -70,6 +71,23 @@ public struct DiskImageTool: Sendable {
         cache.set(.hdiutil, until: now() + Self.retryAfter)
         guard try !isAttached() else { return }
         try attach(imagePath: imagePath, mountPoint: mountPoint, readOnly: readOnly, isAttached: isAttached)
+    }
+
+    /// macOS lets only the owner of a folder mount there. For anybody else diskutil opens a window
+    /// that asks for an admin password, and the agent runs without anybody at the screen.
+    private static func requireOwnMountPoint(_ path: String) throws {
+        var folder = stat(), volume = statfs()
+        guard lstat(path, &folder) == 0, statfs(path, &volume) == 0 else {
+            throw CommandError("cannot inspect the folder \(path)", exitCode: 78)
+        }
+        guard volume.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) == 0 else {
+            throw CommandError("cannot mount on \(path): its disk ignores ownership, so macOS would ask for an admin password. "
+                + "Use a folder on the internal disk.", exitCode: 78)
+        }
+        guard folder.st_uid == getuid() else {
+            throw CommandError("cannot mount on \(path): the folder belongs to another user, so macOS would ask for an admin password.",
+                               exitCode: 78)
+        }
     }
 
     /// `target` is a mount point or a device node. Ejecting releases the whole image.

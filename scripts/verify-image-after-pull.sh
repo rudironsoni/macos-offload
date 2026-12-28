@@ -2,7 +2,7 @@
 # Pull a disposable disk by force while an image on it is being written, again and again.
 # After each pull the image must attach, and fsck must find no damage.
 set -euo pipefail
-# storagekitd of macOS can stop answering, and diskutil would then wait forever.
+# diskutil waits as long as macOS shows a password window for any disk image.
 diskutil() { perl -e 'alarm shift; exec @ARGV or die' 120 /usr/sbin/diskutil "$@"; }
 rounds=${ROUNDS:-10}
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/offload-pull.XXXXXXXX")
