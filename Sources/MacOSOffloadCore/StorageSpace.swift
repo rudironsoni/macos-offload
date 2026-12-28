@@ -89,6 +89,8 @@ extension MountActions {
 /// Prints what is copied now, and a sign of life while a large copy runs.
 public final class StepReporter: @unchecked Sendable {
     private let lock = NSLock()
+    /// The shared queue has no thread left when other work blocks it.
+    private let queue = DispatchQueue(label: "macos-offload.step-reporter")
     private let interval: TimeInterval
     private let write: @Sendable (String) -> Void
     private var timer: DispatchSourceTimer?
@@ -103,7 +105,7 @@ public final class StepReporter: @unchecked Sendable {
             timer?.cancel()
             write(text)
             let started = Date()
-            let next = DispatchSource.makeTimerSource(queue: .global())
+            let next = DispatchSource.makeTimerSource(queue: queue)
             next.schedule(deadline: .now() + interval, repeating: interval)
             next.setEventHandler { [weak self, weak next] in
                 guard let self, let next else { return }
