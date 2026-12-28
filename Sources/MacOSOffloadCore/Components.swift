@@ -345,7 +345,7 @@ public enum Components {
             }
             let hides = folderSettings[id]?.contains { $0.condition == .usualFolderIsMissing } == true
             guard !hides || FileManager.default.fileExists(atPath: path) else {
-                throw CommandError("cannot move \(id): \(what). A new folder there would hide your virtual machines. "
+                throw CommandError("cannot move \(id): \(what). A new folder there can hide your virtual machines. "
                     + "Leave \(id) out, or move the folder that it uses to \(path) first", exitCode: 78)
             }
             notes.append("Warning: \(what). Only \(path) goes to the SSD.")
