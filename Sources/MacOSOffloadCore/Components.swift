@@ -263,6 +263,33 @@ public enum Components {
         }
     }
 
+    /// A folder that the user linked elsewhere stays theirs. Refuse it by name, and leave it out
+    /// when it only came with `--profile yolo`.
+    static func leaveOutLinks(_ plan: (target: [String], notes: [String]), named: Set<String>, installed: [String],
+                              config: StorageConfig) throws -> (target: [String], notes: [String]) {
+        var (target, notes) = plan
+        for id in plan.target where component(id)?.tier == .yolo && !installed.contains(id) {
+            guard let mount = mounts(ids: [id], config: config).first, let link = link(at: mount.mountPoint, below: config.home) else { continue }
+            let what = "\(link.path) is your own link to \(link.target)"
+            guard !named.contains(id) else {
+                throw CommandError("cannot move \(id): \(what). Leave \(id) out, or replace the link with a folder first", exitCode: 78)
+            }
+            target.removeAll { $0 == id }
+            notes.append("Skip \(id): \(what). It stays as it is.")
+        }
+        guard !target.isEmpty else { throw CommandError("no component is left to install", exitCode: 64) }
+        return (target, notes)
+    }
+
+    private static func link(at path: String, below home: String) -> (path: String, target: String)? {
+        var current = path
+        while PathMatching.isDescendant(current, of: home) {
+            if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: current) { return (current, target) }
+            current = (current as NSString).deletingLastPathComponent
+        }
+        return nil
+    }
+
     static func validateVariants(_ ids: [String]) throws {
         if ids.contains("runtime-image") && ids.contains("runtimes") {
             throw CommandError("choose either runtimes or runtime-image, remove the other variant first", exitCode: 64)

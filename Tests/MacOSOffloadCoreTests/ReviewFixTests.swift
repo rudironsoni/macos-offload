@@ -322,7 +322,12 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
 @Test func launchersOfAMovedToolAreUpdatedAndRemoved() throws {
     let home = try engineTemporaryDirectory()
     let config = StorageConfig(root: "/tmp/It's a disk", home: home)
-    let launchers = ToolLaunchers(config: config, ids: ["homebrew", "npm"])
+    var launchers = ToolLaunchers(config: config, ids: ["homebrew", "npm"])
+    for name in ["brew", "npm", "npx"] {
+        try put("", at: home + "/bin/" + name)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: home + "/bin/" + name)
+    }
+    launchers.search = [home + "/bin"]
     let path = home + "/.local/bin/brew"
     func target() -> String? { try? FileManager.default.destinationOfSymbolicLink(atPath: path) }
     var undo: [() throws -> Void] = []

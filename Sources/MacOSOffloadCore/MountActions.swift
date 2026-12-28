@@ -82,7 +82,8 @@ public struct MountActions {
         let work = {
             try MountOperation.requireClear(config)
             try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
-            let plan = try componentPlan(request, config: config)
+            let installed = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)?.components ?? []
+            let plan = try Components.leaveOutLinks(componentPlan(request, config: config), named: request.named, installed: installed, config: config)
             try Components.requireSupported(plan.target)
             let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
             let scripted = try scriptConfig(config)
@@ -1091,6 +1092,10 @@ public struct MountActions {
                         volumeName: managedMount.volumeName,
                         fileManager: fileManager
                     )
+                    if Components.component(managedMount.id)?.data == .rebuildable {
+                        do { try StorageTransfer.excludeFromBackup(managedMount.imagePath) }
+                        catch { actions.append("Warning: could not leave \(managedMount.imagePath) out of backups") }
+                    }
                 }
             }
         }

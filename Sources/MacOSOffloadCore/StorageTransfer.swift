@@ -28,6 +28,15 @@ enum StorageTransfer {
         }
     }
 
+    static func excludeFromBackup(_ path: String) throws {
+        var url = URL(fileURLWithPath: path)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+        let saved = try URL(fileURLWithPath: path).resourceValues(forKeys: [.isExcludedFromBackupKey])
+        guard saved.isExcludedFromBackup == true else { throw CommandError("backup exclusion was not set") }
+    }
+
     static func requireIdle(_ runner: CommandRunning) throws {
         let preparation = EjectPreparation(runner: runner)
         // Give concurrent short queries (including xcodebuild -version) time to exit.

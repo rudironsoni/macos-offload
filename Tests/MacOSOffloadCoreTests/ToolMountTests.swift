@@ -127,6 +127,40 @@ func aToolFolderIsMadeAndLocked(id: String) throws {
     #expect(world.attached.isEmpty)
 }
 
+// MARK: - a folder that is the user's own link
+
+@Test func yourOwnLinkIsLeftAsItIs() throws {
+    let world = try ComponentWorld()
+    let sdk = world.config.home + "/Library/Android/sdk", target = try engineTemporaryDirectory()
+    try FileManager.default.createDirectory(atPath: (sdk as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(atPath: sdk, withDestinationPath: target)
+
+    let named = #expect(throws: CommandError.self) { try world.install(ComponentRequest(profile: .yolo, only: ["pip", "android-sdk"])) }
+    #expect(named?.exitCode == 78 && named?.message.contains(sdk) == true && named?.message.contains("your own link") == true)
+    #expect(world.saved() == nil)
+
+    for dryRun in [true, false] {
+        let lines = try world.install(ComponentRequest(profile: .yolo, except: ["runtimes"]), dryRun: dryRun)
+        #expect(lines.filter { $0.contains("android-sdk") }.count == 1, "\(lines)")
+        #expect(ActionLogFormatter.messages(for: lines).contains { $0.contains("android-sdk") && $0.contains(target) })
+    }
+    #expect(world.attached.contains("android-avd") && !world.attached.contains("android-sdk"))
+    #expect(world.saved()?.components?.contains("android-sdk") == false)
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: sdk) == target)
+    // The agent has nothing to do with it.
+    _ = try world.actions.reconcile(config: world.config, dryRun: false)
+}
+
+/// The same when a folder above is a link.
+@Test func aLinkedParentIsLeftAsItIs() throws {
+    let world = try ComponentWorld()
+    let target = try engineTemporaryDirectory()
+    try FileManager.default.createSymbolicLink(atPath: world.config.home + "/.cache", withDestinationPath: target)
+    let lines = try world.install(ComponentRequest(profile: .yolo, except: ["runtimes"]))
+    #expect(lines.contains { $0.contains("huggingface") && $0.contains(".cache") })
+    #expect(!world.attached.contains("huggingface") && world.attached.contains("ollama"))
+}
+
 @Test func aRunningToolRefusesTheMove() throws {
     let home = "/Users/someone"
     let cases = [
@@ -142,6 +176,22 @@ func aToolFolderIsMadeAndLocked(id: String) throws {
         let error = #expect(throws: CommandError.self, "\(id) \(path)") { try preparation.requireIdleTools([id], home: home) }
         #expect(error?.exitCode == 75 && error?.message.contains("42") == true)
         try preparation.requireIdleTools(["archives", "docker"], home: home)
+    }
+}
+
+// MARK: - backups
+
+/// Only what can be built again. Real images, because the fake ones exist from the start.
+@Test(.enabled(if: diskTests))
+func onlyRebuildableImagesAreLeftOutOfBackups() throws {
+    let disk = try DisposableDisk()
+    defer { disk.close() }
+    let rebuildable: Set<String> = ["derived-data", "device-support", "previews", "test-devices"]
+    let ids = Array(rebuildable) + ["devices", "archives", "rustup", "android-avd"]
+    _ = try disk.install(ids)
+    for mount in Components.mounts(ids: ids, config: disk.config) {
+        let excluded = try URL(fileURLWithPath: mount.imagePath).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        #expect(excluded == rebuildable.contains(mount.id), "\(mount.id)")
     }
 }
 
