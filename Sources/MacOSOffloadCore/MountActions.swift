@@ -317,6 +317,10 @@ public struct MountActions {
         }
 
         var rollback: AdditionRollback?
+        var failures: [(mount: ManagedMount, error: Error)] = []
+        var working: [String] = []
+        // An install or repair stops at the first problem. The agent mounts what it can.
+        let mountsWhatItCan = selection == nil && !createImages
         do {
             let isFirstInstall = try selection != nil
                 && MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) == nil
@@ -361,9 +365,18 @@ public struct MountActions {
                     dryRun: false,
                     createImages: createImages,
                     rollback: rollback,
-                    onAttach: { reattached.append($0) }
+                    onAttach: { reattached.append($0) },
+                    onFailure: mountsWhatItCan ? { failures.append(($0, $1)) } : nil
                 )
             )
+            if !failures.isEmpty {
+                let healthy = mounts.filter { mount in !failures.contains { $0.mount.id == mount.id } }
+                for mount in healthy {
+                    do { working += try verifiedMountedIDs(mounts: [mount]) } catch { failures.append((mount, error)) }
+                }
+                try lockEmptyBareMountFolders(config: volume.config)
+                throw combined(failures)
+            }
             let mountedIDs = try verifiedMountedIDs(mounts: mounts)
             var recovery = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.lastSleep
             if var report = recovery, report.recoveredAt == nil, report.volumeUUID == volume.uuid {
@@ -430,16 +443,17 @@ public struct MountActions {
                 state = .failed
             }
             if let hint = privacyHint(error, config: config) { message = hint + "\n" + message }
-            try? writeLifecycleSnapshot(
-                snapshot: MountLifecycleSnapshot(
-                    state: state,
-                    rootPath: config.root,
-                    volumeUUID: nil,
-                    mountedIDs: [],
-                    lastError: message
-                ),
-                config: config
+            var snapshot = MountLifecycleSnapshot(
+                state: state,
+                rootPath: config.root,
+                volumeUUID: nil,
+                mountedIDs: working,
+                lastError: message
             )
+            if !failures.isEmpty {
+                snapshot.failures = Dictionary(failures.map { ($0.mount.id, describe($0.error)) }, uniquingKeysWith: { first, _ in first })
+            }
+            try? writeLifecycleSnapshot(snapshot: snapshot, config: config)
             if rollback != nil {
                 throw CommandError(message, exitCode: (error as? CommandError)?.exitCode ?? 70)
             }
@@ -1192,9 +1206,24 @@ public struct MountActions {
         dryRun: Bool,
         createImages: Bool,
         rollback: AdditionRollback? = nil,
-        onAttach: (String) -> Void = { _ in }
+        onAttach: (String) -> Void = { _ in },
+        onFailure: ((ManagedMount, Error) -> Void)? = nil
     ) throws -> [String] {
         var actions: [String] = []
+        if let onFailure {
+            for mount in mounts {
+                do {
+                    try Components.refuseLink(at: mount.mountPoint, below: config.home)
+                    try validateMountPaths(mount)
+                    try requireImage(mount)
+                    actions += try self.mount(managedMount: mount, dryRun: dryRun, rollback: nil, onAttach: onAttach)
+                } catch {
+                    try PowerWindow.check()
+                    onFailure(mount, error)
+                }
+            }
+            return actions
+        }
         for mount in mounts {
             try Components.refuseLink(at: mount.mountPoint, below: config.home)
             try validateMountPaths(mount)
@@ -1202,9 +1231,7 @@ public struct MountActions {
         if createImages {
             actions.append(contentsOf: try createSparsebundles(mounts: mounts, dryRun: dryRun))
         } else {
-            for managedMount in mounts where !fileManager.fileExists(atPath: managedMount.imagePath) {
-                throw CommandError("missing sparsebundle: \(managedMount.imagePath)", exitCode: 78)
-            }
+            for managedMount in mounts { try requireImage(managedMount) }
         }
         for managedMount in mounts {
             try PowerWindow.check()
@@ -1216,6 +1243,20 @@ public struct MountActions {
             )
         }
         return actions
+    }
+
+    private func requireImage(_ mount: ManagedMount) throws {
+        guard fileManager.fileExists(atPath: mount.imagePath) else {
+            throw CommandError("missing sparsebundle: \(mount.imagePath)", exitCode: 78)
+        }
+    }
+
+    /// One failure keeps its words. Only when every one needs the user, trying again is no use.
+    private func combined(_ failures: [(mount: ManagedMount, error: Error)]) -> Error {
+        guard failures.count > 1 else { return failures[0].error }
+        let codes = failures.map { ($0.error as? CommandError)?.exitCode ?? 70 }
+        return CommandError(failures.map { "\($0.mount.id): \(describe($0.error))" }.joined(separator: "\n"),
+                            exitCode: codes.first { $0 != 78 } ?? 78)
     }
 
     private struct ResolvedVolume {
@@ -1436,7 +1477,7 @@ public struct MountActions {
         }
         snapshot.attachedRoots = attachedRoots(for: snapshot, previous: previous?.knownRoots)
         if let previous, previous.lastSleep == snapshot.lastSleep,
-           previous.verifiedEjectionAt == snapshot.verifiedEjectionAt,
+           previous.verifiedEjectionAt == snapshot.verifiedEjectionAt, previous.failures == snapshot.failures,
            previous.state == snapshot.state,
            previous.rootPath == snapshot.rootPath,
            previous.volumeUUID == snapshot.volumeUUID,

@@ -420,7 +420,7 @@ final class LockedBox<Value>: @unchecked Sendable {
     }
     try? engineUnlock(config)
 
-    #expect(error?.exitCode == 78)
+    #expect(error?.exitCode == 69, "the other parts, which this fake never mounts, can work later")
     #expect(error?.message.contains("different backend") == true)
     #expect(error?.message.contains("renamed") == true)
     #expect(!runner.commands.contains { $0.contains("eject") })

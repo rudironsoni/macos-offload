@@ -110,6 +110,8 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     public let lastError: String?
     public internal(set) var lastSleep: SleepReport?
     public internal(set) var verifiedEjectionAt: Date?
+    /// Why a component is not mounted while the others are.
+    public internal(set) var failures: [String: String]?
     var attachedRoots: AttachedRoots?
 
     public init(
