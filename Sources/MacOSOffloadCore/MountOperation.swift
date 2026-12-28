@@ -59,15 +59,19 @@ struct MountOperation: Codable {
         }
     }
 
-    static func load(_ config: StorageConfig) throws -> Self {
+    /// The disk of this operation, as it was then.
+    var identity: MountConfiguration { previous ?? MountConfiguration(rootPath: root, volumeUUID: volumeUUID) }
+
+    /// `relocatedRoot` finds where that disk is now, after it got another name.
+    static func load(_ config: StorageConfig, relocatedRoot: (MountConfiguration) throws -> String? = { _ in nil }) throws -> Self {
         guard let node = try StorageTransfer.info(path(config)), node.st_mode & S_IFMT == S_IFREG else {
             throw CommandError("no regular recovery journal for \(config.home)", exitCode: 78)
         }
         let record = try JSONDecoder().decode(Self.self, from: Data(contentsOf: URL(fileURLWithPath: path(config))))
         let known = Set(Components.all.map(\.id))
-        let configuredRoot = record.previous?.rootPath ?? record.root
-        guard PathMatching.same(record.root, config.root) || PathMatching.same(configuredRoot, config.root),
-              !record.ids.isEmpty,
+        var isRoot = PathMatching.same(record.root, config.root) || PathMatching.same(record.identity.rootPath, config.root)
+        if !isRoot, let root = try relocatedRoot(record.identity) { isRoot = PathMatching.same(root, config.root) }
+        guard isRoot, !record.ids.isEmpty,
               Set(record.priorMounts).isSubset(of: record.ids), Set(record.completed).isSubset(of: record.ids),
               Set(record.ids).isSubset(of: known), Set(record.staged.keys).isSubset(of: record.ids),
               record.previous?.volumeUUID == nil || record.previous?.volumeUUID == record.volumeUUID else {

@@ -10,11 +10,13 @@ private struct RenamedWorld {
     let state = LiveState()
     let runner: EngineRunner
     let volume: LockedBox<String>
+    let uuid: String
     var actions: MountActions { MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: StaticMountProbe()) }
     var mounts: [ManagedMount] { Components.mounts(ids: ["archives", "previews"], config: old) }
     var attaches: Int { runner.commands.filter { $0.contains("image attach") }.count }
 
-    init() throws {
+    init(uuid: String = "AAAA-1111") throws {
+        self.uuid = uuid
         let (first, second, home) = (try engineTemporaryDirectory(), try engineTemporaryDirectory(), try engineTemporaryDirectory())
         try FileManager.default.removeItem(atPath: second)
         old = StorageConfig(root: first + "/offload", home: home)
@@ -25,7 +27,7 @@ private struct RenamedWorld {
         runner = EngineRunner { executable, arguments in
             guard executable == "/usr/sbin/diskutil", let target = arguments.last else { return nil }
             if arguments.first == "info" {
-                return diskInfo(["VolumeUUID": "AAAA-1111", "MountPoint": target == "AAAA-1111" ? place.value : "/"])
+                return diskInfo(["VolumeUUID": uuid, "MountPoint": target == uuid ? place.value : "/"])
             }
             let all = configs.flatMap { ManagedMounts.catalogue(config: $0) }
             if arguments.starts(with: ["image", "attach"]) { all.filter { $0.imagePath == target }.forEach(state.attach) }
@@ -34,7 +36,7 @@ private struct RenamedWorld {
         }
         for mount in mounts { try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true) }
         try MountLifecycleFiles.write(
-            configuration: MountConfiguration(rootPath: old.root, volumeUUID: "AAAA-1111", volumeRelativePath: "offload", components: ["archives", "previews"]),
+            configuration: MountConfiguration(rootPath: old.root, volumeUUID: uuid, volumeRelativePath: "offload", components: ["archives", "previews"]),
             config: old, fileManager: .default
         )
         _ = try actions.reconcile(config: old, dryRun: false)
@@ -135,6 +137,93 @@ func anImageBelowAnUnprovenOldPathIsNotOurs(_ reason: String) throws {
     let mounts = try ManagedMounts.installed(config: world.actions.effectiveConfig(world.old))
     #expect(release.release(mounts, deadline: .now + .seconds(2)).allSatisfy { $0.error?.exitCode == 78 })
     #expect(try world.state.attachments().count == 2)
+}
+
+/// The images got attached while the disk had another name. The quick check of the tools must know that too.
+@Test func aDiskThatHasItsFirstNameAgainKeepsItsImages() throws {
+    // That check asks macOS, not diskutil.
+    let place = URL(fileURLWithPath: try engineTemporaryDirectory())
+    let uuid = try #require(try place.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString)
+    let world = try RenamedWorld(uuid: uuid)
+    let first = world.volume.value
+    world.mounts.forEach(world.state.detach)
+    try world.rename()
+    _ = try world.actions.reconcile(config: world.old, dryRun: false)
+    try #require(try world.state.attachments().allSatisfy { $0.imagePath.hasPrefix(world.new.root) })
+    try FileManager.default.moveItem(atPath: world.volume.value, toPath: first)
+    world.volume.update { $0 = first }
+    let saved = try #require(try MountLifecycleFiles.loadConfiguration(config: world.old, fileManager: .default))
+    try #require(try world.actions.isSavedRoot(world.old, saved))
+    for config in [try world.actions.quickConfig(world.old), world.actions.effectiveConfig(world.old)] {
+        #expect(try world.actions.verifiedMountedIDs(mounts: ManagedMounts.installed(config: config)) == ["archives", "previews"])
+    }
+}
+
+/// An install that adds previews stops after its image was mounted. The rename comes before the recovery.
+@Test(arguments: ["the saved root", "the new root"])
+func anInterruptedInstallCanBeUndoneAfterARename(_ given: String) throws {
+    let world = try RenamedWorld()
+    let previews = try #require(world.mounts.first { $0.id == "previews" })
+    let previous = MountConfiguration(rootPath: world.old.root, volumeUUID: "AAAA-1111", volumeRelativePath: "offload", components: ["archives"])
+    let journal = try MountOperation(kind: .install, config: world.old, uuid: "AAAA-1111", previous: previous, mounts: [previews], table: [])
+    try journal.save(world.old)
+    try world.rename()
+
+    let config = given == "the new root" ? world.new : world.old
+    _ = try world.actions.recover(config: config, dryRun: false)
+    #expect(try world.state.attachments().map(\.imagePath) == [world.old.mountArchivesImage])
+    try MountOperation.requireClear(world.old)
+    #expect(world.snapshot()?.state == .ready && world.snapshot()?.mountedIDs == ["archives"])
+    #expect(try MountLifecycleFiles.loadConfiguration(config: world.old, fileManager: .default)?.components == ["archives"])
+}
+
+@Test func recoverRefusesAnImageBelowAnUnprovenOldPath() throws {
+    let world = try RenamedWorld()
+    let previews = try #require(world.mounts.first { $0.id == "previews" })
+    let previous = MountConfiguration(rootPath: world.old.root, volumeUUID: "AAAA-1111", volumeRelativePath: "offload", components: ["archives"])
+    try MountOperation(kind: .install, config: world.old, uuid: "AAAA-1111", previous: previous, mounts: [previews], table: []).save(world.old)
+    try world.rename()
+    try FileManager.default.removeItem(atPath: world.old.mountStatePath)
+    let error = #expect(throws: CommandError.self) { try world.actions.recover(config: world.old, dryRun: false) }
+    #expect(error?.message.contains("different backend") == true)
+    #expect(try world.state.attachments().count == 2 && StorageTransfer.info(MountOperation.path(world.old)) != nil)
+
+    let elsewhere = StorageConfig(root: try engineTemporaryDirectory(), home: world.old.home)
+    let refused = #expect(throws: CommandError.self) { try world.actions.recover(config: elsewhere, dryRun: false) }
+    #expect(refused?.message.contains("incorrect root") == true)
+}
+
+@Test(arguments: ["old root", "new root"], [true, false])
+func aComponentCanBeRemovedAfterARename(_ given: String, _ dryRun: Bool) throws {
+    let world = try RenamedWorld()
+    try world.rename()
+    _ = try world.actions.reconcile(config: world.old, dryRun: false)
+    let config = given == "new root" ? world.new : world.old
+    _ = try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: config, dryRun: dryRun)
+    #expect(try world.state.attachments().count == (dryRun ? 2 : 1))
+    try MountOperation.requireClear(world.old)
+}
+
+/// The other order: the disk has a new name, and then the images get attached.
+@Test(arguments: [true, false])
+func aPlanAfterARenameIsTheSameAsTheRemoval(_ dryRun: Bool) throws {
+    let world = try RenamedWorld()
+    world.mounts.forEach(world.state.detach)
+    try world.rename()
+    _ = try world.actions.reconcile(config: world.old, dryRun: false)
+    let lines = try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: world.old, dryRun: dryRun)
+    #expect(lines.contains { $0.contains("eject") })
+}
+
+@Test(arguments: ["old root", "new root"])
+func everythingCanBeRemovedAfterARename(_ given: String) throws {
+    let world = try RenamedWorld()
+    try world.rename()
+    _ = try world.actions.reconcile(config: world.old, dryRun: false)
+    let config = given == "new root" ? world.new : world.old
+    _ = try world.actions.uninstall(config: config, scope: .user, unload: false, dryRun: false)
+    #expect(try world.state.attachments().isEmpty)
+    try MountOperation.requireClear(world.old)
 }
 
 /// A real rename under mounted images. The volume needs a place in /Volumes: only there macOS moves the mount.

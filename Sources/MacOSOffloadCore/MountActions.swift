@@ -515,7 +515,7 @@ public struct MountActions {
     }
 
     /// Only our own record for the same volume counts, and only while nothing else is at the old place.
-    private func withEarlierRoots(_ config: StorageConfig, volumeUUID: String) -> StorageConfig {
+    func withEarlierRoots(_ config: StorageConfig, volumeUUID: String) -> StorageConfig {
         guard let known = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.knownRoots,
               known.volumeUUID.caseInsensitiveCompare(volumeUUID) == .orderedSame else { return config }
         let earlier = known.paths.filter { !PathMatching.same($0, config.root) && isGone($0) }
@@ -622,12 +622,12 @@ public struct MountActions {
         }
         let config: StorageConfig
         if PathMatching.same(saved.rootPath, given.root) {
-            config = dryRun ? given : effectiveConfig(given)
+            config = effectiveConfig(given)
         } else {
             guard let relocated = try relocatedRoot(saved: saved), PathMatching.same(relocated, given.root) else {
                 throw CommandError("configured external root mismatch: expected \(saved.rootPath), found \(given.root)", exitCode: 78)
             }
-            config = given
+            config = withEarlierRoots(given, volumeUUID: saved.volumeUUID)
         }
         if !dryRun, fileManager.fileExists(atPath: config.root) {
             let detected = try detectVolume(of: config.root)
