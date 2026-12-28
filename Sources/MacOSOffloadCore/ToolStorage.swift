@@ -100,6 +100,9 @@ struct ToolStorage: Sendable {
     /// The product keeps the path in its own settings, so only the product can move the files.
     var ownedByProduct: Bool { id == "docker" || id == "orbstack" }
 
+    /// By scripts/verify-tools-offline.sh, with the real tools.
+    private static let testedOn27 = ["homebrew", "cargo", "uv", "go", "pip", "bun", "npm"]
+
     var component: Component {
         let product = id == "docker" ? "Docker Desktop" : "OrbStack"
         let offline: String = ownedByProduct
@@ -107,7 +110,7 @@ struct ToolStorage: Sendable {
             : tier == .standard ? "launched commands warn and use the normal \(id) folder on this Mac, tools run stops"
             : "\(id) commands stop until the SSD returns"
         return Component(id: id, title: title, tier: tier, whenUnplugged: offline,
-                         data: ownedByProduct ? .yours : .downloadable) { _ in [] }
+                         data: ownedByProduct ? .yours : .downloadable, testedMacOS: Self.testedOn27.contains(id) ? [27] : []) { _ in [] }
     }
 
     func directory(_ config: StorageConfig, _ saved: MountConfiguration?) throws -> String {

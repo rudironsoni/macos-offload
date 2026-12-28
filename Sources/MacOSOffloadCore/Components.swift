@@ -255,8 +255,8 @@ public enum Components {
 
     /// A folder of another tool, mounted at the place where that tool looks for it.
     private static func toolFolder(_ id: String, _ title: String, _ folder: String, image: String, size: String,
-                                   data: ComponentData, testedMacOS: [Int] = [], _ whenUnplugged: String) -> Component {
-        Component(id: id, title: title, tier: .yolo, whenUnplugged: whenUnplugged, data: data, testedMacOS: testedMacOS) { config in
+                                   data: ComponentData, _ whenUnplugged: String) -> Component {
+        Component(id: id, title: title, tier: .yolo, whenUnplugged: whenUnplugged, data: data, testedMacOS: [27]) { config in
             [ManagedMount(id: id, scope: .user, imagePath: config.root + "/Tools/" + image + ".sparsebundle",
                 mountPoint: config.home + "/" + folder, volumeName: "Offload" + image, defaultSize: size,
                 requiredOwner: "user", requiredMode: "0755")]

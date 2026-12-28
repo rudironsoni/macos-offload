@@ -426,7 +426,7 @@ struct CLI {
             print("    Disk unplugged: \(status.whenUnplugged)")
             print("    Data: \(status.data.note)")
             let versions = status.testedMacOS.map(String.init).joined(separator: ", ")
-            print("    \(versions.isEmpty ? "Not tested with a real disk" : "Tested on macOS " + versions)")
+            print("    \(versions.isEmpty ? "Not tested with a real disk" : "Tested with a real disk on macOS " + versions)")
         }
     }
 
