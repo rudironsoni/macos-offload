@@ -891,7 +891,7 @@ private func mountedToolLab() throws -> (config: StorageConfig, env: [String: St
         try FileManager.default.createSymbolicLink(atPath: c.shimDirectory + "/" + name, withDestinationPath: tool)
     }
     let env = ["PATH": c.shimDirectory + ":" + c.home + "/bin:/usr/bin:/bin", "HOME": c.home, "RUSTUP_HOME": "", "CARGO_HOME": "",
-               "PNPM_HOME": "", "XDG_DATA_HOME": "", "npm_config_store_dir": "", "COLIMA_HOME": ""]
+               "PNPM_HOME": "", "XDG_DATA_HOME": "", "npm_config_store_dir": "", "COLIMA_HOME": "", "XDG_CONFIG_HOME": ""]
     return (c, env)
 }
 
@@ -1265,7 +1265,7 @@ private func cache(_ folder: String) throws -> String {
     let json = try run(tool, ["components", "--home", home, "--json"])
     let records = try JSONDecoder().decode([ComponentStatus].self, from: Data(json.stdout.utf8))
     func ids(_ data: ComponentData) -> Set<String> { Set(records.filter { $0.data == data }.map(\.id)) }
-    #expect(ids(.yours) == ["devices", "archives", "jetbrains", "android-avd", "colima", "orbstack", "docker"])
+    #expect(ids(.yours) == ["devices", "archives", "jetbrains", "android-avd", "ollama", "colima", "orbstack", "docker"])
     #expect(ids(.rebuildable) == ["derived-data", "device-support", "previews", "test-devices"])
     #expect(records.first { $0.id == "archives" }?.testedMacOS == [15, 27])
     #expect(records.first { $0.id == "docker" }?.testedMacOS == [])

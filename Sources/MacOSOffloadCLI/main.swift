@@ -440,7 +440,7 @@ struct CLI {
             print("    \(status.title): \(status.mountPoints.joined(separator: ", "))")
             print("    Requires macOS \(status.minimumMacOS) or later\(status.supported ? "" : " (unsupported)")")
             print("    Disk unplugged: \(status.whenUnplugged)")
-            print("    Data: \(status.data.note)")
+            print("    Data: \(status.dataNote)")
             let versions = status.testedMacOS.map(String.init).joined(separator: ", ")
             print("    \(versions.isEmpty ? "Not tested with a real disk" : "Tested with a real disk on macOS " + versions)")
         }

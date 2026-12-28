@@ -48,6 +48,8 @@ public struct MountActions {
     let probe: MountProbing
     /// The used bytes of the volume at a mount point. Nil when none is mounted there.
     var volumeUse: @Sendable (String) -> Int64? = VolumeUse.used
+    /// The settings of the user who installs. Only `install` reads them.
+    var environment = ProcessInfo.processInfo.environment
     /// Called before each long copy.
     public var onStep: (@Sendable (String) -> Void)?
 
@@ -96,7 +98,9 @@ public struct MountActions {
             try MountOperation.requireClear(config)
             try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
             let installed = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)?.components ?? []
-            let plan = try Components.leaveOutLinks(componentPlan(request, config: config), named: request.named, installed: installed, config: config)
+            let unlinked = try Components.leaveOutLinks(componentPlan(request, config: config), named: request.named, installed: installed, config: config)
+            let plan = try Components.leaveOutUnused(unlinked, named: request.named, installed: installed, config: config, environment: environment)
+            for mount in Components.mounts(ids: plan.target, config: config) { try Components.refuseLink(at: mount.mountPoint, below: config.home) }
             try Components.requireSupported(plan.target)
             let selection = Selection(ids: plan.target, profile: request.profile?.rawValue, pinned: request.except)
             let scripted = try scriptConfig(config)
@@ -1156,7 +1160,7 @@ public struct MountActions {
     ) throws -> [String] {
         var actions: [String] = []
         for mount in mounts {
-            try StorageTransfer.checkPath(mount.mountPoint, below: config.home)
+            try Components.refuseLink(at: mount.mountPoint, below: config.home)
             try validateMountPaths(mount)
         }
         if createImages {
@@ -1652,7 +1656,11 @@ public struct MountActions {
         }
     }
 
-    /// After uninstall the folder is an ordinary folder on the internal disk again.
+    /// On a folder that did not exist before the install. The mounted image hides it.
+    private static let madeHere = "io.github.rudironsoni.macos-offload.made-here"
+
+    /// After uninstall the folder is an ordinary folder on the internal disk again. One that the
+    /// install made leaves, because a tool can behave differently when its folder exists.
     private func unlockMountpoint(_ managedMount: ManagedMount, dryRun: Bool) throws -> [String] {
         guard fileManager.fileExists(atPath: managedMount.mountPoint), !isSymlink(managedMount.mountPoint) else {
             return []
@@ -1663,6 +1671,10 @@ public struct MountActions {
                   try fileManager.contentsOfDirectory(atPath: managedMount.mountPoint).isEmpty,
                   try fileManager.attributesOfItem(atPath: managedMount.mountPoint)[.posixPermissions] as? Int == Self.lockedMode else {
                 return []
+            }
+            // rmdir never removes a folder with anything in it.
+            if getxattr(managedMount.mountPoint, Self.madeHere, nil, 0, 0, XATTR_NOFOLLOW) >= 0, rmdir(managedMount.mountPoint) == 0 {
+                return ["Remove the empty folder \(managedMount.mountPoint)"]
             }
             let mode = Int(managedMount.requiredMode, radix: 8) ?? 0o755
             try fileManager.setAttributes([.posixPermissions: mode], ofItemAtPath: managedMount.mountPoint)
@@ -1775,6 +1787,14 @@ public struct MountActions {
 
         if !dryRun {
             try fileManager.createDirectory(atPath: managedMount.mountPoint, withIntermediateDirectories: true)
+            if let rollback, rollback.additions.contains(managedMount.id) {
+                // A migration has moved the user's folder aside. That one did exist.
+                if originalMode == nil, leftovers(of: managedMount, config: rollback.resolved).isEmpty {
+                    _ = setxattr(managedMount.mountPoint, Self.madeHere, "1", 1, 0, XATTR_NOFOLLOW)
+                } else {
+                    _ = removexattr(managedMount.mountPoint, Self.madeHere, XATTR_NOFOLLOW)
+                }
+            }
             try fileManager.setAttributes([.posixPermissions: Self.lockedMode], ofItemAtPath: managedMount.mountPoint)
         }
 
@@ -1902,7 +1922,7 @@ public struct MountActions {
     private func rejectSymlink(_ path: String) throws {
         if let marker = path.range(of: "/Library/Developer/", options: .backwards) ?? path.range(of: "/Library/Caches/", options: .backwards) {
             let home = String(path[..<marker.lowerBound])
-            try StorageTransfer.checkPath((path as NSString).deletingLastPathComponent, below: home)
+            try Components.refuseLink(at: (path as NSString).deletingLastPathComponent, below: home)
         }
         if isSymlink(path) {
             throw CommandError("mountpoint must not be a symlink: \(path)", exitCode: 78)
