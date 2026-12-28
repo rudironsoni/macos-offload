@@ -218,3 +218,20 @@ func theWriteProbeWorksOnARealImageAndLeavesNothing() throws {
     #expect(try StorageTransfer.entries(mount.mountPoint) == before)
     #expect(actions.writeChecks(config: c).map(\.status) == [.pass])
 }
+
+@Test func aMissingAgentFileIsNotPromisedForTheNextLogin() throws {
+    let agent = LockedBox(FakeAgent())
+    let world = try installedWorld(agent)
+    agent.update { $0.loaded = false }
+    try FileManager.default.removeItem(atPath: world.config.mountUserLaunchAgentPath)
+    let lines = world.printed.filter { $0.contains("gent") }
+    #expect(lines.count == 1)
+    #expect(lines.first?.hasPrefix("FAIL Mount user LaunchAgent is missing: run macos-offload mounts repair --load") == true)
+}
+
+@Test func ejectOfAnAbsentDiskSaysThatItIsNotConnected() throws {
+    let world = try installedWorld()
+    try world.unplug()
+    let error = #expect(throws: CommandError.self) { try world.actions.eject(config: world.config, dryRun: false) }
+    #expect(error?.exitCode == 69 && error?.message == "The SSD is not connected. There is nothing to eject.")
+}

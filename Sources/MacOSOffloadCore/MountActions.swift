@@ -1860,7 +1860,7 @@ public struct MountActions {
         return !diskProtocol.isEmpty && deviceLocation.localizedCaseInsensitiveContains("External")
     }
 
-    func pathExists(_ path: String, label: String) -> DoctorCheck {
+    private func pathExists(_ path: String, label: String) -> DoctorCheck {
         fileManager.fileExists(atPath: path)
             ? DoctorCheck(.pass, label, detail: path)
             : DoctorCheck(.fail, label, detail: path)

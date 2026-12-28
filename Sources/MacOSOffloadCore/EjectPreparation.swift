@@ -325,6 +325,9 @@ extension MountActions {
                 throw CommandError("nothing is installed", exitCode: 78)
             }
             let config = effectiveConfig(given)
+            if !fileManager.fileExists(atPath: config.root), try relocatedRoot(saved: saved) == nil {
+                throw CommandError("The SSD is not connected. There is nothing to eject.", exitCode: 69)
+            }
             let volume = try ejectTarget(config, saved: saved)
             let installed = try ManagedMounts.installed(config: config)
             let table = try state.mounts()
