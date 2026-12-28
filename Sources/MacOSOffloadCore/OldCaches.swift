@@ -137,7 +137,7 @@ struct OldCaches {
         } catch { return "it cannot be read" }
     }
 
-    /// What to know before the first cache is deleted. `tools import` only fills an empty folder.
+    /// What to know before the first cache is deleted. `tools import` only fills an empty place.
     func keepAdvice(_ folders: [Folder], canImport: (Folder) -> Bool) -> [String] {
         guard !folders.isEmpty else { return [] }
         let home = PathMatching.same(config.home, NSHomeDirectory()) ? "" : " --home " + config.home.shellQuoted
@@ -146,9 +146,10 @@ struct OldCaches {
             let source = folder.id == "npm" ? (folder.path as NSString).deletingLastPathComponent : folder.path
             return "  macos-offload tools import \(folder.id) \(source.shellQuoted)" + home
         }
-        return ["These files are not copied. After you delete them, the tools download or build them again.",
-                "To keep one, do not delete it yet. After setup and before you use the tool, run macos-offload tools import ID PATH. "
-                    + "The folder of the tool on the SSD must still be empty."] + commands
+        let lines = ["These files are not copied. After you delete them, the tools download or build them again."]
+        guard !commands.isEmpty else { return lines }
+        return lines + ["To keep a cache that has a command below, do not delete it yet. After setup and before you use the tool, run the command. "
+            + "The place of that cache on the SSD must still be empty."] + commands
     }
 
     /// Why this folder is not an old cache. Nil when nothing uses it.

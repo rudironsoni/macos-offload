@@ -1094,7 +1094,7 @@ struct CLI {
               macos-offload mounts compact [--only ID,...] [--detach] [--root PATH] [--home PATH] [--dry-run]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
-              macos-offload components [--home PATH] [--json]
+              macos-offload components [--root PATH] [--home PATH] [--json]
               macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
               macos-offload tools env [--root PATH] [--home PATH]
               macos-offload tools clean [--root PATH] [--home PATH] [--yes] [--dry-run]

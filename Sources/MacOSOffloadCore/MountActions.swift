@@ -946,6 +946,7 @@ public struct MountActions {
         let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
         let installed = try saved.map { try Components.installedIDs(saved: $0) } ?? []
         let current = saved.map { config.replacingRoot($0.rootPath) } ?? config
+        let root = fileManager.fileExists(atPath: current.root) ? current.root : nil
         return Components.all.map { component in
             let mounts = component.mounts(config: config)
             let reason = installed.contains(component.id) ? nil : leftOut(component.id, current, saved)
@@ -961,7 +962,7 @@ public struct MountActions {
                 data: component.data,
                 testedMacOS: component.testedMacOS,
                 pinned: saved?.pinned?.contains(component.id) == true,
-                note: reason.map { Components.note(component.id, $0) } ?? Components.note(component.id),
+                note: reason.map { Components.note(component.id, $0, root: root) } ?? Components.note(component.id),
                 isLeftOut: reason != nil
             )
         }

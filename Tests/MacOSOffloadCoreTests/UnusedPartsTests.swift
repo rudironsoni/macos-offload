@@ -75,6 +75,28 @@ private extension ComponentWorld {
     #expect(try world.setup().contains { $0.hasPrefix("To add them:") && $0.contains("device-support-macos") && !$0.contains("tvos") })
 }
 
+@Test func componentsSaysWhetherItLookedAtTheSSD() throws {
+    let world = try ComponentWorld()
+    let id = "device-support-watchos"
+    func note(_ root: String) throws -> String? {
+        try world.actions.componentStatuses(config: world.config.replacingRoot(root)).first { $0.id == id }?.note
+    }
+    let install = "macos-offload mounts install --only \(id)"
+    #expect(try note(world.config.root)?.contains("\(world.config.root) has no files of it") == true)
+    try put(world.mount(id).imagePath + "/bands/0")
+    let blind = try #require(try note(world.config.root + "/missing"))
+    #expect(!blind.contains("has no files") && blind.contains("The SSD was not checked"), "\(blind)")
+    #expect(blind.contains("macos-offload components --root PATH") && blind.contains(install), "\(blind)")
+    #expect(try note(world.config.root) == nil)
+
+    // The same while the disk of an install is away.
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let away = world.config.root + "-away"
+    try fm.moveItem(atPath: world.config.root, toPath: away)
+    defer { try? fm.moveItem(atPath: away, toPath: world.config.root) }
+    #expect(try note(world.config.root) == blind)
+}
+
 // MARK: - parts whose folder cannot be used
 
 @Test func theTrueReasonIsNamedForALinkedOrUnreadableFolder() throws {

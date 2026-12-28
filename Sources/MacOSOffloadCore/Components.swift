@@ -289,10 +289,14 @@ public enum Components {
         } catch { return .unusable("\(path) cannot be read") }
     }
 
-    static func note(_ id: String, _ reason: LeftOut) -> String {
+    /// `root` is the SSD when it is there. Without it nobody knows what the SSD has.
+    static func note(_ id: String, _ reason: LeftOut, root: String?) -> String {
         switch reason {
-        case .empty: "Not offered while its folder on this Mac is missing or empty and the SSD has no files of it. To use the SSD for it anyway: \(installCommand([id]))"
-        case .unusable(let why): "Not offered, because \(why). To use the SSD for it, solve this first."
+        case .empty:
+            let found = root.map { " and \($0) has no files of it." }
+                ?? ". The SSD was not checked for files of it. To check it, connect it and run macos-offload components --root PATH."
+            return "Not offered while its folder on this Mac is missing or empty" + found + " To use the SSD for it anyway: " + installCommand([id])
+        case .unusable(let why): return "Not offered, because \(why). To use the SSD for it, solve this first."
         }
     }
 

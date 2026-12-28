@@ -419,7 +419,7 @@ private let onlyCopy = "These files are then only on the SSD:"
     for path in [pip, world.config.home + "/go/pkg/mod"] { try fill(path + "/file", megabytes: 5) }
     func check(_ lines: [String], _ place: Comment) {
         #expect(lines.contains { $0.contains("These files are not copied") && $0.contains("download or build them again") }, place)
-        #expect(lines.contains { $0.contains("macos-offload tools import ID PATH") }, place)
+        #expect(lines.contains { $0.hasPrefix("To keep a cache that has a command below, do not delete it yet.") }, place)
         #expect(lines.contains { $0.contains("macos-offload tools import pip \(pip.shellQuoted)") }, place)
         #expect(lines.contains { $0.contains("macos-offload tools import go \((world.config.home + "/go/pkg/mod").shellQuoted)") }, place)
     }

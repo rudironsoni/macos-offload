@@ -81,9 +81,18 @@ private extension ComponentWorld {
     let printed = try commands()
     #expect(printed.map(\.last) == [".cargo/registry", ".cargo/git", "Library/Caches/go-build", "go/pkg/mod", ".gradle/caches", ".gradle/wrapper/dists"]
         .map { world.config.home + "/" + $0 })
-    for command in printed { _ = try world.transfer(command[0], command[1]) }
+    func advice() throws -> [String] {
+        try world.actions.cleanToolCaches(config: world.config, dryRun: true).filter { $0.hasPrefix("To keep") }
+    }
+    for command in printed {
+        // The store of the tool already has another cache after the first import.
+        let said = try advice()
+        #expect(said.count == 1 && said[0].contains("The place of that cache on the SSD must still be empty"), "\(said)")
+        _ = try world.transfer(command[0], command[1])
+    }
     try world.check(files)
-    #expect(try commands().isEmpty)
+    #expect(try commands().isEmpty && advice().isEmpty, "nothing is left to import")
+    #expect(try world.actions.cleanToolCaches(config: world.config, dryRun: true).contains { $0.hasPrefix("These files are not copied") })
     #expect(fm.fileExists(atPath: world.config.home + "/.cargo/registry/index/i"), "the source stays")
     #expect(try !fm.contentsOfDirectory(atPath: world.config.root + "/Tools").contains { $0.hasPrefix(".offload-") })
 }
