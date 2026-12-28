@@ -462,8 +462,17 @@ final class ComponentWorld: @unchecked Sendable {
         }
     }
 
+    /// A fake that refuses never changes its mind, so waiting for it only costs time.
+    var ejectPatience: TimeInterval {
+        get { patience.value }
+        set { patience.update { $0 = newValue } }
+    }
+    private let patience = LockedBox<TimeInterval>(0)
+
     var actions: MountActions {
-        MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: StaticMountProbe(dead: []))
+        var actions = MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: StaticMountProbe(dead: []))
+        actions.ejectPatience = ejectPatience
+        return actions
     }
 
     /// The ids of what is mounted, in catalogue order.
@@ -1242,6 +1251,7 @@ private extension ComponentWorld {
         refusals.update { $0 -= 1 }
         return ProcessResult(exitCode: 1, stdout: "", stderr: "Volume failed to eject")
     }
+    world.ejectPatience = MountActions().ejectPatience
     _ = try world.install(ComponentRequest(only: ["archives", "previews", "derived-data"]))
     try world.lifecycle().sleep()
     #expect(refusals.value == 0)

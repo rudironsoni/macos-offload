@@ -225,13 +225,14 @@ private let otherSupport = ["device-support-watchos", "device-support-tvos", "de
     #expect(slow?.contains("40 MB/s") == true && slow?.contains("slow") == true && slow?.contains("cable") == true)
 }
 
-/// The blocks are reserved, not written, so the file costs no time.
 @Test func anInstallReportsTheSpeedOfItsCopy() throws {
     let world = try ComponentWorld()
     let folder = world.config.mountArchivesMount
     try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
-    try SpaceReserve.preallocate(path: folder + "/big", bytes: CopySpeed.minimumBytes + 1_000_000)
-    let actions = try world.install(ComponentRequest(only: ["archives"]), localData: .backupOnly)
+    try fill(folder + "/big", megabytes: 20)
+    let actions = try CopySpeed.$minimumBytes.withValue(15_000_000) {
+        try world.install(ComponentRequest(only: ["archives"]), localData: .backupOnly)
+    }
     #expect(actions.filter { $0.hasPrefix("Copied to the SSD at ") }.count == 1, "\(actions)")
     #expect(!actions.contains { $0.hasPrefix("The copy of archives uses") })
 }

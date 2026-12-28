@@ -340,6 +340,7 @@ func aMomentarilyBusyImageDoesNotStopARemoval(alreadyUnmounted: Bool, message: S
         return ProcessResult(exitCode: 0, stdout: "", stderr: "")
     }
     state.update { $0 = world.state }
+    world.ejectPatience = MountActions().ejectPatience
     _ = try world.install(ComponentRequest(only: ["archives"]))
     let mount = try #require(Components.mounts(ids: ["archives"], config: world.config).first)
     archives.update { $0 = mount }

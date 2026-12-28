@@ -392,7 +392,7 @@ enum StorageTransfer {
 /// Of the large files in a copy. Reading the source is part of it.
 struct CopySpeed: Equatable {
     /// Less than this can be over before a disk shows how fast it is.
-    static let minimumBytes: Int64 = 1_000_000_000
+    @TaskLocal static var minimumBytes: Int64 = 1_000_000_000
     var bytes: Int64 = 0
     var seconds: Double = 0
 
