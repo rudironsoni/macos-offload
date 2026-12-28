@@ -6,15 +6,24 @@ extension Components {
         return "macos-offload mounts install\(risky ? " --profile yolo" : "") --only \(ids.joined(separator: ","))"
     }
 
-    /// For data that nothing can download or build again.
-    static func backupNotice(_ ids: [String]) -> String? {
-        let names = [ids.contains("archives") ? "Archives" : nil,
-                     ids.contains("devices") || ids.contains("test-devices") ? "simulator data" : nil].compactMap { $0 }
-        guard let first = names.first else { return nil }
-        let title = first.prefix(1).uppercased() + first.dropFirst() + names.dropFirst().map { " and " + $0 }.joined()
-        return title + " cannot be made again. The image and its backup are both on this one SSD, "
-            + "and a backup of only this Mac no longer covers them. Keep another backup of the SSD."
+    static let unplugRisk = "A pull without macos-offload eject can lose the last seconds and damage a file that is being written. "
+        + "For a virtual disk that can be everything in it, so quit the programs that use these files before you unplug."
+
+    /// For files that nothing can download or build again. The same for all of them.
+    static func lossNotice(_ ids: [String]) -> [String] {
+        let yours = all.filter { ids.contains($0.id) && $0.data == .yours }
+        guard !yours.isEmpty else { return [] }
+        var lines: [String] = ["These files are then only on the SSD:"]
+        for component in yours {
+            let note: String = component.dataNote ?? component.data.note
+            lines.append("  \(component.title) (\(component.id)): \(note)")
+        }
+        lines.append("  " + unplugRisk)
+        lines.append("  A backup that macos-offload makes is on the same SSD.")
+        return lines
     }
+
+    static let severalNamesNotice = "Some files have several names (hard links; pnpm, uv and bun use them). They become separate copies and need more space."
 }
 
 /// What the SSD holds of a component that is not in use there.
@@ -43,6 +52,20 @@ extension MountActions {
         place(id, config, saved).flatMap { holdsFiles($0, config) ? $0 : nil }
     }
 
+    /// Why setup and the profiles leave out the component. Nil for one that they take. Files on
+    /// the SSD are a reason to take it, but only when its folder on this Mac can be used.
+    func leftOut(_ id: String, _ config: StorageConfig, _ saved: MountConfiguration?) -> Components.LeftOut? {
+        let reason = Components.leftOut(id, config: config)
+        return reason == .empty && filesOnSSD(id, config, saved) != nil ? nil : reason
+    }
+
+    /// Whether the SSD has room for this old cache, so that `tools import` takes it.
+    func canImport(_ folder: OldCaches.Folder, _ config: StorageConfig, _ saved: MountConfiguration?) -> Bool {
+        guard let store = place(folder.id, config, saved) else { return false }
+        let part = CacheLayout.all[folder.id]?.first { PathMatching.same(folder.path, config.home + "/" + $0.usual) }
+        return !holdsFiles(part.map { store + "/" + $0.place } ?? store, config)
+    }
+
     /// What stays behind of the components that leave an install. Without the SSD that is
     /// unknown, so everything counts.
     func leftBehind(_ ids: [String], _ config: StorageConfig, _ saved: MountConfiguration) -> [String: String] {
@@ -56,7 +79,7 @@ extension MountActions {
     }
 
     /// A folder with a mounted image shows the files of the image, not those of this Mac.
-    private func localFolderIsEmpty(_ id: String, _ config: StorageConfig) -> Bool {
+    func localFolderIsEmpty(_ id: String, _ config: StorageConfig) -> Bool {
         let mounts = Components.component(id)?.mounts(config: config) ?? []
         let table = try? state.mounts()
         return mounts.allSatisfy { mount in
@@ -71,10 +94,10 @@ extension MountActions {
         /// For the install itself.
         var options = ""
         var last: [String] = []
-        var note = ""
     }
 
-    func runtimeSwap(_ config: StorageConfig) throws -> RuntimeSwap {
+    /// `adding` is what the same run installs after it printed the steps.
+    func runtimeSwap(_ config: StorageConfig, adding: [String] = []) throws -> RuntimeSwap {
         let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
         let ids = try saved.map { try Components.installedIDs(saved: $0) } ?? []
         let home = PathMatching.same(config.home, NSHomeDirectory()) ? "" : " --home \(config.home.shellQuoted)"
@@ -82,23 +105,18 @@ extension MountActions {
         guard let old = ids.first(where: { ["runtimes", "runtime-image"].contains($0) }) else {
             return RuntimeSwap(options: saved == nil ? place : home)
         }
-        guard ids.count == 1 else {
-            return RuntimeSwap(first: ["macos-offload mounts uninstall --only \(old)" + home], options: home)
-        }
-        // Removing the only component is a full uninstall: the agent, the saved disk, the
-        // wrappers and the Xcodes settings go too, so the later steps bring them back.
-        let profile = try XcodesSettings(config: config, runner: runner).profileCommand()
-        var last = profile.map { [$0.command + home] } ?? []
-        if StorageActions.hasShims(config: config) { last.append("macos-offload install-shims" + place) }
-        let block = profile?.hasBlock == true ? ", but not the lines about XCODES_DIRECTORY. xcodes install-profile writes those itself" : ""
-        return RuntimeSwap(
-            first: ["macos-offload mounts uninstall --unload" + home],
-            options: place + (try agentIsLoaded(config: config) ? " --load" : ""), last: last,
-            note: "The first one also removes the macos-offload lines from your .zshrc. If you have them, copy them first and put them back at the end\(block).")
+        let remove = "macos-offload mounts uninstall --only \(old)" + home
+        guard ids.count == 1 else { return RuntimeSwap(first: [remove], options: home) }
+        // Removing the only component would be a full uninstall, also of what setup adds after it
+        // printed this. The download folder has no image and keeps the install alive.
+        let keeper = "runtime-installers"
+        let isPinned = saved?.pinned?.contains(keeper) == true && !adding.contains(keeper)
+        return RuntimeSwap(first: [Components.installCommand([keeper]) + home, remove], options: home,
+                           last: isPinned ? ["macos-offload mounts uninstall --only \(keeper)" + home] : [])
     }
 
-    private func swap(for id: String, _ config: StorageConfig) -> RuntimeSwap {
-        guard ["runtimes", "runtime-image"].contains(id), let swap = try? runtimeSwap(config), !swap.first.isEmpty else { return RuntimeSwap() }
+    private func swap(for id: String, _ config: StorageConfig, adding: [String] = []) -> RuntimeSwap {
+        guard ["runtimes", "runtime-image"].contains(id), let swap = try? runtimeSwap(config, adding: adding), !swap.first.isEmpty else { return RuntimeSwap() }
         return swap
     }
 
@@ -125,16 +143,15 @@ extension MountActions {
     }
 
     /// The commands that bring back a component whose files are only on the SSD.
-    private func waysBack(_ id: String, _ relative: String, _ config: StorageConfig) -> [String] {
+    private func waysBack(_ id: String, _ relative: String, _ config: StorageConfig, adding: [String] = []) -> [String] {
         // A folder that the user adopted has to be named again.
         let isOwnFolder = ToolStorage.all.contains { $0.id == id } && ![id, id + ".noindex"].contains { "Tools/" + $0 == relative }
         let adopt = isOwnFolder ? ", then macos-offload tools adopt \(id) \((config.root + "/" + relative).shellQuoted)" : ""
         // Local files cannot join the ones in the image. This keeps them as a backup on the SSD.
         let backup = localFolderIsEmpty(id, config) ? "" : " --backup-only"
-        let swap = swap(for: id, config)
+        let swap = swap(for: id, config, adding: adding)
         let install = Components.installCommand([id]) + backup + swap.options
         let again = "  To use them again: " + (swap.first + [install] + swap.last).joined(separator: ", then ") + adopt
-            + (swap.note.isEmpty ? "" : "\n  " + swap.note)
         let isImage = Components.component(id)?.mounts(config: config).contains { !$0.readOnlyRuntime } == true
         return isImage ? [again, "  To move them to this Mac: run that first, then macos-offload mounts restore --only \(id)"] : [again]
     }
@@ -156,7 +173,7 @@ extension MountActions {
 
     /// The components that no profile adds, and how each one gets to the SSD. A component that
     /// was switched off left its files there, so it is not called kept on this Mac.
-    func pinnedNotes(_ ids: [String], config given: StorageConfig, saved: MountConfiguration?) -> [String] {
+    func pinnedNotes(_ ids: [String], config given: StorageConfig, saved: MountConfiguration?, adding: [String] = []) -> [String] {
         guard !ids.isEmpty else { return [] }
         let config = effectiveConfig(given)
         let away = !fileManager.fileExists(atPath: config.root)
@@ -167,19 +184,18 @@ extension MountActions {
             var lines = ["Kept on this Mac, as you chose: " + kept.joined(separator: ", ")]
             for id in kept where Components.component(id) != nil {
                 let migrate = localFolderIsEmpty(id, config) ? "" : " --migrate"
-                let swap = swap(for: id, config)
+                let swap = swap(for: id, config, adding: adding)
                 let aside = setAside(id, config)
                 let link = brokenFolder(id, config, saved).map { "delete or rename \($0) first, which is a link or damaged, then " } ?? ""
                 let install = (aside?.command ?? "") + Components.installCommand([id]) + migrate + swap.options
                 lines.append("  To move \(id) to the SSD: " + link + (swap.first + [install] + swap.last).joined(separator: ", then "))
-                if !swap.note.isEmpty { lines.append("  " + swap.note) }
                 if let aside { lines.append(aside.note) } else if let path = filesOnSSD(id, config, nil) { lines.append("  The SSD also still has files of \(id) at \(path)") }
             }
             notes.append(lines.joined(separator: "\n"))
         }
         for (id, relative) in left.sorted(by: { $0.key < $1.key }) {
             let first = "Off, its files are still on the SSD at \(config.root)/\(relative): \(id)"
-            notes.append(([first] + waysBack(id, relative, config)).joined(separator: "\n"))
+            notes.append(([first] + waysBack(id, relative, config, adding: adding)).joined(separator: "\n"))
         }
         return notes
     }
@@ -236,10 +252,19 @@ public struct TransferPlan: Equatable, Sendable {
 }
 
 extension MountActions {
-    /// What an install sets up: the request without the folders that are linked or not in use.
+    /// What an install sets up: the request without the folders that are linked, not in use or not there.
     func installTarget(_ request: ComponentRequest, config: StorageConfig, installed: [String]) throws -> (target: [String], notes: [String]) {
         let unlinked = try Components.leaveOutLinks(componentPlan(request, config: config), named: request.named, installed: installed, config: config)
-        return try Components.leaveOutUnused(unlinked, named: request.named, installed: installed, config: config, environment: environment)
+        var plan = try Components.leaveOutUnused(unlinked, named: request.named, installed: installed, config: config, environment: environment)
+        let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+        let current = effectiveConfig(config)
+        for id in plan.target where !request.named.contains(id) && !installed.contains(id) {
+            guard let reason = leftOut(id, current, saved) else { continue }
+            plan.target.removeAll { $0 == id }
+            if case .unusable(let why) = reason { plan.notes.append("Skip \(id): \(why). It stays as it is.") }
+        }
+        guard !plan.target.isEmpty else { throw CommandError("no component is left to install", exitCode: 64) }
+        return plan
     }
 
     /// Reads only. An error is left to the install itself, which explains it.
@@ -257,6 +282,7 @@ extension MountActions {
         }
         var plan = TransferPlan(lines: ["Plan:"])
         var moved: [String] = []
+        var severalNames = false
         for id in target {
             guard let component = Components.component(id) else { continue }
             let full = component.mounts(config: config).filter { mount in
@@ -264,7 +290,9 @@ extension MountActions {
                     && (try? StorageTransfer.entries(mount.mountPoint))?.isEmpty == false
             }
             guard !full.isEmpty else { continue }
-            let bytes = full.reduce(Int64(0)) { $0 + DiskUsage.bytes($1.mountPoint) }
+            let sizes = full.map { DiskUsage.measure($0.mountPoint) }
+            let bytes = sizes.reduce(Int64(0)) { $0 + $1.bytes }
+            severalNames = severalNames || sizes.contains(where: \.severalNames)
             plan.bytes += bytes
             plan.lines.append(Setup.row("\(component.title) (\(id))", bytes) + ", \(way)")
             moved.append(id)
@@ -280,10 +308,11 @@ extension MountActions {
         if !empty.isEmpty { plan.lines.append("  Start empty on the SSD: \(empty.joined(separator: ", "))") }
         let affected = target.filter { moved.contains($0) || new.contains($0) }
         plan.lines += XcodeLocations.places(affected, config: config, runner: runner)
-        plan.lines += [Components.copiesNotice(new, home: config.home), Components.unplugNotice(affected)].compactMap { $0 }
-        guard !moved.isEmpty, policy != .requireChoice else { return plan }
-        plan.lines.append(Self.effort(plan.bytes))
-        if let notice = Components.backupNotice(moved) { plan.lines.append(notice) }
+        if let notice = Components.copiesNotice(new, home: config.home) { plan.lines.append(notice) }
+        if severalNames { plan.lines.append(Components.severalNamesNotice) }
+        if !moved.isEmpty, policy != .requireChoice { plan.lines.append(Self.effort(plan.bytes)) }
+        plan.lines += Components.lossNotice(affected)
+        if let problem = VMData.orbStackProblem(home: config.home, ids: target, root: current.root) { plan.lines.append("Warning: " + problem.detail) }
         return plan
     }
 

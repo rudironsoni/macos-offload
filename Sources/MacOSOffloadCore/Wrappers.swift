@@ -79,6 +79,7 @@ public struct WrapperRunner {
             environment: ProcessInfo.processInfo.environment,
             mounts: (try? selection.get()) ?? ManagedMounts.catalogue(config: config),
             customDerivedData: { customDerivedData(arguments, config: config) },
+            customArchives: { customArchives(arguments, config: config) },
             missingXcode: { Self.missingXcode(environment: ProcessInfo.processInfo.environment) },
             selectedXcode: { Self.selectedXcode(environment: ProcessInfo.processInfo.environment) },
             managedXcodes: { managedXcodes($0, state: MountStateFactory.matching(runner)) }
@@ -96,7 +97,7 @@ public struct WrapperRunner {
     /// `prepare` makes the disk ready (mounts, temporary folder) and throws when it cannot. It
     /// returns the configuration with the root where the volume is mounted right now.
     /// It is called only for commands that use the disk.
-    /// `customDerivedData` is asked only when the disk is not ready, `missingXcode` only when an
+    /// `customDerivedData` and `customArchives` are asked only when the disk is not ready, `missingXcode` only when an
     /// install has the Xcode apps on the disk and the command does not need the disk.
     /// `selectedXcode` is asked when the command needs an Xcode. Nil is not known.
     /// `managedXcodes` only looks. Without another Xcode the only one there serves this command.
@@ -107,6 +108,7 @@ public struct WrapperRunner {
         environment: [String: String],
         mounts: [ManagedMount]? = nil,
         customDerivedData: () -> String? = { nil },
+        customArchives: () -> String? = { nil },
         missingXcode: () -> String? = { nil },
         selectedXcode: () -> String? = { nil },
         managedXcodes: (StorageConfig) -> [String] = { _ in [] },
@@ -134,11 +136,15 @@ public struct WrapperRunner {
         let tool = ShimPolicy.toolName(kind, arguments: arguments)
         let simctlIndex = kind == .simctl ? 0 : (ShimPolicy.xcrunToolIndex(arguments) ?? 0)
         let usesXcodeApps = managed.contains { $0.id == "xcode-apps" }
-        let isOpen = (environment["DEVELOPER_DIR"] ?? "").isEmpty && ShimPolicy.needsXcode(kind, arguments, tools: LocalXcode.tools)
+        let isOpen = (environment["DEVELOPER_DIR"] ?? "").isEmpty && ShimPolicy.needsXcode(kind, arguments)
         let selected = isOpen || usesXcodeApps ? selectedXcode() : nil
-        let hasNoXcode = isOpen && LocalXcode.isMissing(selected, applications: applications)
+        let inUse = isOpen ? LocalXcode.inUse(selected, applications: applications) : selected
+        let hasNoXcode = isOpen && inUse.map(LocalXcode.isTools) != false
+        // xcrun stops at a selected folder that is gone, so it needs the name of the other one.
+        let instead = isOpen && selected != nil && inUse != selected ? inUse : nil
+        let local: [String: String] = instead.map { ["DEVELOPER_DIR": $0] } ?? [:]
         let needsXcode = tool == "xcodebuild" && need != .passThrough && usesXcodeApps
-            && (hasNoXcode || !isOnThisMac(selected, config: config))
+            && (hasNoXcode || !isOnThisMac(inUse, config: config))
         if needsXcode { need = .requiresStorage }
         guard need != .passThrough else {
             let found = hasNoXcode ? managedXcodes(config) : []
@@ -151,8 +157,8 @@ public struct WrapperRunner {
                 return .exec(executable: executable, arguments: toolArguments, environment: [:],
                              warning: "macos-offload: several Xcodes are on the external disk (\(names)). To use one: macos-offload xcodes run APP -- xcrun ...")
             }
-            guard usesXcodeApps, let line = missingXcode() else { return untouched }
-            return .exec(executable: executable, arguments: toolArguments, environment: [:], warning: line)
+            let line = usesXcodeApps && instead == nil ? missingXcode() : nil
+            return .exec(executable: executable, arguments: toolArguments, environment: local, warning: line)
         }
 
         // Where the arguments of xcodebuild begin: at the start, or after "xcrun ... xcodebuild".
@@ -167,16 +173,22 @@ public struct WrapperRunner {
             added["NSUnbufferedIO"] = "YES"
         }
 
+        // Preparing the disk can mount the image with the selected Xcode, also when it then fails.
+        func hasSelected() -> Bool { isOpen && selected.map { FileManager.default.fileExists(atPath: $0) } == true }
         let ready: StorageConfig
         do {
             ready = try prepare()
+            if !hasSelected() { added.merge(local) { $1 } }
         } catch {
+            if !hasSelected() { added.merge(local) { $1 } }
             let message = (error as? CommandError)?.message ?? error.localizedDescription
             let reason = message.split(separator: "\n").first.map(String.init) ?? "unknown"
             var custom: String?
-            if let words = xcodebuildArguments, !needsXcode, ShimPolicy.value(of: "-derivedDataPath", in: words) == nil {
-                custom = customDerivedData()
-                need = ShimPolicy.xcodebuild(words, config: config, mounts: mounts, derivedData: custom)
+            var archives: String?
+            if let words = xcodebuildArguments, !needsXcode {
+                if ShimPolicy.value(of: "-derivedDataPath", in: words) == nil { custom = customDerivedData() }
+                if ShimPolicy.usesArchivesFolder(words) { archives = customArchives() }
+                need = ShimPolicy.xcodebuild(words, config: config, mounts: mounts, derivedData: custom, archives: archives)
             }
             let hint = xcodebuildArguments.flatMap {
                 ShimPolicy.simulatorHint($0, config: config, mounts: mounts ?? ManagedMounts.user(config: config))
@@ -200,7 +212,7 @@ public struct WrapperRunner {
                     tool: tool,
                     reason: reason,
                     diskIsAway: diskIsAway,
-                    blocker: xcodebuildArguments.flatMap { ShimPolicy.xcodebuildBlocker($0, config: config, mounts: mounts, derivedData: custom) },
+                    blocker: xcodebuildArguments.flatMap { ShimPolicy.xcodebuildBlocker($0, config: config, mounts: mounts, derivedData: custom, archives: archives) },
                     hint: hint
                 ),
                 exitCode: diskIsAway ? 69 : (error as? CommandError)?.exitCode ?? 70
@@ -208,7 +220,8 @@ public struct WrapperRunner {
         }
 
         // Only now is the image of the Xcode apps mounted.
-        let found = hasNoXcode ? managedXcodes(ready) : []
+        let isMissing = hasNoXcode && (!hasSelected() || selected.map(LocalXcode.isTools) == true)
+        let found = isMissing ? managedXcodes(ready) : []
         if found.count > 1 { return severalXcodes(found, tool: tool, kind, arguments, config) }
         if found.count == 1 { added.merge(developerDir(found[0])) { $1 } }
 
@@ -268,9 +281,9 @@ public struct WrapperRunner {
     }
 
     /// The active developer folder, found without starting a process.
-    static func selectedXcode(environment: [String: String], link: String = "/var/db/xcode_select_link") -> String? {
+    static func selectedXcode(environment: [String: String], links: [String] = XcodePlaces().links) -> String? {
         if let folder = environment["DEVELOPER_DIR"], !folder.isEmpty { return folder }
-        return try? FileManager.default.destinationOfSymbolicLink(atPath: link)
+        return links.lazy.compactMap { try? FileManager.default.destinationOfSymbolicLink(atPath: $0) }.first
     }
 
     private static func xcodeRefusal(tool: String, reason: String, selected: String?, environment: [String: String],
@@ -304,12 +317,20 @@ public struct WrapperRunner {
             || system.count == 5 && system.starts(with: ["var", "folders"]) && system.last == "T"
     }
 
-    /// The DerivedData folder that is set in Xcode. A relative one starts beside the project.
     func customDerivedData(_ arguments: [String], config: StorageConfig) -> String? {
+        customFolder("IDECustomDerivedDataLocation", arguments, config: config)
+    }
+
+    func customArchives(_ arguments: [String], config: StorageConfig) -> String? {
+        customFolder("IDECustomDistributionArchivesLocation", arguments, config: config)
+    }
+
+    /// A folder that is set in Xcode. A relative one starts beside the project.
+    private func customFolder(_ key: String, _ arguments: [String], config: StorageConfig) -> String? {
         guard PathMatching.same(config.home, NSHomeDirectory()),
-              let result = try? runner.run("/usr/bin/defaults", arguments: ["read", "com.apple.dt.Xcode", "IDECustomDerivedDataLocation"], environment: [:]),
+              let result = try? runner.run("/usr/bin/defaults", arguments: ["read", "com.apple.dt.Xcode", key], environment: [:]),
               result.succeeded else { return nil }
-        let folder = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = (result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
         guard !folder.isEmpty, !folder.hasPrefix("/") else { return folder.isEmpty ? nil : folder }
         let project = ShimPolicy.value(of: "-workspace", in: arguments) ?? ShimPolicy.value(of: "-project", in: arguments)
         let here = URL(fileURLWithPath: fileManager.currentDirectoryPath, isDirectory: true)
@@ -319,13 +340,13 @@ public struct WrapperRunner {
 
     /// One line about an active Xcode that is not there, with the way out. Starts no process,
     /// because this comes before every compiler call.
-    static func missingXcode(environment: [String: String], link: String = "/var/db/xcode_select_link") -> String? {
+    static func missingXcode(environment: [String: String], links: [String] = XcodePlaces().links) -> String? {
         let manager = FileManager.default
         if let folder = environment["DEVELOPER_DIR"], !folder.isEmpty {
             return manager.fileExists(atPath: folder) ? nil
                 : "macos-offload: DEVELOPER_DIR is not there: \(folder). Connect the external disk or run: unset DEVELOPER_DIR"
         }
-        guard let folder = try? manager.destinationOfSymbolicLink(atPath: link), !manager.fileExists(atPath: folder) else { return nil }
+        guard let folder = selectedXcode(environment: [:], links: links), !manager.fileExists(atPath: folder) else { return nil }
         return "macos-offload: the selected Xcode is not there: \(folder). Connect the external disk or run: "
             + XcodesCompatibilityActions.recovery
     }
@@ -445,6 +466,13 @@ public struct WrapperRunner {
     }
 }
 
+/// Where macOS keeps its selection and the apps. Tests use folders of their own.
+struct XcodePlaces: Sendable {
+    /// macOS asks them in this order.
+    var links = ["/var/select/developer_dir", "/var/db/xcode_select_link"]
+    var applications = "/Applications"
+}
+
 /// What this Mac has without the external disk.
 enum LocalXcode {
     static let tools = "/Library/Developer/CommandLineTools"
@@ -460,10 +488,64 @@ enum LocalXcode {
         }
     }
 
-    /// Without a selection Apple's tools use Xcode.app, and otherwise the Command Line Tools.
-    static func isMissing(_ selected: String?, applications: String) -> Bool {
-        let folder = selected ?? applications + "/Xcode.app/Contents/Developer"
-        return isTools(folder) || !FileManager.default.fileExists(atPath: folder)
+    /// The selected folder, or Xcode.app on this Mac when nothing is selected or the selection
+    /// is gone. Nil when neither is there.
+    static func inUse(_ selected: String?, applications: String) -> String? {
+        let folders: [String?] = [selected, applications + "/Xcode.app/Contents/Developer"]
+        return folders.compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// Why a command of this tool did not start. For callers of `developerFolder` that get nil.
+    static let notFound = CommandError("No Xcode is on this Mac or ready on the SSD, and simctl and xcodebuild come with it. "
+        + "Connect the SSD or install an Xcode, then run the command again.", exitCode: 72)
+
+    /// The developer folder for the simctl and xcodebuild commands that this tool starts itself.
+    /// With the Command Line Tools selected, the state that this tool recommends, a plain
+    /// `xcrun simctl` fails although an Xcode is there.
+    ///
+    /// Pass it as DEVELOPER_DIR to these two commands only, never to git or a compiler. The
+    /// selection of the Mac does not change. The order is that of macOS: DEVELOPER_DIR, the
+    /// selection, Xcode.app, then the newest other Xcode on this Mac. The last one is an Xcode of
+    /// this install, and only while the disk has the saved UUID and the image of the apps is mounted.
+    ///
+    /// Nil without an Xcode: print one line, such as `notFound`, and do not start the command.
+    /// The folder can be on the SSD, so ask again after a reconnect and never keep it. An eject
+    /// has to end what it starts from there before it detaches anything.
+    /// Starts no process while this Mac has an Xcode.
+    static func developerFolder(config: StorageConfig, runner: CommandRunning,
+                                environment: [String: String] = ProcessInfo.processInfo.environment,
+                                places: XcodePlaces = XcodePlaces()) -> String? {
+        var first: [String] = places.links.compactMap { try? FileManager.default.destinationOfSymbolicLink(atPath: $0) }
+        if let folder = environment["DEVELOPER_DIR"], !folder.isEmpty { first.insert(folder, at: 0) }
+        first.append(places.applications + "/Xcode.app")
+        if let folder = first.lazy.compactMap(withSimctl).first { return folder }
+        let local = find(in: places.applications).filter { ($0 as NSString).lastPathComponent.hasPrefix("Xcode") }
+        if let folder = newestFirst(local).lazy.compactMap(withSimctl).first { return folder }
+        let current = MountActions(runner: runner).effectiveConfig(config)
+        let managed = WrapperRunner(runner: runner).managedXcodes(current, state: MountStateFactory.matching(runner))
+        return newestFirst(managed).lazy.compactMap(withSimctl).first
+    }
+
+    /// Goes in front of a printed simctl or xcodebuild command, so that it runs as it is. Empty
+    /// when macOS finds the same Xcode by itself.
+    static func commandPrefix(config: StorageConfig, runner: CommandRunning, environment: [String: String], places: XcodePlaces) -> String {
+        guard let folder = developerFolder(config: config, runner: runner, environment: environment, places: places) else { return "" }
+        let selected = WrapperRunner.selectedXcode(environment: environment, links: places.links) ?? places.applications + "/Xcode.app"
+        return withSimctl(selected) == folder ? "" : "DEVELOPER_DIR=\(folder.shellQuoted) "
+    }
+
+    /// Apple takes the app as well as the folder in it.
+    private static func withSimctl(_ path: String) -> String? {
+        [path, path + "/Contents/Developer"].first { FileManager.default.isExecutableFile(atPath: $0 + "/usr/bin/simctl") }
+    }
+
+    private static func newestFirst(_ apps: [String]) -> [String] {
+        func version(_ app: String) -> String {
+            let info = NSDictionary(contentsOfFile: app + "/Contents/Info.plist")
+            return info?["CFBundleShortVersionString"] as? String ?? ""
+        }
+        let known = apps.map { (app: $0, version: version($0)) }
+        return known.sorted { $0.version.compare($1.version, options: .numeric) == .orderedDescending }.map(\.app)
     }
 
     /// Goes behind "Select an Xcode".

@@ -81,6 +81,30 @@ private func commands(_ lines: [String], after start: String) -> [String] {
     }
 }
 
+/// The part that was switched off earlier has new files on this Mac. It must not block the others.
+@Test func theCommandAfterAFullUninstallWorksWithNewLocalFiles() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews", "pip"]))
+    for id in ["archives", "previews"] { try put(try world.image(id) + "/bands/0") }
+    try put(world.config.root + "/Tools/pip.noindex/file")
+    func command(_ lines: [String]) throws -> String {
+        let line = try #require(lines.first { $0.hasPrefix("To use them again: ") })
+        return String(line.dropFirst("To use them again: ".count))
+    }
+    #expect(try !command(world.actions.leftAfterUninstall(config: world.config)).contains("--backup-only"))
+    _ = try world.remove(["archives"])
+    try put(world.config.mountArchivesMount + "/New.xcarchive", "new")
+
+    let lines = world.actions.leftAfterUninstall(config: world.config)
+    _ = try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    #expect(world.saved() == nil)
+    try world.runInstall(command(lines))
+    #expect(world.attached == ["archives", "previews"] && world.saved()?.components?.contains("pip") == true)
+    #expect(lines.contains { $0.contains("archives") && $0.contains("UserBackups") && $0.contains("this Mac") }, "\(lines)")
+    let backups = try FileManager.default.subpathsOfDirectory(atPath: world.config.mountUserBackupRoot)
+    #expect(backups.contains { $0.hasSuffix("/archives/New.xcarchive") }, "\(backups)")
+}
+
 @Test func anAdoptedFolderIsNamedWithTheStepThatUsesItAgain() throws {
     let world = try ComponentWorld()
     _ = try world.install(ComponentRequest(only: ["archives", "gradle"]))
@@ -244,15 +268,17 @@ func theWayBackToRuntimesTakesTheOtherSourceOutFirst(_ installed: [String]) thro
         world.state.attach(try #require(Components.mounts(ids: ["runtime-image"], config: world.config).first))
         let notes = world.actions.pinnedNotes(["runtimes"], config: world.config, saved: record).flatMap { $0.split(separator: "\n").map(String.init) }
         let line = try #require(notes.first { $0.contains("To move runtimes") || $0.contains("To use them again") }, "\(notes)")
-        let command = try #require(commands([line], after: "To ").first)
+        let command = String(line[try #require(line.range(of: "macos-offload mounts install --profile")).lowerBound...].prefix { $0 != "," })
         #expect(throws: CommandError.self) { try world.runInstall(command) }
+        // --only does not remove the only component, so a folder without an image goes in first.
+        #expect(line.contains("macos-offload mounts install --only runtime-installers") == (installed.count == 1), "\(line)")
         if installed.count == 1 {
-            #expect(line.contains("macos-offload mounts uninstall --unload") && command.contains("--root"), "\(line)")
-            _ = try world.actions.uninstall(config: world.config, scope: .user, unload: true, dryRun: false)
-        } else {
-            #expect(line.contains("macos-offload mounts uninstall --only runtime-image"), "\(line)")
-            _ = try world.remove(["runtime-image"])
+            #expect(commands([line], after: "To ").first?.contains("--only runtime-installers") == true)
+            // The mount in memory is not read-only either, so the record stands in for that install.
+            try MountLifecycleFiles.write(configuration: record.with(components: table + ["runtime-installers"], profile: nil), config: world.config, fileManager: .default)
         }
+        #expect(line.contains("macos-offload mounts uninstall --only runtime-image"), "\(line)")
+        _ = try world.remove(["runtime-image"])
         try world.runInstall(command)
         #expect(world.attached.contains("runtimes") && world.saved()?.components?.contains("runtimes") == true)
         try FileManager.default.createDirectory(atPath: image, withIntermediateDirectories: true)
@@ -364,7 +390,7 @@ func theWayBackToRuntimesTakesTheOtherSourceOutFirst(_ installed: [String]) thro
     let lines = try world.setup({ _ in }, answer: { $0.hasPrefix("Start?") ? "n" : "" })
     let question = try #require(lines.firstIndex { $0.hasPrefix("ASK Keep any") })
     let standard = Components.all.filter { $0.tier == .standard }
-    for component in standard { #expect(lines[..<question].contains { $0.contains("(\(component.id))") }, "\(component.id)") }
+    for component in standard where Components.leftOut(component.id, config: world.config) == nil { #expect(lines[..<question].contains { $0.contains("(\(component.id))") }, "\(component.id)") }
     #expect(lines.contains { $0.contains("(pip)") && $0.hasSuffix("3 MB") })
     #expect(lines.contains { $0.contains("(go)") && !$0.contains("MB") })
 }

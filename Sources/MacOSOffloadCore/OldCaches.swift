@@ -6,25 +6,44 @@ enum DiskUsage {
     /// With `clonesOnce`, blocks that files share as APFS clones also count once.
     /// With a deadline the sum can be too small.
     static func bytes(_ path: String, clonesOnce: Bool = false, until deadline: ContinuousClock.Instant? = nil) -> Int64 {
-        guard let root = strdup(path) else { return 0 }
+        measure(path, clonesOnce: clonesOnce, until: deadline).bytes
+    }
+
+    struct Size {
+        var bytes: Int64 = 0
+        /// Some file has more than one name (hard links).
+        var severalNames = false
+        /// False when the deadline came first.
+        var isComplete = true
+        var text: String { (isComplete ? "" : "more than ") + DiskUsage.text(bytes) }
+    }
+
+    static func measure(_ path: String, clonesOnce: Bool = false, until deadline: ContinuousClock.Instant? = nil) -> Size {
+        var size = Size()
+        guard let root = strdup(path) else { return size }
         defer { free(root) }
         var paths: [UnsafeMutablePointer<CChar>?] = [root, nil]
-        guard let walk = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return 0 }
+        guard let walk = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return size }
         defer { fts_close(walk) }
-        var total: Int64 = 0
         var links: Set<FileID> = []
         var clones: Set<UInt64> = []
         while let entry = fts_read(walk) {
-            if let deadline, ContinuousClock.now >= deadline { break }
+            if let deadline, ContinuousClock.now >= deadline {
+                size.isComplete = false
+                break
+            }
             let kind = Int32(entry.pointee.fts_info)
             guard [FTS_F, FTS_D, FTS_SL, FTS_DEFAULT].contains(kind), let node = entry.pointee.fts_statp?.pointee else { continue }
             // A file with several names uses its blocks once.
-            if kind != FTS_D, node.st_nlink > 1, !links.insert(FileID(node)).inserted { continue }
+            if kind != FTS_D, node.st_nlink > 1 {
+                size.severalNames = true
+                guard links.insert(FileID(node)).inserted else { continue }
+            }
             if clonesOnce, kind == FTS_F, let clone = clone(entry.pointee.fts_accpath), !clones.insert(clone.id).inserted {
-                total += clone.ownBytes
-            } else { total += Int64(node.st_blocks) * 512 }
+                size.bytes += clone.ownBytes
+            } else { size.bytes += Int64(node.st_blocks) * 512 }
         }
-        return total
+        return size
     }
 
     /// What a file and its clones have in common, and the bytes that only this one uses.
@@ -83,7 +102,7 @@ struct OldCaches {
         ("homebrew", "Library/Caches/Homebrew"), ("cargo", ".cargo/registry"), ("cargo", ".cargo/git"), ("uv", ".cache/uv"),
         ("go", "Library/Caches/go-build"), ("go", "go/pkg/mod"), ("pip", "Library/Caches/pip"),
         ("swiftpm", "Library/Caches/org.swift.swiftpm"), ("bun", ".bun/install/cache"),
-        ("gradle", ".gradle/caches"), ("gradle", ".gradle/wrapper/dists"), ("npm", ".npm/_cacache")
+        ("gradle", ".gradle/caches"), ("gradle", ".gradle/wrapper/dists"), ("cocoapods", "Library/Caches/CocoaPods"), ("npm", ".npm/_cacache")
     ]
 
     func find(_ ids: [String]) -> [Folder] {
@@ -97,6 +116,42 @@ struct OldCaches {
         }
     }
 
+    /// Caches that are there and that `find` leaves out, with the reason.
+    func kept(_ ids: [String]) -> [String] {
+        Self.folders.compactMap { id, relative in
+            let path = config.home + "/" + relative
+            guard ids.contains(id), let reason = obstacle(path) else { return nil }
+            return "Keep the \(id) cache at \(path): \(reason), so it is left as it is"
+        }
+    }
+
+    func obstacle(_ path: String) -> String? {
+        if let link = Components.link(at: path, below: config.home) {
+            return FileManager.default.fileExists(atPath: path) ? "\(link.path) is a link to \(link.target)" : nil
+        }
+        do {
+            guard let node = try StorageTransfer.info(path) else { return nil }
+            if let home = try StorageTransfer.info(config.home), node.st_dev != home.st_dev { return "it is on another volume" }
+            _ = try FileManager.default.contentsOfDirectory(atPath: path)
+            return nil
+        } catch { return "it cannot be read" }
+    }
+
+    /// What to know before the first cache is deleted. `tools import` only fills an empty place.
+    func keepAdvice(_ folders: [Folder], canImport: (Folder) -> Bool) -> [String] {
+        guard !folders.isEmpty else { return [] }
+        let home = PathMatching.same(config.home, NSHomeDirectory()) ? "" : " --home " + config.home.shellQuoted
+        let commands = folders.filter(canImport).map { folder -> String in
+            // The store of npm is the folder above its cache.
+            let source = folder.id == "npm" ? (folder.path as NSString).deletingLastPathComponent : folder.path
+            return "  macos-offload tools import \(folder.id) \(source.shellQuoted)" + home
+        }
+        let lines = ["These files are not copied. After you delete them, the tools download or build them again."]
+        guard !commands.isEmpty else { return lines }
+        return lines + ["To keep a cache that has a command below, do not delete it yet. After setup and before you use the tool, run the command. "
+            + "The place of that cache on the SSD must still be empty."] + commands
+    }
+
     /// Why this folder is not an old cache. Nil when nothing uses it.
     func reasonToKeep(_ folder: Folder) throws -> String? {
         for key in ToolStorage.all.first(where: { $0.id == folder.id })?.settings ?? [] {
@@ -107,6 +162,9 @@ struct OldCaches {
         if folder.id == "cargo", ToolStorage.cargoSettingsHaveRelativePath(home: config.home) {
             return "~/.cargo has settings with relative paths, so cargo still uses it for projects outside your home"
         }
+        if folder.id == "cocoapods", ToolStorage.podSettingsNameCache(home: config.home) {
+            return "~/.cocoapods/config.yaml sets the cache folder, so pod can still use it"
+        }
         return try EjectPreparation(runner: actions.runner).user(of: folder.path, tools: Self.programs[folder.id] ?? []).map {
             "\($0) uses it. Quit it and run macos-offload tools clean"
         }
@@ -116,6 +174,7 @@ struct OldCaches {
     private static let programs = [
         "homebrew": ["brew", "brew.rb"], "cargo": ["cargo", "rustc"], "uv": ["uv", "uvx"], "go": ["go"], "pip": ["pip", "pip3"],
         "swiftpm": ["swift-build", "swift-package", "swift-run", "swift-test"], "bun": ["bun", "bunx"], "gradle": ["gradle", "gradlew"],
+        "cocoapods": ["pod"],
         "npm": ["npm", "npx", "npm-cli.js", "npx-cli.js"]
     ]
 
@@ -132,7 +191,8 @@ struct OldCaches {
             let ready = ToolStorage.all.filter { tool in
                 saved.components?.contains(tool.id) == true && (try? tool.verify(tool.directory(current, saved), current)) != nil
             }
-            var lines: [String] = []
+            // The second pass is only about what the user accepted.
+            var lines: [String] = accepted == nil ? kept(ready.map(\.id)) : []
             for folder in find(ready.map(\.id)) where accepted?.contains(folder.path) != false {
                 let what = folder.name
                 if let reason = try reasonToKeep(folder) { lines.append("Keep the \(what): \(reason)"); continue }
@@ -142,6 +202,9 @@ struct OldCaches {
                     try StorageTransfer.removeTree(folder.path)
                     lines.append("Deleted the old " + what)
                 } catch { lines.append("Warning: could not delete all of the old \(what): \(actions.describe(error))") }
+            }
+            if dryRun {
+                lines += keepAdvice(found) { actions.canImport($0, current, saved) }
             }
             return lines.isEmpty ? ["No old caches to delete"] : lines
         }
@@ -182,9 +245,9 @@ struct ShellSettings {
     }
 
     /// Also from ~/.zshrc, because the setting can be newer than the block.
-    static func remove(config: StorageConfig, runner: CommandRunning) -> [String] {
-        let other = folder(config: config, runner: runner).map { ShellSettings(config: config, folder: $0).remove() } ?? []
-        return ShellSettings(config: config).remove() + other
+    static func remove(config: StorageConfig, runner: CommandRunning, dryRun: Bool = false) -> [String] {
+        let other = folder(config: config, runner: runner).map { ShellSettings(config: config, folder: $0).remove(dryRun: dryRun) } ?? []
+        return ShellSettings(config: config).remove(dryRun: dryRun) + other
     }
     private static let start = "# >>> macos-offload >>>"
     private static let end = "# <<< macos-offload <<<"
@@ -251,12 +314,12 @@ struct ShellSettings {
         try save(text)
     }
 
-    func remove() -> [String] {
+    func remove(dryRun: Bool = false) -> [String] {
         do {
             var text = try text()
             guard let range = try range(in: text) else { return [] }
             text.removeSubrange(range)
-            try save(text)
+            if !dryRun { try save(text) }
             return ["Remove the macos-offload block from \(file)"]
         } catch {
             // Nothing of ours is in a file that cannot be read this way.

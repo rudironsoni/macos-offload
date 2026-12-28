@@ -142,10 +142,6 @@ public struct StorageActions {
         return ["Nothing is installed yet, so the wrappers run the real tools without the disk. They do not use --root. To use the disk run: macos-offload setup"]
     }
 
-    static func hasShims(config: StorageConfig) -> Bool {
-        ["xcrun", "simctl", "xcodebuild"].contains { (try? isOurs($0, config: config)) == true }
-    }
-
     /// Nil when there is nothing at the path.
     private static func isOurs(_ name: String, config: StorageConfig) throws -> Bool? {
         let path = config.shimDirectory + "/" + name
@@ -157,13 +153,13 @@ public struct StorageActions {
     }
 
     /// Removes the wrappers in the shim folder, links and scripts. Says what it left.
-    static func removeShims(config: StorageConfig) -> [String] {
+    static func removeShims(config: StorageConfig, dryRun: Bool = false) -> [String] {
         ["xcrun", "simctl", "xcodebuild"].compactMap { name in
             let path = config.shimDirectory + "/" + name
             do {
                 guard let ours = try isOurs(name, config: config) else { return nil }
                 guard ours else { return "Kept \(path), which is not from macos-offload" }
-                guard unlink(path) == 0 else { throw CommandError(String(cString: strerror(errno))) }
+                guard dryRun || unlink(path) == 0 else { throw CommandError(String(cString: strerror(errno))) }
                 return "Remove the \(name) wrapper"
             } catch { return "Kept \(path): \((error as? CommandError)?.message ?? error.localizedDescription)" }
         }
@@ -330,7 +326,8 @@ extension MountActions {
         let names = (try? fileManager.contentsOfDirectory(atPath: config.xcodeRoot)) ?? []
         lines += names.filter { $0.hasSuffix(".app") }.sorted().map { "  \($0): \(config.xcodeRoot)/\($0)" }
         if (try? StorageTransfer.entries(config.mountUserBackupRoot))?.isEmpty == false {
-            lines.append("  Backups of your folders: \(config.mountUserBackupRoot). Delete them yourself when you no longer need them.")
+            let size = DiskUsage.measure(config.mountUserBackupRoot, until: ContinuousClock.now + .seconds(10))
+            lines.append("  Backups of your folders (\(size.text)): \(config.mountUserBackupRoot). Delete them yourself when you no longer need them.")
         }
         let reserve = (try? StorageTransfer.info(config.spaceReservePath)).flatMap { $0 }
         if let reserve { lines.append("  Reserve file (\(DiskUsage.text(reserve.st_size)), holds no data): \(config.spaceReservePath)") }
@@ -341,7 +338,14 @@ extension MountActions {
         // Both fill the same place on this Mac.
         let usable = ids.filter { $0 != "runtime-image" || !ids.contains("runtimes") }
         if !usable.isEmpty {
-            lines.append("To use them again: " + Components.installCommand(usable) + " --load" + place)
+            // One folder with files stops the whole command.
+            let filled = usable.filter { !localFolderIsEmpty($0, config) }
+            let policy: String = filled.isEmpty ? "" : " --backup-only"
+            let command: String = Components.installCommand(usable) + policy + " --load" + place
+            lines.append("To use them again: " + command)
+            if !filled.isEmpty {
+                lines.append("  The folder on this Mac also has files for: \(filled.joined(separator: ", ")). That command moves them to \(config.mountUserBackupRoot).")
+            }
         }
         for tool in ToolStorage.all {
             // A folder that the user adopted has to be named again.

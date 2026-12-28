@@ -6,6 +6,8 @@ import Foundation
 struct XcodesSettings {
     let config: StorageConfig
     let runner: CommandRunning
+    /// Nil is the one that matches the runner.
+    var state: (any MountStateReading)?
     private let domain = "com.xcodesorg.xcodesapp"
     private var record: String { config.applicationSupportDirectory + "/xcodes-settings.json" }
     private let marker = "# >>> macos-offload XCODES_DIRECTORY >>>"
@@ -166,12 +168,26 @@ struct XcodesSettings {
         return plan
     }
 
+    /// The configuration with the root of today, while the Xcode folder of this install is there.
+    /// Throws on another disk, and while the folder is only the empty one below an image.
+    func ready() throws -> StorageConfig {
+        let actions = MountActions(runner: runner, state: state)
+        let current = try actions.quickConfig(config)
+        let directory = try current.appsDirectory()
+        if directory == current.appMount {
+            _ = try actions.verifiedMountedIDs(mounts: Components.mounts(ids: ["xcode-apps"], config: current))
+        }
+        guard FileManager.default.fileExists(atPath: directory) else {
+            throw CommandError("\(directory) is not there", exitCode: 69)
+        }
+        return current
+    }
+
     /// Sets the login value while the folder is there. Without the disk the old value comes back,
-    /// so that no program gets a path that leads nowhere.
+    /// so that no program gets a path that leads nowhere. An error counts as no disk.
     func refresh() throws {
         guard var saved = try load() else { return }
-        let directory = try config.appsDirectory()
-        guard FileManager.default.fileExists(atPath: directory) else {
+        guard let directory = try? ready().appsDirectory() else {
             if try saved.owns(loginValue()) { try setLogin(saved.owns(saved.previous) ? nil : saved.previous) }
             return
         }
@@ -204,13 +220,6 @@ struct XcodesSettings {
         }
         if let block = saved.block { _ = try managedRange(of: block, in: shellText(shellFile(saved))) }
         _ = try loginValue()
-    }
-
-    /// The command that makes the current settings again after a full uninstall.
-    func profileCommand() throws -> (command: String, hasBlock: Bool)? {
-        guard let saved = try load() else { return nil }
-        let options = (saved.block == nil ? "" : " --shell") + (saved.installedApp == nil ? "" : " --app")
-        return ("macos-offload xcodes install-profile" + options, saved.block != nil)
     }
 
     private func managedRange(of block: String, in text: String) throws -> Range<String.Index>? {
@@ -257,7 +266,7 @@ struct XcodesSettings {
             let saved = try load()
             let directory = try config.appsDirectory()
             let value = try saved == nil ? nil : loginValue()
-            let present = FileManager.default.fileExists(atPath: directory)
+            let present = (try? ready()) != nil
             let login = try saved.map { present ? value == directory : !$0.owns(value) } == true
                 && FileManager.default.fileExists(atPath: config.mountUserLaunchAgentPath)
                 && MountActions(runner: runner).agentIsLoaded(config: config)

@@ -42,10 +42,7 @@ public enum MountStatusFormatter {
 
     /// The mounts explain themselves in the lifecycle line. These do not.
     private static func localProblems(_ report: MountStatusReport) -> [String] {
-        let prefixes = ["Mount agent", "Mount user LaunchAgent", "Local files in", "Old agent", "macOS was updated"]
-        return report.checks.filter { check in
-            check.status != .pass && prefixes.contains { (prefix: String) in check.label.hasPrefix(prefix) }
-        }.map(\.humanLine)
+        report.checks.filter { $0.status != .pass && $0.isAboutThisMac }.map(\.humanLine)
     }
 
     /// One line about what this version could also move, when the install is healthy.
@@ -55,7 +52,8 @@ public enum MountStatusFormatter {
         }
         func line(_ tier: ComponentTier, _ label: String, _ extra: String) -> String? {
             let hasRuntime = components.contains { $0.installed && $0.id == "runtime-image" }
-            let ids = components.filter { !$0.installed && !$0.pinned && $0.supported && $0.tier == tier && $0.id != "runtime-image" && !(hasRuntime && $0.id == "runtimes") }.map(\.id)
+            let others = components.filter { !$0.installed && !$0.pinned && !$0.isLeftOut && $0.supported && $0.tier == tier }
+            let ids = others.map(\.id).filter { $0 != "runtime-image" && !(hasRuntime && $0 == "runtimes") }
             return ids.isEmpty ? nil
                 : "\(label): \(ids.joined(separator: ", ")). To add: macos-offload mounts install\(extra) --only \(ids.joined(separator: ","))"
         }

@@ -195,10 +195,7 @@ public enum Components {
                 volumeName: "XcodeDeviceSupport", defaultSize: "200g", requiredOwner: "user", requiredMode: "0755"
             )]
         },
-        otherDeviceSupport("watchos", "watchOS", "Watch", "an Apple Watch"),
-        otherDeviceSupport("tvos", "tvOS", "TV", "an Apple TV"),
-        otherDeviceSupport("visionos", "visionOS", "Vision", "an Apple Vision Pro"),
-        otherDeviceSupport("macos", "macOS", "Mac", "another Mac"),
+    ] + otherDeviceSupport + [
         Component(
             id: "previews",
             title: "SwiftUI preview data",
@@ -264,6 +261,45 @@ public enum Components {
     public static let optionalForSetup = ["rustup", "jetbrains", "npm", "uv-python", "mise", "nvm", "android-sdk", "android-avd",
                                           "playwright", "huggingface", "ollama", "colima"]
 
+    /// Few people have these devices, and each image makes an eject slower. So no profile adds one
+    /// whose folder is missing or empty.
+    private static let otherDeviceSupport: [Component] = [
+        otherDeviceSupport("watchos", "watchOS", "Watch", "an Apple Watch"),
+        otherDeviceSupport("tvos", "tvOS", "TV", "an Apple TV"),
+        otherDeviceSupport("visionos", "visionOS", "Vision", "an Apple Vision Pro"),
+        otherDeviceSupport("macos", "macOS", "Mac", "another Mac")
+    ]
+
+    /// Why setup and the profiles leave out one of these parts.
+    enum LeftOut: Equatable {
+        /// By name it can be installed.
+        case empty
+        /// With the reason. An install by name stops at it too.
+        case unusable(String)
+    }
+
+    /// Looks only at this Mac. `MountActions.leftOut` also knows the SSD.
+    static func leftOut(_ id: String, config: StorageConfig) -> LeftOut? {
+        guard let path = otherDeviceSupport.first(where: { $0.id == id })?.mounts(config: config).first?.mountPoint else { return nil }
+        if let link = link(at: path, below: config.home) { return .unusable("\(link.path) is your own link to \(link.target)") }
+        do {
+            guard let node = try StorageTransfer.info(path) else { return .empty }
+            guard node.st_mode & S_IFMT == S_IFDIR else { return .unusable("\(path) is not a folder") }
+            return try StorageTransfer.entries(path).isEmpty ? .empty : nil
+        } catch { return .unusable("\(path) cannot be read") }
+    }
+
+    /// `root` is the SSD when it is there. Without it nobody knows what the SSD has.
+    static func note(_ id: String, _ reason: LeftOut, root: String?) -> String {
+        switch reason {
+        case .empty:
+            let found = root.map { " and \($0) has no files of it." }
+                ?? ". The SSD was not checked for files of it. To check it, connect it and run macos-offload components --root PATH."
+            return "Not offered while its folder on this Mac is missing or empty" + found + " To use the SSD for it anyway: " + installCommand([id])
+        case .unusable(let why): return "Not offered, because \(why). To use the SSD for it, solve this first."
+        }
+    }
+
     /// Like `device-support`. Xcode keeps a folder for each platform that it can debug on a device.
     private static func otherDeviceSupport(_ id: String, _ platform: String, _ name: String, _ device: String) -> Component {
         Component(id: "device-support-" + id, title: platform + " device support files", tier: .standard,
@@ -275,26 +311,15 @@ public enum Components {
         }
     }
 
-    /// Parts that hold the disk of a virtual machine.
-    private static let virtualMachines = ["orbstack", "docker", "colima", "android-avd"]
     /// Stores that link or clone their files into projects, which only works on one disk.
     private static let sharedStores = ["uv", "bun", "pnpm"]
 
     /// What to know before the component goes to the SSD.
     public static func note(_ id: String) -> String? {
-        if virtualMachines.contains(id) {
-            return "One unplug while it runs can destroy its virtual disk and everything in it. Quit it before you unplug, and keep a backup on another disk."
-        }
+        if component(id)?.data == .yours { return unplugRisk }
         guard sharedStores.contains(id) else { return nil }
         return "Projects on this Mac get full copies of its files, because files cannot be shared between two disks. "
             + "That can use more space here. To leave it out, add --except \(id)."
-    }
-
-    static func unplugNotice(_ ids: [String]) -> String? {
-        let machines = ids.filter(virtualMachines.contains)
-        guard !machines.isEmpty else { return nil }
-        return "One unplug while it runs can destroy the virtual disk of \(machines.joined(separator: " or ")) and everything in it. "
-            + "Quit it before you unplug, and keep a backup on another disk."
     }
 
     /// For the stores that are in use. The others have no project to copy to.
@@ -445,7 +470,7 @@ public enum Components {
         return (target, notes)
     }
 
-    private static func link(at path: String, below home: String) -> (path: String, target: String)? {
+    static func link(at path: String, below home: String) -> (path: String, target: String)? {
         var current = path
         while PathMatching.isDescendant(current, of: home) {
             if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: current) { return (current, target) }
@@ -556,4 +581,6 @@ public struct ComponentStatus: Codable, Equatable, Sendable {
     /// The user keeps it on this Mac.
     public var pinned: Bool = false
     public var note: String?
+    /// Setup and the profiles leave it out, so nothing advises it.
+    public var isLeftOut: Bool = false
 }

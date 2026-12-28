@@ -93,7 +93,8 @@ public enum ShimPolicy {
         _ arguments: [String],
         config: StorageConfig,
         mounts: [ManagedMount]? = nil,
-        derivedData: String? = nil
+        derivedData: String? = nil,
+        archives: String? = nil
     ) -> ShimNeed {
         let words = xcodebuildWords(arguments)
         if words.contains(where: xcodebuildPassThrough.contains) {
@@ -102,16 +103,23 @@ public enum ShimPolicy {
         if words.contains(where: xcodebuildPrefers.contains) {
             return .prefersStorage
         }
-        return xcodebuildBlocker(arguments, config: config, mounts: mounts, derivedData: derivedData) == nil ? .prefersStorage : .requiresStorage
+        let blocker = xcodebuildBlocker(arguments, config: config, mounts: mounts, derivedData: derivedData, archives: archives)
+        return blocker == nil ? .prefersStorage : .requiresStorage
+    }
+
+    /// An archive without a path of its own goes to the folder that is set in Xcode.
+    static func usesArchivesFolder(_ arguments: [String]) -> Bool {
+        xcodebuildWords(arguments).contains("archive") && value(of: "-archivePath", in: arguments) == nil
     }
 
     /// For a command that builds: what ties it to the disk, or nil when nothing does.
-    /// `derivedData` is the folder that is set in Xcode, when it is not the default one.
+    /// `derivedData` and `archives` are the folders that are set in Xcode, when they are not the default ones.
     public static func xcodebuildBlocker(
         _ arguments: [String],
         config: StorageConfig,
         mounts: [ManagedMount]? = nil,
-        derivedData custom: String? = nil
+        derivedData custom: String? = nil,
+        archives: String? = nil
     ) -> XcodebuildBlocker? {
         let mounts = mounts ?? ManagedMounts.user(config: config)
         // The simulators are on the disk wherever the build data goes.
@@ -128,7 +136,7 @@ public enum ShimPolicy {
             return .buildData
         }
         if xcodebuildWords(arguments).contains("archive") {
-            let archive = value(of: "-archivePath", in: arguments) ?? config.mountArchivesMount
+            let archive = value(of: "-archivePath", in: arguments) ?? archives ?? config.mountArchivesMount
             if isManagedOrOnDisk(archive, config: config, mounts: mounts) {
                 return .archive
             }
@@ -243,22 +251,13 @@ public enum ShimPolicy {
         return index < arguments.count ? index : nil
     }
 
-    /// Whether the command needs more than the Command Line Tools in `tools`. Their own tools,
-    /// such as git and clang, never depend on an Xcode.
-    static func needsXcode(_ kind: WrapperKind, _ arguments: [String], tools: String) -> Bool {
-        guard kind == .xcrun else { return true }
-        func isMissing(_ tool: String) -> Bool {
-            !tool.contains("/") && !FileManager.default.fileExists(atPath: tools + "/usr/bin/" + tool)
+    /// Whether the command runs or looks for simctl or xcodebuild, which only an Xcode has. A
+    /// compiler never gets another Xcode, because its result must not depend on the disk.
+    static func needsXcode(_ kind: WrapperKind, _ arguments: [String]) -> Bool {
+        guard kind == .xcrun, xcrunToolIndex(arguments) == nil else { return toolName(kind, arguments: arguments) != "xcrun" }
+        return arguments.indices.dropLast().contains { index in
+            ["-f", "-find"].contains(oneDash(arguments[index])) && ["simctl", "xcodebuild"].contains(arguments[index + 1])
         }
-        let index = xcrunToolIndex(arguments)
-        var options = Array(arguments[..<(index ?? arguments.count)])
-        while !options.isEmpty {
-            let option = oneDash(options.removeFirst())
-            guard let value = options.first else { break }
-            if option == "-sdk", !value.hasPrefix("/"), !value.lowercased().hasPrefix("macosx") { return true }
-            if option == "-f" || option == "-find" { return isMissing(value) }
-        }
-        return index.map { isMissing(arguments[$0]) } ?? false
     }
 
     public static func xcrun(_ arguments: [String], config: StorageConfig, mounts: [ManagedMount]? = nil) -> ShimNeed {

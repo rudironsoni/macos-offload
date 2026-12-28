@@ -24,13 +24,14 @@ struct ToolStorage: Sendable {
         .init("swiftpm", "SwiftPM shared cache", .standard),
         .init("bun", "Bun install cache", .standard, "BUN_INSTALL_CACHE_DIR"),
         .init("gradle", "Gradle user home", .standard, "GRADLE_USER_HOME"),
+        .init("cocoapods", "CocoaPods cache", .standard, "CP_CACHE_DIR"),
         .init("npm", "npm and npx cache", .yolo, "npm_config_cache", "NPM_CONFIG_CACHE"),
         .init("orbstack", "OrbStack data, which OrbStack moves itself", .yolo),
         .init("docker", "Docker Desktop data, which Docker Desktop moves itself", .yolo)
     ]
 
     /// Stores that need nothing but variables, for programs the launchers cannot reach.
-    static let shellIDs = ["uv", "go", "pip", "bun", "gradle"]
+    static let shellIDs = ["uv", "go", "pip", "bun", "gradle", "cocoapods"]
 
     /// Everything `apply` can point at the store.
     var settings: [String] { id == "go" ? ["GOCACHE", "GOMODCACHE"] : variables }
@@ -69,8 +70,19 @@ struct ToolStorage: Sendable {
     func ownSettings(_ current: [String: String], _ config: StorageConfig) -> [String] {
         let made = madeSettings(current, config)
         let own = settings.filter { current[$0]?.isEmpty == false && !made.contains($0) }
+        if id == "cocoapods", Self.hasOtherPodCache(current, home: config.home) { return settings }
         // npm reads one setting under both names.
         return id == "npm" && !own.isEmpty ? settings : own
+    }
+
+    /// Two more places where the user can choose the cache of CocoaPods. CP_CACHE_DIR would win over both.
+    private static func hasOtherPodCache(_ current: [String: String], home: String) -> Bool {
+        current["CP_HOME_DIR"]?.isEmpty == false || podSettingsNameCache(home: home)
+    }
+
+    static func podSettingsNameCache(home: String) -> Bool {
+        let settings = try? String(contentsOfFile: home + "/.cocoapods/config.yaml", encoding: .utf8)
+        return settings?.split(whereSeparator: \.isNewline).contains { $0.contains(#/^[:"']*cache_root\b/#) } == true
     }
 
     /// The settings among `current` that this tool made. If its configuration cannot be read,
@@ -137,7 +149,7 @@ struct ToolStorage: Sendable {
                         create: Bool, dryRun: Bool) throws -> [String] {
         var plans: [String] = []
         var paths = saved?.toolDirectories ?? [:]
-        let caches: Set<String> = ["homebrew","go","pip","uv","swiftpm","bun"]
+        let caches: Set<String> = ["homebrew","go","pip","uv","swiftpm","bun","cocoapods"]
         func overlapsStore(_ path: String, excluding id: String) -> Bool {
             paths.contains { key, relative in
                 guard key != id else { return false }
@@ -219,13 +231,10 @@ extension ToolStorage {
     func checkVM(_ path: String, _ config: StorageConfig, _ saved: MountConfiguration) throws {
         guard ownedByProduct else { return }
         let docker = id == "docker"
-        let file = config.home + (docker ? "/Library/Group Containers/group.com.docker/settings-store.json" : "/.orbstack/vmconfig.json")
-        let key = docker ? "diskImageLocation" : "data_dir"
         let image = docker ? "Docker.raw" : "data.img.raw"
         let message = "Configure \(title) in the product and verify \(image) at \(path) before launching"
-        guard try StorageTransfer.info(file).map({ $0.st_mode & S_IFMT == S_IFREG }) == true,
-              let settings = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: file))) as? [String:Any],
-              let location = settings[key] as? String ?? (docker ? settings["dataFolder"] as? String : nil) else {
+        guard try StorageTransfer.info(VMData.settings(id, home: config.home)).map({ $0.st_mode & S_IFMT == S_IFREG }) == true,
+              let location = VMData.location(id, home: config.home) else {
             throw CommandError(message, exitCode: 78)
         }
         func isStore(_ store: String) -> Bool { PathMatching.same(location, store) || PathMatching.same(location, store + "/" + image) }
@@ -366,7 +375,8 @@ extension MountActions {
         // Your own settings win, unless tools env made them. With nothing left to set, the disk is not needed.
         let own = shim ? tools[0].ownSettings(current, given) : []
         if !own.isEmpty, Set(own) == Set(tools[0].settings) {
-            try WrapperRunner().exec(command[0], arguments: Array(command.dropFirst()), environment: [:])
+            try WrapperRunner().exec(command[0], arguments: Array(command.dropFirst()), environment: [:],
+                                     removing: tools[0].madeSettings(current, given))
         }
         var env: [String:String] = [:]
         var args = command
@@ -382,6 +392,9 @@ extension MountActions {
                 let path = try tool.directory(config, saved)
                 try tool.verify(path, config)
                 try tool.checkVM(path, config, saved)
+                if tool.id == "orbstack", let problem = VMData.orbStackProblem(home: config.home) {
+                    FileHandle.standardError.write(Data("macos-offload: warning: \(problem.detail)\n".utf8))
+                }
                 if tool.id == "homebrew" { tool.warnAboutHomebrewOverride(config, path: path) }
                 try tool.apply(path, home: config.home, command: &args, env: &env)
                 for child in env.values where child.hasPrefix(path + "/") {
@@ -442,6 +455,7 @@ extension MountActions {
         let tools = ToolStorage.all.filter { ToolStorage.shellIDs.contains($0.id) }
         let current = ProcessInfo.processInfo.environment
         let ours = Set(tools.flatMap { $0.madeSettings(current, given) })
+        let own = Set(tools.flatMap { $0.ownSettings(current, given) })
         func isOurs(_ key: String) -> Bool { ours.contains(key) }
         do {
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default) else { return ([], nil) }
@@ -454,8 +468,10 @@ extension MountActions {
                 var command = [tool.id]
                 try tool.apply(path, home: config.home, command: &command, env: &env)
             }
-            let own = env.filter { key, _ in isOurs(key) || current[key]?.isEmpty != false }
-            return (own.sorted { $0.key < $1.key }.map { "export \($0.key)=\($0.value.shellQuoted)" }, nil)
+            let unset: [String] = own.filter(isOurs).sorted().map { "unset \($0)" }
+            let keys: [String] = env.keys.filter { !own.contains($0) }.sorted()
+            let export: [String] = keys.map { "export \($0)=\((env[$0] ?? "").shellQuoted)" }
+            return (unset + export, nil)
         } catch {
             return (tools.flatMap(\.settings).filter(isOurs).map { "unset \($0)" },
                     "tool storage unavailable, using the normal caches: \(describe(error))")
@@ -478,13 +494,18 @@ extension MountActions {
                 try EjectPreparation(runner: runner).requireStoppedVMs([id])
                 guard action == "adopt" else { throw CommandError("use the product to move virtual disks, then adopt the folder", exitCode: 78) }
             }
-            if !exporting && !PathMatching.same(requested, current), try StorageTransfer.info(current) != nil,
+            let layout = action == "import" ? CacheLayout.all[id] : nil
+            if layout == nil, !exporting && !PathMatching.same(requested, current), try StorageTransfer.info(current) != nil,
                try !StorageTransfer.entries(current).isEmpty {
                 throw CommandError("refusing to replace occupied \(id) storage", exitCode: 78)
             }
             let source = exporting ? current : requested
             guard let node = try StorageTransfer.info(source), node.st_mode & S_IFMT == S_IFDIR else {
                 throw CommandError("expected an existing directory: \(source)", exitCode: 78)
+            }
+            if let layout {
+                let parts = try CacheLayout.parts(layout, in: source, tool: id, home: config.home)
+                return try importCaches(parts, from: source, of: tool, to: current, config: config, dryRun: dryRun)
             }
             let target: String
             if action == "adopt" {
@@ -509,7 +530,8 @@ extension MountActions {
             if action == "adopt" {
                 try tool.verify(target, config)
                 try tool.checkVM(target, config, saved)
-                plan = "Use existing \(id) directory at \(target)"
+                let warning = id == "orbstack" ? VMData.orbStackProblem(home: config.home).map { "\nWarning: " + $0.detail } : nil
+                plan = "Use existing \(id) directory at \(target)" + (warning ?? "")
             } else {
                 let parent = (target as NSString).deletingLastPathComponent
                 guard try StorageTransfer.info(target) == nil, !PathMatching.isDescendant(target, of: source),

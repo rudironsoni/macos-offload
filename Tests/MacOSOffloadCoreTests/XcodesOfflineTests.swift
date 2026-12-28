@@ -194,11 +194,12 @@ private func lab() throws -> (config: StorageConfig, bin: String) {
 func newRuntimesAreDownloadedByXcodeItself(_ version: String, _ platform: String, _ number: String) throws {
     let (config, bin) = try lab()
     let calls = LockedBox<[(String, [String], [String: String])]>([])
-    let tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin, "HOME": "/Users/someone"]) { exe, args, env in
+    var tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin, "HOME": "/Users/someone"]) { exe, args, env in
         calls.update { $0.append((exe, args, env)) }
         try Data().write(to: URL(fileURLWithPath: args[3] + "/Runtime Name.dmg"))
         return 0
     }
+    tool.places = try placesWithAnXcode()
     let plan = try tool.download(version, config: config, runtime: true, dryRun: true, cache: bin, freeBytes: { _ in .max })
     #expect(plan.contains { $0.contains("/usr/bin/xcodebuild -downloadPlatform \(platform) -exportPath") && $0.contains("-buildVersion \(number)") })
     #expect(calls.value.isEmpty && !FileManager.default.fileExists(atPath: config.runtimeInstallers))
@@ -224,6 +225,7 @@ func otherRuntimesStillComeFromXcodes(_ version: String) throws {
     let calls = LockedBox<[String]>([])
     let tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin]) { exe, args, _ in
         calls.update { $0.append(([exe] + args.prefix(3)).joined(separator: " ")) }
+        try Data().write(to: URL(fileURLWithPath: try #require(args.last) + "/Runtime.dmg"))
         return 0
     }
     _ = try tool.download(version, config: config, runtime: true, dryRun: false, cache: bin, freeBytes: { _ in .max })
@@ -233,10 +235,12 @@ func otherRuntimesStillComeFromXcodes(_ version: String) throws {
 @Test func aFailedAppleDownloadKeepsItsExitCodeAndNamesTheTool() throws {
     let (config, bin) = try lab()
     let leaves = LockedBox(false)
-    let tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin]) { _, args, _ in
+    var made = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin]) { _, args, _ in
         if leaves.value { try Data().write(to: URL(fileURLWithPath: args[3] + "/part")) }
         return 70
     }
+    made.places = try placesWithAnXcode()
+    let tool = made
     func download() throws { _ = try tool.download("iOS 26.0", config: config, runtime: true, dryRun: false, cache: bin, freeBytes: { _ in .max }) }
     let clean = #expect(throws: ExitRequested.self) { try download() }
     #expect(clean?.code == 70)
@@ -274,23 +278,20 @@ func otherRuntimesStillComeFromXcodes(_ version: String) throws {
     let none = try refusal(nil)
     #expect(none.contains(config.runtimeInstallers + "/Runtime.dmg") && none.contains("runtime-import") && !none.contains("mounts uninstall"))
     #expect(try refusal(["devices", "runtime-image"]).contains("macos-offload mounts uninstall --only runtime-image"))
-    // It is the whole install, and --only does not remove the last component.
-    let only = try refusal(["runtime-image"])
-    #expect(only.contains("macos-offload mounts uninstall") && !only.contains("uninstall --only"))
+    // --only does not remove the last component, so another one goes in first.
+    let only = steps(try refusal(["runtime-image"]))
+    #expect(only.first?.hasPrefix("macos-offload mounts install --only runtime-installers ") == true, "\(only)")
+    #expect(only.dropFirst().first?.hasPrefix("macos-offload mounts uninstall --only runtime-image ") == true, "\(only)")
     #expect(try String(contentsOfFile: config.runtimeInstallers + "/Runtime.dmg", encoding: .utf8) == "new")
 }
 
 /// Does what the command line does with one printed step. Only `rm` and this tool are known.
-private func follow(_ step: String, _ c: StorageConfig, _ actions: MountActions, _ tool: XcodesCompatibilityActions, load: Bool) throws {
+private func follow(_ step: String, _ c: StorageConfig, _ actions: MountActions, _ tool: XcodesCompatibilityActions) throws {
     var words = step.split(separator: " ").map { $0.trimmingCharacters(in: ["'"]) }
     func option(_ name: String) -> String? {
         guard let index = words.firstIndex(of: name), index + 1 < words.count else { return nil }
         defer { words.removeSubrange(index...(index + 1)) }
         return words[index + 1]
-    }
-    func flag(_ name: String) -> Bool {
-        defer { words.removeAll { $0 == name } }
-        return words.contains(name)
     }
     if words.first == "rm" {
         try #require(words.count == 2 && words[1].hasPrefix(c.root + "/"))
@@ -304,19 +305,11 @@ private func follow(_ step: String, _ c: StorageConfig, _ actions: MountActions,
     let profile = option("--profile")
     let only = option("--only")
     let request = try ComponentRequest.parse(profile: profile, only: only, except: nil)
-    let (loads, unloads) = (flag("--load"), flag("--unload"))
     switch words.dropFirst().joined(separator: " ") {
     case "mounts uninstall" where !request.isEmpty:
         _ = try actions.uninstall(components: request, config: config, dryRun: false)
-    case "mounts uninstall":
-        _ = try actions.uninstall(config: config, scope: .user, unload: unloads, dryRun: false)
     case "mounts install":
-        #expect(loads == load, "\(step)")
-        _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: loads, dryRun: false, components: request)
-    case let words where words.hasPrefix("xcodes install-profile"):
-        _ = try tool.installProfile(config: config, toolPath: "/tmp/macos-offload", load: loads, dryRun: false, shell: words.contains("--shell"), app: words.contains("--app"))
-    case "install-shims":
-        _ = try StorageActions(runner: tool.runner).installShims(config: config, toolPath: "/tmp/macos-offload", dryRun: false)
+        _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false, components: request)
     default:
         try #require(words.count == 4 && Array(words[1...2]) == ["xcodes", "runtime-import"], "\(step)")
         _ = try tool.importRuntime(words[3], config: config, dryRun: false)
@@ -361,30 +354,25 @@ func theStepsForAnotherRuntimeImageWorkInOrder(_ ids: [String], _ load: Bool) th
     let tool = XcodesCompatibilityActions(runner: world.runner)
 
     let message = #expect(throws: CommandError.self) { try tool.importRuntime(source, config: c, dryRun: false) }?.message
-    #expect(message?.contains(".zshrc") == (ids.count == 1))
     var list = steps(message)
-    let wrappers = list.last?.contains("install-shims") == true ? list.removeLast() : nil
-    #expect((wrappers != nil) == (ids.count == 1))
-    let profile = list.last?.contains("install-profile") == true ? list.removeLast() : nil
-    #expect((profile != nil) == (ids.count == 1) && message?.contains("XCODES_DIRECTORY") == (ids.count == 1))
     try #require(list.count > 2)
     let install = list.removeLast()
-    for step in list { try follow(step, c, world.actions, tool, load: load) }
+    if ids == ["runtime-image"] {
+        // The mount in memory is not read-only, so the record stands in for the first install.
+        #expect(list.removeFirst().hasPrefix("macos-offload mounts install --only runtime-installers "))
+        let saved = try #require(world.saved())
+        try MountLifecycleFiles.write(configuration: saved.with(components: ids + ["runtime-installers"], profile: nil), config: c, fileManager: .default)
+    }
+    for step in list { try follow(step, c, world.actions, tool) }
     #expect(try String(contentsOfFile: image, encoding: .utf8) == "new")
     #expect(!world.attached.contains("runtime-image") && !world.attached.contains("runtimes") && world.attached.count == ids.count - 1)
     // A mount in memory is not read-only, so the last check of the install stops it here. The
     // whole way runs with a real image below.
-    let stop = #expect(throws: CommandError.self) { try follow(install, c, world.actions, tool, load: load && ids.count == 1) }
+    let stop = #expect(throws: CommandError.self) { try follow(install, c, world.actions, tool) }
     #expect(stop?.message.contains("expected a read-only runtime mount") == true, "\(stop?.message ?? "")")
-    if let profile {
-        #expect(login.value.isEmpty && (try? String(contentsOfFile: rc, encoding: .utf8)) == "export KEEP=1\n")
-        // That install stopped, so one without a mount stands in for it.
-        _ = try world.install(ComponentRequest(profile: .yolo, only: ["runtime-installers"]))
-        try follow(profile, c, world.actions, tool, load: false)
-        #expect(login.value == c.xcodeRoot)
-    }
+    // Nothing else of the install goes, also when the runtimes are its only component.
+    #expect(login.value == c.xcodeRoot && loaded.value == load)
     #expect(try String(contentsOfFile: rc, encoding: .utf8) == block)
-    if let wrappers { try follow(wrappers, c, world.actions, tool, load: load) }
     #expect(try fm.contentsOfDirectory(atPath: c.shimDirectory).sorted() == ["simctl", "xcodebuild", "xcrun"])
 }
 
@@ -430,7 +418,7 @@ func aRealRuntimeImageIsReplacedWithThePrintedSteps() throws {
     let new = try image("New")
     let list = steps(#expect(throws: CommandError.self) { try tool.importRuntime(new, config: c, dryRun: false) }?.message)
     #expect(list.count == 5)
-    for step in list { try follow(step, c, actions, tool, load: true) }
+    for step in list { try follow(step, c, actions, tool) }
     #expect(try fm.contentsOfDirectory(atPath: c.imageProfiles + "/Runtimes") == ["New.simruntime"])
     #expect(loaded.value && runner.login.value == c.xcodeRoot)
     #expect(try String(contentsOfFile: c.home + "/.zshrc", encoding: .utf8) == block)
@@ -452,10 +440,10 @@ func theStepsAfterAnImportWorkNextToAnotherSourceOfRuntimes(_ ids: [String], _ i
         : try tool.importRuntime(source, config: c, dryRun: false).joined(separator: "\n")
     let use = try #require(text.split(separator: "\n").first { $0.hasPrefix("To use it: ") }?.dropFirst(11))
     let list = String(use).components(separatedBy: ", then ")
-    try #require(list.count == 2, "\(text)")
-    try follow(list[0], c, world.actions, tool, load: true)
+    try #require(list.count == (ids.count == 1 ? 3 : 2), "\(text)")
+    for step in list.dropLast() { try follow(step, c, world.actions, tool) }
     // Only the made-up mount, which is not read-only, stops the last step.
-    let stop = #expect(throws: CommandError.self) { try follow(list[1], c, world.actions, tool, load: ids.count == 1) }
+    let stop = #expect(throws: CommandError.self) { try follow(list[list.count - 1], c, world.actions, tool) }
     #expect(stop?.message.contains("expected a read-only runtime mount") == true, "\(stop?.message ?? "")")
 }
 
@@ -531,7 +519,12 @@ private final class TrashFiles: FileManager, @unchecked Sendable {
     #expect(files.trashed.value.isEmpty)
 
     let done = try adopt()
-    #expect(files.trashed.value == [app] && done.contains("Empty the Trash"))
+    #expect(files.trashed.value == [app])
+    // In the order of the steps that setup prints: the space goes free last.
+    let order = ["Moved original to Trash", "xcodebuild -runFirstLaunch", "build and run a simulator", "Empty the Trash only when that works"]
+    let places = order.compactMap { done.range(of: $0)?.lowerBound }
+    #expect(places.count == order.count && places == places.sorted(), "\(done)")
+    #expect(done.components(separatedBy: "Empty the Trash").count == 2)
     #expect(try FileManager.default.contentsOfDirectory(atPath: config.xcodeRoot) == ["Xcode 27.app"])
 }
 

@@ -2,12 +2,12 @@ import Foundation
 import Testing
 @testable import MacOSOffloadCore
 
-private let standardStores = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle"]
+private let standardStores = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle","cocoapods"]
 private let mountedTools = ["rustup", "jetbrains", "uv-python", "mise", "nvm", "android-sdk", "android-avd", "playwright",
                             "huggingface", "ollama", "pnpm", "colima"]
 private let classic = ["devices", "derived-data", "archives"]
-private let defaults = ["devices", "derived-data", "archives", "device-support", "device-support-watchos", "device-support-tvos", "device-support-visionos", "device-support-macos",
-                        "previews", "test-devices"]
+/// Without the device support of the other platforms, whose folders a test home does not have.
+private let defaults = ["devices", "derived-data", "archives", "device-support", "previews", "test-devices"]
 
 // MARK: - the catalogue
 
@@ -21,7 +21,7 @@ private let defaults = ["devices", "derived-data", "archives", "device-support",
     #expect(Set(mounts.map(\.volumeName)).count == mounts.count)
     #expect(Components.classicIDs == classic)
     #expect(ManagedMounts.classic(config: config).map(\.id) == classic)
-    #expect(ManagedMounts.user(config: config).map(\.id) == defaults)
+    #expect(ManagedMounts.user(config: config).map(\.id).filter { !$0.hasPrefix("device-support-") } == defaults)
 
     for mount in mounts {
         // Only folders of the user, only images on the disk.
@@ -319,7 +319,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
     let healthy = MountStatusReport(checks: [DoctorCheck(.pass, "Mount derived-data is mounted at /x")], components: report.components)
     let lines = MountStatusFormatter.messages(for: healthy)
     #expect(lines.first == "OK Xcode DerivedData is mounted")
-    #expect(lines.contains("NOTE not installed: devices, archives, device-support, device-support-watchos, device-support-tvos, device-support-visionos, device-support-macos, previews, test-devices, runtime-installers, homebrew, cargo, uv, go, pip, swiftpm, bun, gradle. To add: macos-offload mounts install --only devices,archives,device-support,device-support-watchos,device-support-tvos,device-support-visionos,device-support-macos,previews,test-devices,runtime-installers,homebrew,cargo,uv,go,pip,swiftpm,bun,gradle"))
+    #expect(lines.contains("NOTE not installed: devices, archives, device-support, previews, test-devices, runtime-installers, homebrew, cargo, uv, go, pip, swiftpm, bun, gradle, cocoapods. To add: macos-offload mounts install --only devices,archives,device-support,previews,test-devices,runtime-installers,homebrew,cargo,uv,go,pip,swiftpm,bun,gradle,cocoapods"))
     // Nothing installed at all: no advice about adding.
     let none = MountStatusReport(checks: [], components: report.components?.map {
         ComponentStatus(id: $0.id, title: $0.title, tier: $0.tier, installed: false, whenUnplugged: "", mountPoints: [])
@@ -463,8 +463,17 @@ final class ComponentWorld: @unchecked Sendable {
         }
     }
 
+    /// A fake that refuses never changes its mind, so waiting for it only costs time.
+    var ejectPatience: TimeInterval {
+        get { patience.value }
+        set { patience.update { $0 = newValue } }
+    }
+    private let patience = LockedBox<TimeInterval>(0)
+
     var actions: MountActions {
-        MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: StaticMountProbe(dead: []))
+        var actions = MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: StaticMountProbe(dead: []))
+        actions.ejectPatience = ejectPatience
+        return actions
     }
 
     /// The ids of what is mounted, in catalogue order.
@@ -1239,6 +1248,28 @@ private extension ComponentWorld {
     try agent.wake()
     #expect(world.snapshot()?.state == .ready)
     #expect(MountStatusFormatter.messages(for: world.status()).joined().contains("Last sleep"))
+}
+
+@Test func sleepTriesAnImageAgainAndStillReleasesTheOthers() throws {
+    let refusals = LockedBox(1)
+    let world = try ComponentWorld { exe, args in
+        guard exe == "/usr/sbin/diskutil", args.first == "eject", refusals.value > 0 else { return nil }
+        refusals.update { $0 -= 1 }
+        return ProcessResult(exitCode: 1, stdout: "", stderr: "Volume failed to eject")
+    }
+    world.ejectPatience = MountActions().ejectPatience
+    _ = try world.install(ComponentRequest(only: ["archives", "previews", "derived-data"]))
+    try world.lifecycle().sleep()
+    #expect(refusals.value == 0)
+    #expect(world.attached.isEmpty)
+    #expect(world.snapshot()?.lastError == nil)
+
+    try world.lifecycle().wake()
+    world.failEject = ["archives", "previews"]
+    let syncer = RecordingSyncer()
+    try world.lifecycle(syncer: syncer).sleep(deadline: .now + .seconds(4))
+    #expect(Set(world.attached) == ["archives", "previews"])
+    #expect(syncer.synced.last == world.config.root)
 }
 
 @Test func phase61BuildInProgressProtectsBuildOutputsDuringAutomaticSleep() throws {

@@ -119,7 +119,7 @@ extension ComponentWorld {
 @Test func anAgentWithoutAProcessIsNotRunning() throws {
     let agent = LockedBox(FakeAgent())
     let world = try installedWorld(agent)
-    #expect(world.check().checks.contains(DoctorCheck(.pass, "Mount agent is running")))
+    #expect(world.check().checks.contains { $0.status == .pass && $0.label == "Mount agent is running" })
 
     agent.update { $0.pid = nil; $0.lastExit = "78: EX_CONFIG" }
     let failed = try #require(world.check().checks.first { $0.label == "Mount agent is not running" })

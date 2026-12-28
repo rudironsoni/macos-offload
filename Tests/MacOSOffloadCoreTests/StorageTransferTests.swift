@@ -230,7 +230,8 @@ func phaseSixRealImageDetachesForSleepAndReattachesOnWake() throws {
             if args == ["list", "-plist"] { return ProcessResult(exitCode: mode == "inventory-failed" ? 1 : 0, stdout: String(decoding: inventory, as: UTF8.self), stderr: "") }
             return nil
         }
-        let actions = MountActions(runner: runner, state: FakeMountState())
+        var actions = MountActions(runner: runner, state: FakeMountState())
+        actions.ejectPatience = 0
         if mode == "success" || mode == "preview" {
             let plan = try actions.eject(config: config, dryRun: mode == "preview", sleep: true)
             #expect(plan.joined().lowercased().contains("sleep"))

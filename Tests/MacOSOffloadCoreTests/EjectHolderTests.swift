@@ -135,6 +135,7 @@ func aFailedLookupOfOpenFilesNeverBlocksAnEject(_ code: Int32) throws {
     let world = try ejectWorld(seen)
     let other = ProcessResult(exitCode: 1, stdout: "", stderr: "Volume failed to eject")
     seen.update { $0.ejects = [busy, other] }
+    world.ejectPatience = MountActions().ejectPatience
     _ = try world.eject()
     #expect(world.changes.filter { $0.hasSuffix("/dev/disk987s1") }.count == 3)
     #expect(world.snapshot()?.state == .waitingForVolume)
