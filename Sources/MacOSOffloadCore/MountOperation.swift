@@ -4,7 +4,7 @@ import Foundation
 /// A write-ahead record in the internal home. Derive staging paths from trusted
 /// mount definitions, never from arbitrary filenames in the record.
 struct MountOperation: Codable {
-    enum Kind: String, Codable { case install, uninstall, restore }
+    enum Kind: String, Codable { case install, uninstall, restore, compact }
     let kind: Kind
     let token: UUID
     let root: String
@@ -20,6 +20,8 @@ struct MountOperation: Codable {
     let ids: [String]
     var staged: [String: UInt64] = [:]
     var completed: [String] = []
+    /// What each image can hold, from before a compact made it small.
+    var sizes: [String: ImageSize]?
 
     init(kind: Kind, config: StorageConfig, uuid: String, previous: MountConfiguration?,
          mounts: [ManagedMount], table: [MountEntry], components: [String]? = nil,
@@ -74,6 +76,8 @@ struct MountOperation: Codable {
         guard isRoot, !record.ids.isEmpty,
               Set(record.priorMounts).isSubset(of: record.ids), Set(record.completed).isSubset(of: record.ids),
               Set(record.ids).isSubset(of: known), Set(record.staged.keys).isSubset(of: record.ids),
+              (record.kind == .compact) == (record.sizes != nil),
+              Set((record.sizes ?? [:]).keys).isSubset(of: record.ids),
               record.previous?.volumeUUID == nil || record.previous?.volumeUUID == record.volumeUUID else {
             throw CommandError("invalid journal or incorrect root: \(path(config))", exitCode: 78)
         }

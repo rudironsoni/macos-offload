@@ -5,6 +5,7 @@ import Testing
 private func compactWorld(_ components: [String] = ["archives", "previews"], extra: @escaping EngineRunner.Handler = { _, _ in nil }) throws -> ComponentWorld {
     let world = try ComponentWorld(extra: extra)
     _ = try world.install(ComponentRequest(only: components))
+    try world.giveImagesASize()
     return world
 }
 
@@ -109,6 +110,202 @@ private extension ComponentWorld {
     #expect(!world.runner.commands.contains { $0.contains("osascript") })
 }
 
+// MARK: - the size comes back
+
+private func capacity(_ image: String) throws -> Int64 {
+    let data = try Data(contentsOf: URL(fileURLWithPath: image + "/Info.plist"))
+    let info = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+    return try #require(info["size"] as? Int64)
+}
+
+/// What the volume in a fake image has.
+private func volumeSize(_ image: String) throws -> Int64 {
+    let data = try Data(contentsOf: URL(fileURLWithPath: image + "/Info.plist"))
+    let info = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+    return try #require(info["volume"] as? Int64)
+}
+
+/// What a real mounted volume has. The size of its image can say something else.
+private func mountedSize(_ path: String) throws -> UInt64 {
+    var info = statfs()
+    try #require(statfs(path, &info) == 0)
+    return info.f_blocks * UInt64(info.f_bsize)
+}
+
+/// Compact on its own gives almost nothing back. The image has to be small for a moment.
+@Test func compactShrinksTheImageFirstAndPutsTheSameSizeBack() throws {
+    let journals = LockedBox<[(step: String, size: Int64?)]>([])
+    let home = LockedBox<ComponentWorld?>(nil)
+    let world = try compactWorld { _, args in
+        guard let world = home.value, args.contains("resize") || args.first == "compact" else { return nil }
+        let journal = try? JSONDecoder().decode(MountOperation.self, from: Data(contentsOf: URL(fileURLWithPath: MountOperation.path(world.config))))
+        journals.update { $0.append((args.first == "compact" ? "compact" : args[3], journal?.sizes?["archives"]?.bytes)) }
+        if args.first == "compact" { unlink(world.config.mountArchivesImage + "/band") }
+        return nil
+    }
+    home.update { $0 = world }
+    let image = world.config.mountArchivesImage
+    #expect(FileManager.default.createFile(atPath: image + "/band", contents: Data(count: 5_000_000)))
+    let result = try world.compact(only: ["archives"])
+    let size = ComponentWorld.capacity
+    #expect(journals.value.map(\.step) == ["min", "compact", "\(size)"])
+    // The old size was saved before the first change.
+    #expect(journals.value.allSatisfy { $0.size == size })
+    #expect(try capacity(image) == size)
+    #expect(!FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+    #expect(result.first?.contains("freed " + DiskUsage.text(5_001_216)) == true || result.first?.contains("freed " + DiskUsage.text(5_000_000)) == true)
+    #expect(world.attached == ["archives", "previews"])
+}
+
+@Test func compactResizesWithHdiutilBeforeMacOS26() throws {
+    let place = LockedBox("")
+    let world = try compactWorld { exe, args in
+        guard !place.value.isEmpty else { return nil }
+        if exe == "/usr/sbin/diskutil", args.contains("--help") { return ProcessResult(exitCode: 1, stdout: "", stderr: "") }
+        guard exe == "/usr/bin/hdiutil", args.first == "resize" else { return nil }
+        if args.contains("-limits") {
+            let limits: [String: Any] = ["content-length": 419_430_400,
+                                         "subcontent-list": [["content-hint": "Apple_APFS", "can-trigger-image-resize": true, "content-length": 419_020_720]]]
+            let data = try? PropertyListSerialization.data(fromPropertyList: limits, format: .xml, options: 0)
+            return ProcessResult(exitCode: 0, stdout: String(decoding: data ?? Data(), as: UTF8.self), stderr: "")
+        }
+        try? writeCapacity(args[2] == "min" ? 600_000_000 : args[2] == "419020720" ? ComponentWorld.capacity : 1, of: place.value)
+        return nil
+    }
+    world.detachAll()
+    place.update { $0 = world.config.mountArchivesImage }
+    _ = try world.compact(only: ["archives"], detach: false)
+    let resizes = world.runner.commands.filter { $0.contains(" resize ") && !$0.contains("-limits") }
+    let image = world.config.mountArchivesImage
+    #expect(resizes == ["/usr/bin/hdiutil resize -sectors min \(image)", "/usr/bin/hdiutil resize -sectors 419020720 \(image)"])
+    #expect(try capacity(image) == ComponentWorld.capacity)
+}
+
+/// hdiutil left the same half state behind, and growing alone did not repair it either.
+@Test func aStoppedResizeOfHdiutilIsRepairedToo() throws {
+    let image = LockedBox("")
+    let world = try compactWorld { exe, args in
+        guard exe == "/usr/bin/hdiutil", args.first == "resize", args.last == image.value else { return nil }
+        if args[2] == "min" { try? writeCapacity(600_000_000, of: image.value) }
+        else if (try? DiskImageTool.capacity(of: image.value)) != ComponentWorld.capacity { try? writeCapacity(ComponentWorld.capacity, of: image.value) }
+        return nil
+    }
+    let mounts = Components.mounts(ids: ["archives"], config: world.config)
+    image.update { $0 = mounts[0].imagePath }
+    var journal = try MountOperation(kind: .compact, config: world.config, uuid: try #require(world.saved()).volumeUUID,
+                                     previous: world.saved(), mounts: mounts, table: world.state.mounts())
+    journal.sizes = ["archives": ImageSize(bytes: ComponentWorld.capacity, sectors: 419_020_720)]
+    try journal.save(world.config)
+    world.state.detach(mounts[0])
+    try writeCapacity(ComponentWorld.capacity, volume: 452_984_832, of: image.value)
+    _ = try world.actions.recover(config: world.config, dryRun: false)
+    #expect(try volumeSize(image.value) == ComponentWorld.capacity)
+    #expect(world.attached == ["archives", "previews"])
+}
+
+/// The power goes at one of these moments. No later command works, and the journal stays as it was then.
+@Test(arguments: ["before the shrink", "while it shrinks", "after the shrink", "after the compact", "while it grows", "after it grew"], ["recover", "repair"])
+func aStoppedCompactPutsTheSizeBack(_ moment: String, _ command: String) throws {
+    let (journal, current) = (LockedBox<Data?>(nil), LockedBox<ComponentWorld?>(nil))
+    let world = try compactWorld(["archives", "previews", "derived-data"]) { _, args in
+        guard let world = current.value else { return nil }
+        let image = args.last ?? ""
+        let gone = ProcessResult(exitCode: 1, stdout: "", stderr: "the power is gone")
+        if journal.value != nil { return args.contains("--help") || args.first == "info" ? nil : gone }
+        guard image == world.config.mountArchivesImage else { return nil }
+        let isShrink = args.starts(with: ["image", "resize", "--size", "min"])
+        let isGrow = args.contains("resize") && !isShrink
+        func stop(size: Int64 = ComponentWorld.capacity, volume: Int64 = 600_000_000) -> ProcessResult {
+            try? writeCapacity(size, volume: volume, of: image)
+            journal.update { $0 = try? Data(contentsOf: URL(fileURLWithPath: MountOperation.path(world.config))) }
+            return gone
+        }
+        switch moment {
+        case "before the shrink" where isShrink, "after it grew" where isGrow: return stop(volume: ComponentWorld.capacity)
+        // A killed resize left both like this: the image has its size, and the volume does not use it.
+        case "while it shrinks" where isShrink, "while it grows" where isGrow: return stop()
+        case "after the shrink" where isShrink, "after the compact" where args.first == "compact": return stop(size: 600_000_000)
+        default: return nil
+        }
+    }
+    current.update { $0 = world }
+    let error = #expect(throws: CommandError.self) { try world.compact(only: ["archives", "previews"]) }
+    #expect(error?.message.contains("the power is gone") == true)
+    try #require(journal.value).write(to: URL(fileURLWithPath: MountOperation.path(world.config)))
+    #expect(world.attached == ["derived-data"])
+
+    // Nobody attaches an image that is still small.
+    current.update { $0 = nil }
+    #expect(throws: CommandError.self) { try world.actions.reconcileInstalled(config: world.config) }
+    #expect(world.attached == ["derived-data"])
+
+    if command == "recover" { _ = try world.actions.recover(config: world.config, dryRun: false) }
+    else { _ = try world.install() }
+    for mount in Components.mounts(ids: ["archives", "previews"], config: world.config) {
+        #expect(try capacity(mount.imagePath) == ComponentWorld.capacity)
+        #expect(try volumeSize(mount.imagePath) == ComponentWorld.capacity)
+    }
+    #expect(world.attached == ["derived-data", "archives", "previews"])
+    #expect(!FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+    #expect(world.saved()?.components == ["derived-data", "archives", "previews"])
+}
+
+/// An image that macOS cannot make smaller is as good as before. It must not lock everything for ever.
+@Test(arguments: ["now", "recover"]) func anImageThatCannotShrinkStaysInUse(_ when: String) throws {
+    let refusing = LockedBox<ComponentWorld?>(nil)
+    let world = try compactWorld { _, args in
+        guard let world = refusing.value, args.contains("resize"), args.last == world.config.mountArchivesImage else { return nil }
+        return ProcessResult(exitCode: 1, stdout: "", stderr: "cannot be resized")
+    }
+    refusing.update { $0 = world }
+    if when == "now" {
+        let error = #expect(throws: CommandError.self) { try world.compact() }
+        #expect(error?.message.contains("cannot be resized") == true && error?.message.contains("mounts recover") == false)
+    } else {
+        let mounts = Components.mounts(ids: ["archives"], config: world.config)
+        var journal = try MountOperation(kind: .compact, config: world.config, uuid: try #require(world.saved()).volumeUUID,
+                                         previous: world.saved(), mounts: mounts, table: world.state.mounts())
+        journal.sizes = ["archives": ImageSize(bytes: ComponentWorld.capacity, sectors: nil)]
+        try journal.save(world.config)
+        world.state.detach(mounts[0])
+        let lines = try world.actions.recover(config: world.config, dryRun: false)
+        // The volume can be smaller than its image, and nobody can see that from outside.
+        #expect(lines.contains { $0.contains("archives") && $0.contains("cannot be resized") && $0.contains("mounts compact --detach --only archives") })
+    }
+    #expect(world.attached == ["archives", "previews"])
+    #expect(!FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+}
+
+/// A small image that cannot grow is too small to use. It stays away, and the others come back.
+@Test func anImageThatCannotGrowStaysLocked() throws {
+    let refusing = LockedBox(false)
+    let world = try compactWorld { _, args in
+        refusing.value && args.contains("\(ComponentWorld.capacity)") && args.last?.contains("Archives") == true
+            ? ProcessResult(exitCode: 1, stdout: "", stderr: "the SSD is full") : nil
+    }
+    refusing.update { $0 = true }
+    let error = #expect(throws: CommandError.self) { try world.compact() }
+    #expect(error?.message.contains("the SSD is full") == true && error?.message.contains("macos-offload mounts recover") == true)
+    #expect(world.attached == ["previews"])
+    #expect(FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+    refusing.update { $0 = false }
+    _ = try world.actions.recover(config: world.config, dryRun: false)
+    #expect(world.attached == ["archives", "previews"])
+    #expect(try capacity(world.config.mountArchivesImage) == ComponentWorld.capacity)
+}
+
+@Test func aDryRunRepairOnlySaysThatACompactStopped() throws {
+    let world = try compactWorld { _, args in
+        args.contains("\(ComponentWorld.capacity)") ? ProcessResult(exitCode: 1, stdout: "", stderr: "no") : nil
+    }
+    #expect(throws: CommandError.self) { try world.compact(only: ["archives"]) }
+    let before = world.runner.commands.filter { $0.contains(" resize ") || $0.contains(" attach ") }
+    let plan = try world.install(dryRun: true)
+    #expect(plan.contains { $0.contains("interrupted compact") })
+    #expect(world.runner.commands.filter { $0.contains(" resize ") || $0.contains(" attach ") } == before)
+    #expect(FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
 func aRealMountedImageIsCompactedAndMountedAgain() throws {
     let c = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
@@ -119,12 +316,64 @@ func aRealMountedImageIsCompactedAndMountedAgain() throws {
                             components: ComponentRequest(only: [mount.id]))
     let (marker, big) = (mount.mountPoint + "/marker", mount.mountPoint + "/big")
     try "kept".write(toFile: marker, atomically: true, encoding: .utf8)
-    #expect(FileManager.default.createFile(atPath: big, contents: Data((0..<60_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })))
+    // An empty image can still need 436 MB, and holes in that part stay. So 60 MB can give back nothing.
+    #expect(FileManager.default.createFile(atPath: big, contents: nil))
+    let file = try #require(FileHandle(forWritingAtPath: big))
+    let part = Data((0..<1_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+    for _ in 0..<600 { try file.write(contentsOf: part) }
+    try file.close()
     try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
     try FileManager.default.removeItem(atPath: big)
+    let (size, used) = (try capacity(mount.imagePath), DiskUsage.bytes(mount.imagePath))
+    let volume = try mountedSize(mount.mountPoint)
     let result = try actions.compact(config: c, only: nil, dryRun: false, detach: true)
-    #expect(result.first?.contains("freed ") == true)
+    // hdiutil compact alone gives almost nothing back.
+    #expect(used - DiskUsage.bytes(mount.imagePath) > 400_000_000)
+    #expect(try capacity(mount.imagePath) == size)
+    #expect(try mountedSize(mount.mountPoint) == volume)
     #expect(try String(contentsOfFile: marker, encoding: .utf8) == "kept")
     #expect(try actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint))
     print("compact:", result)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"), arguments: ["recover", "repair"], [false, true])
+func aRealImageThatStayedSmallGetsItsSizeBack(_ command: String, isKilledResize: Bool) throws {
+    let c = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    let actions = MountActions(reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    let mount = try #require(Components.mounts(ids: ["device-support"], config: c).first)
+    defer { _ = try? actions.unmount(managedMount: mount, dryRun: false) }
+    func install() throws -> [String] {
+        try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false,
+                            components: ComponentRequest(only: [mount.id]))
+    }
+    _ = try install()
+    let marker = mount.mountPoint + "/marker"
+    try "kept".write(toFile: marker, atomically: true, encoding: .utf8)
+    let (bytes, volume) = (try capacity(mount.imagePath), try mountedSize(mount.mountPoint))
+    let saved = try #require(try MountLifecycleFiles.loadConfiguration(config: c, fileManager: .default))
+    let table = try actions.state.mounts()
+    _ = try actions.unmount(managedMount: mount, dryRun: false, unlock: false)
+    // What a compact did when the power went.
+    var journal = try MountOperation(kind: .compact, config: c, uuid: saved.volumeUUID, previous: saved, mounts: [mount], table: table)
+    let size = try actions.images.size(imagePath: mount.imagePath)
+    journal.sizes = [mount.id: size]
+    try journal.save(c)
+    let shrink = DiskImageTool.shrinkCommand(imagePath: mount.imagePath, from: size)
+    #expect(try SystemCommandRunner().run(shrink[0], arguments: Array(shrink.dropFirst()), environment: [:]).succeeded)
+    #expect(try capacity(mount.imagePath) < bytes)
+    if isKilledResize {
+        // The state that a killed resize left in the lab.
+        let list = mount.imagePath + "/Info.plist"
+        var info = try #require(try PropertyListSerialization.propertyList(from: Data(contentsOf: URL(fileURLWithPath: list)), format: nil) as? [String: Any])
+        info["size"] = bytes
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: URL(fileURLWithPath: list))
+    }
+    #expect(throws: CommandError.self) { try actions.reconcileInstalled(config: c) }
+
+    _ = try command == "recover" ? actions.recover(config: c, dryRun: false) : install()
+    #expect(try capacity(mount.imagePath) >= bytes)
+    #expect(try mountedSize(mount.mountPoint) == volume)
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "kept")
+    #expect(try actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint))
+    print("resized with", shrink)
 }

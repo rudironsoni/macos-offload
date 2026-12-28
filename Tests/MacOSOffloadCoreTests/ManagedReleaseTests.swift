@@ -253,6 +253,7 @@ func aBusyImageStopsNoCommand(_ command: String) throws {
     world.ejectPatience = MountActions().ejectPatience
     let config = world.config
     _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    try world.giveImagesASize()
     refusals.update { $0 = ["Resource busy", "Volume failed to eject"] }
     switch command {
     case "restore": _ = try world.actions.restore(config: config, dryRun: false, freeBytes: { _ in .max })

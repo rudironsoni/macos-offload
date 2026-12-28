@@ -44,7 +44,7 @@ public struct MountActions {
     let runner: CommandRunning
     let fileManager: FileManager
     let state: MountStateReading
-    private let images: DiskImageTool
+    let images: DiskImageTool
     private let releaser: ImageReleasing
     let release: ManagedRelease
     let reserve: SpaceReserve
@@ -110,6 +110,8 @@ public struct MountActions {
             )
         }
         let work = {
+            let resumed = try recoverCompact(config, dryRun: dryRun)
+            if dryRun, !resumed.isEmpty { return resumed + ["Then run mounts repair again to see the rest of the plan"] }
             try MountOperation.requireClear(config)
             try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
             let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
@@ -168,7 +170,7 @@ public struct MountActions {
             }
             do {
                 _ = try launchers.install(toolPath, dryRun: true, undo: &undo)
-                return try plan.notes + installWithData(config: config, selection: selection, policy: localData, agent: agent,
+                return try resumed + plan.notes + installWithData(config: config, selection: selection, policy: localData, agent: agent,
                                                        agentWasLoaded: wasLoaded, dryRun: dryRun, committed: interrupts.release) {
                     let setup = try beforeCommit()
                     let scripts = try launchers.install(toolPath, dryRun: dryRun, undo: &undo)

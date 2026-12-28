@@ -14,6 +14,7 @@ private func linkedWorld() throws -> ComponentWorld {
     }
     world.update { $0 = made }
     _ = try made.install(ComponentRequest(only: ["archives", "previews", "derived-data"]))
+    try made.giveImagesASize()
     made.ejectPatience = 1
     return made
 }

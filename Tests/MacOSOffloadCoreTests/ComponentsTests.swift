@@ -402,8 +402,16 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
 
 // MARK: - a pretend machine
 
+/// What the Info.plist of a sparsebundle says about its size. `volume` is what the volume inside really
+/// has: the two differ when a resize was killed.
+func writeCapacity(_ bytes: Int64, volume: Int64? = nil, of image: String) throws {
+    let data = try PropertyListSerialization.data(fromPropertyList: ["size": bytes, "volume": volume ?? bytes], format: .xml, options: 0)
+    try data.write(to: URL(fileURLWithPath: image + "/Info.plist"))
+}
+
 /// A root, a home, and disk images that attach and eject in memory.
 final class ComponentWorld: @unchecked Sendable {
+    static let capacity: Int64 = 214_748_364_800
     let config: StorageConfig
     let state = LiveState()
     var failAttach: Set<String> {
@@ -448,6 +456,15 @@ final class ComponentWorld: @unchecked Sendable {
                 attachHook.value()
                 return nil
             }
+            if arguments.starts(with: ["image", "resize", "--size"]), let image = arguments.last {
+                guard (try? state.attachments().attachments(of: image).isEmpty) == true else {
+                    return ProcessResult(exitCode: 35, stdout: "", stderr: "Resource temporarily unavailable")
+                }
+                // Seen with diskutil and hdiutil: the size that the image has already changes nothing inside.
+                let bytes = Int64(arguments[3]) ?? 600_000_000
+                if bytes < 1_000_000_000 || (try? DiskImageTool.capacity(of: image)) != bytes { try? writeCapacity(bytes, of: image) }
+                return nil
+            }
             if arguments.first == "eject", let target = arguments.last,
                let mount = all.first(where: { $0.mountPoint == target }) ?? state.mount(on: target) {
                 if box.value.failEject.contains(mount.id) {
@@ -488,6 +505,12 @@ final class ComponentWorld: @unchecked Sendable {
 
     func install(_ request: ComponentRequest = .none, dryRun: Bool = false, localData: LocalDataPolicy = .requireChoice) throws -> [String] {
         try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: dryRun, components: request, localData: localData)
+    }
+
+    /// Images that say how large they are, which compact asks. The others are empty folders, because
+    /// many tests look at what the disk has.
+    func giveImagesASize() throws {
+        for mount in ManagedMounts.catalogue(config: config) { try writeCapacity(Self.capacity, of: mount.imagePath) }
     }
 
     func detachAll() {

@@ -342,38 +342,46 @@ extension MountActions {
         throw CommandError(message, exitCode: (failure as? CommandError)?.exitCode ?? 74)
     }
 
-    public func recover(config: StorageConfig, dryRun: Bool) throws -> [String] {
-        func work() throws -> [String] {
-            let journal = try MountOperation.load(config, relocatedRoot: relocatedRoot)
-            var plans = ["Undo interrupted \(journal.kind.rawValue) for \(journal.ids.joined(separator: ", "))"]
-            if !journal.completed.isEmpty {
-                plans.append("Recorded completed steps for \(journal.completed.joined(separator: ", "))")
+    /// A stopped compact changed nothing that the user chose, so repair ends it too.
+    func recoverCompact(_ config: StorageConfig, dryRun: Bool) throws -> [String] {
+        guard try StorageTransfer.info(MountOperation.path(config)) != nil,
+              let journal = try? MountOperation.load(config, relocatedRoot: relocatedRoot), journal.kind == .compact else { return [] }
+        return try recoverLocked(config, dryRun: dryRun)
+    }
+
+    private func recoverLocked(_ config: StorageConfig, dryRun: Bool) throws -> [String] {
+        let journal = try MountOperation.load(config, relocatedRoot: relocatedRoot)
+        var plans = ["Undo interrupted \(journal.kind.rawValue) for \(journal.ids.joined(separator: ", "))"]
+        if !journal.completed.isEmpty {
+            plans.append("Recorded completed steps for \(journal.completed.joined(separator: ", "))")
+        }
+        let found = try relocatedRoot(saved: journal.identity)
+        // An image can be attached under a name that the disk had before.
+        let target = withEarlierRoots(config.replacingRoot(found ?? journal.root), volumeUUID: journal.volumeUUID)
+        if found == nil, try StorageTransfer.info(target.root) == nil {
+            // The local folders of an install were only moved aside on this Mac.
+            guard journal.kind == .install else {
+                throw CommandError("The SSD is not connected. Connect the SSD to undo the interrupted \(journal.kind.rawValue).", exitCode: 69)
             }
-            let found = try relocatedRoot(saved: journal.identity)
-            // An image can be attached under a name that the disk had before.
-            let target = withEarlierRoots(config.replacingRoot(found ?? journal.root), volumeUUID: journal.volumeUUID)
-            if found == nil, try StorageTransfer.info(target.root) == nil {
-                // The local folders of an install were only moved aside on this Mac.
-                guard journal.kind == .install else {
-                    throw CommandError("The SSD is not connected. Connect the SSD to undo the interrupted \(journal.kind.rawValue).", exitCode: 69)
-                }
-                plans.append("The SSD is not connected. Put the local folders back without the SSD")
-                try requireNothingAttached(journal, target)
-                if dryRun { return plans }
-                try requireIdle(target, moving: journal.ids)
-                return try plans + undo(journal, target, withoutDisk: true)
-            }
-            guard try detectVolume(of: target.root).uuid.caseInsensitiveCompare(journal.volumeUUID) == .orderedSame else {
-                throw CommandError("recovery volume UUID mismatch", exitCode: 78)
-            }
+            plans.append("The SSD is not connected. Put the local folders back without the SSD")
+            try requireNothingAttached(journal, target)
             if dryRun { return plans }
             try requireIdle(target, moving: journal.ids)
-            return try plans + undo(journal, target)
+            return try plans + undo(journal, target, withoutDisk: true)
         }
+        guard try detectVolume(of: target.root).uuid.caseInsensitiveCompare(journal.volumeUUID) == .orderedSame else {
+            throw CommandError("recovery volume UUID mismatch", exitCode: 78)
+        }
+        if dryRun { return plans }
+        if journal.kind != .compact { try requireIdle(target, moving: journal.ids) }
+        return try plans + undo(journal, target)
+    }
+
+    public func recover(config: StorageConfig, dryRun: Bool) throws -> [String] {
         func workAndResume() throws -> [String] {
-            // A compact and an eject have no journal.
+            // An eject has no journal.
             let onlyAgents = try StorageTransfer.info(MountOperation.path(config)) == nil && !resumeLegacyAgents(config, dryRun: true).isEmpty
-            return try (onlyAgents ? [] : work()) + resumeLegacyAgents(config, dryRun: dryRun)
+            return try (onlyAgents ? [] : recoverLocked(config, dryRun: dryRun)) + resumeLegacyAgents(config, dryRun: dryRun)
         }
         return try dryRun ? workAndResume() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: workAndResume)
     }
@@ -405,6 +413,11 @@ extension MountActions {
                   PathMatching.same(current.rootPath, expectedRoot) else {
                 throw CommandError("installation changed during recovery. Check the saved root and volume UUID.", exitCode: 78)
             }
+        }
+        if journal.kind == .compact {
+            let end = finishCompact(journal, config: config)
+            guard end.problems.isEmpty else { throw CommandError((end.problems + end.notes).joined(separator: "\n"), exitCode: 75) }
+            return end.notes.isEmpty ? ["The images have their old size again."] : end.notes
         }
         let mounts = Components.mounts(ids: journal.ids, config: config)
         var notes: [String] = []
