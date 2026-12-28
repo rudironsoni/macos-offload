@@ -247,4 +247,15 @@ step "reconnect"
 connect
 wait_for 60 "the tool folders did not come back" all_mounted
 online again
+
+step "uninstall"
+kill "$agent"; wait "$agent" 2>/dev/null || true; agent=
+launchers() { find "$home/.local/bin" -type l -lname '*/macos-offload' -exec basename {} \; | sort | tr '\n' ' '; }
+case ",$ids," in *,rustup,*)
+  "$bin" mounts uninstall --scope user --only rustup --root "$root" --home "$home" >"$work/out" 2>"$work/err" || fail "uninstall --only rustup"
+  case " $(launchers)" in *" rustup "*) fail "the rustup launcher is still there";; esac ;;
+esac
+"$bin" mounts uninstall --scope user --root "$root" --home "$home" >"$work/out" 2>"$work/err" || fail uninstall
+[ -z "$(launchers)" ] || fail "launchers left: $(launchers)"
+none_mounted || fail "still mounted: $(images)"
 step "tool verification passed"

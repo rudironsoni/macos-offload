@@ -1623,20 +1623,21 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
 @Test func phaseEightLauncherRollbackAndProtectedUserEdits() throws {
     let w = try ComponentWorld()
     _ = try w.install(ComponentRequest(only: ["go"]))
-    let path = w.config.home + "/.local/bin/brew"
+    // macOS has a pip3, so this does not depend on what is installed here.
+    let path = w.config.home + "/.local/bin/pip3"
     let failure = EngineRunner { exe,_ in
         if exe == "/usr/bin/plutil" { return ProcessResult(exitCode: 1, stdout: "", stderr: "invalid agent") }
         return nil
     }
     #expect(throws: CommandError.self) {
         try MountActions(runner: failure, state: w.state).install(config: w.config, toolPath: "/tmp/macos-offload",
-            scope: .user, load: false, dryRun: false, components: ComponentRequest(only:["homebrew"]))
+            scope: .user, load: false, dryRun: false, components: ComponentRequest(only:["pip"]))
     }
     #expect(!FileManager.default.fileExists(atPath: path))
     #expect(w.saved()?.components == ["go"])
-    _ = try w.install(ComponentRequest(only: ["homebrew"]))
+    _ = try w.install(ComponentRequest(only: ["pip"]))
     try "my own script".write(toFile: path, atomically: true, encoding: .utf8)
-    _ = try w.actions.uninstall(components: ComponentRequest(only: ["homebrew"]), config: w.config, dryRun: false)
+    _ = try w.actions.uninstall(components: ComponentRequest(only: ["pip"]), config: w.config, dryRun: false)
     #expect(try String(contentsOfFile: path, encoding: .utf8) == "my own script")
 }
 

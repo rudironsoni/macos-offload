@@ -325,7 +325,11 @@ private func defaultInstallSkipsALauncherItCannotWrite(_ blocked: Blocked) throw
     case .readOnlyFolder: try files.createDirectory(atPath: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555])
     }
     let actions = try world.install()
-    #expect(actions.contains { $0.contains("Warning") && $0.contains("brew") && $0.contains("normal cache") })
+    // A program without a launcher here is not mentioned. Every Mac has swift.
+    let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+    let hasBrew = blocked == .ownScript || path.components(separatedBy: ":").contains { access($0 + "/brew", X_OK) == 0 }
+    let name = hasBrew ? "brew" : "swift"
+    #expect(actions.contains { $0.contains("Warning") && $0.contains(name) && $0.contains("normal cache") })
     #expect(world.attached.contains("devices"))
     #expect(world.saved()?.components?.contains("homebrew") == true)
     #expect(names(world.config.home + "/dotfiles").isEmpty)
@@ -334,7 +338,7 @@ private func defaultInstallSkipsALauncherItCannotWrite(_ blocked: Blocked) throw
     if blocked == .ownScript { #expect(text(folder + "/brew") == "mine") }
     // Repair works too, and asking for the component by name still reports the problem.
     _ = try world.install()
-    #expect(throws: (any Error).self) { try world.install(ComponentRequest(only: ["homebrew"])) }
+    if hasBrew { #expect(throws: (any Error).self) { try world.install(ComponentRequest(only: ["homebrew"])) } }
     #expect(world.attached.contains("devices"))
 }
 
