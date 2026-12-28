@@ -323,13 +323,12 @@ extension MountActions {
 
     /// macOS keeps a disk open for a moment after the images are gone. See `ejectWhenIdle` for images.
     private func ejectWhenIdle(_ volume: ExternalVolume, uuid: String, prep: EjectPreparation) throws {
-        let deadline = Date() + 10
+        let deadline = Date() + ejectPatience
         while true {
             do { return try runOrThrow(["/usr/sbin/diskutil", "eject", volume.DeviceNode]) } catch {
-                let isBusy = Self.isBusy(describe(error))
-                guard isBusy, Date() < deadline else {
-                    let inUse = isBusy ? prep.advice(prep.holders(on: [volume.MountPoint], ignoring: [])) : ""
-                    guard !inUse.isEmpty else { throw error }
+                guard Date() < deadline else {
+                    let inUse = prep.advice(prep.holders(on: [volume.MountPoint], ignoring: []))
+                    guard !inUse.isEmpty else { throw CommandError(describe(error), exitCode: 75) }
                     throw CommandError("The SSD is in use. To continue:\n\(inUse)\n\(describe(error))", exitCode: 75)
                 }
             }

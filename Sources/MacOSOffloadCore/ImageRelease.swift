@@ -26,48 +26,51 @@ struct HeldImageRelease: ImageReleasing {
         // macOS may be taking a dead image down at the same time and then waits for our handle.
         // So a busy image is let go and checked again from the start.
         let deadline = Date() + timeout
-        while try !attempt(attachment, device: device, force: force) {
-            guard Date() < deadline else { throw CommandError("cannot eject \(device): it is busy", exitCode: 75) }
+        while let refusal = try attempt(attachment, device: device, force: force) {
+            guard Date() < deadline else { throw CommandError("cannot eject \(device): \(refusal)", exitCode: 75) }
             usleep(200_000)
         }
     }
 
-    /// False when the image is busy.
-    private func attempt(_ attachment: DiskImageAttachment, device: String, force: Bool) throws -> Bool {
+    /// Nil when the image is released, else why macOS did not let go of it.
+    private func attempt(_ attachment: DiskImageAttachment, device: String, force: Bool) throws -> String? {
+        let busy = "it is busy"
         try PowerWindow.check()
         guard let image = try hold(device) else {
-            return try !state.attachments().attachments(of: attachment.imagePath).contains { $0.devices.contains(device) }
+            let isAttached = try state.attachments().attachments(of: attachment.imagePath).contains { $0.devices.contains(device) }
+            return isAttached ? busy : nil
         }
         defer { close(image) }
         guard let current = try state.attachments().attachments(of: attachment.imagePath)
             .first(where: { $0.devices.contains(device) }) else {
-            return true // It went away by itself. The number may belong to another disk now.
+            return nil // It went away by itself. The number may belong to another disk now.
         }
         // An APFS volume sits on a second disk with its own number.
         var others: [Int32] = []
         defer { others.forEach { close($0) } }
         for other in current.devices where other != device && DiskImageAttachment.isWholeDisk(other) {
-            guard let held = try hold(other) else { return false }
+            guard let held = try hold(other) else { return busy }
             others.append(held)
         }
         for mountPoint in current.mountPoints {
             let result = try runner.run("/usr/sbin/diskutil", arguments: ["unmount"] + (force ? ["force"] : []) + [mountPoint],
                                         environment: [:], timeoutSeconds: 60)
             guard try result.succeeded || state.mounts().entry(at: mountPoint) == nil else {
-                throw CommandError(result.stderr.isEmpty ? result.stdout : result.stderr, exitCode: 75)
+                let text = result.stderr.isEmpty ? result.stdout : result.stderr
+                return text.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
         others.forEach { close($0) }
         others = []
 
         try PowerWindow.check()
-        guard ioctl(image, Self.eject) != 0 else { return true }
+        guard ioctl(image, Self.eject) != 0 else { return nil }
         let code = errno
-        if code == EBUSY { return false }
+        if code == EBUSY { return busy }
         guard code == ENXIO || code == ENODEV else {
             throw CommandError("cannot eject \(device): \(String(cString: strerror(code)))", exitCode: 75)
         }
-        return true
+        return nil
     }
 
     /// Nil when the device is going away or busy.

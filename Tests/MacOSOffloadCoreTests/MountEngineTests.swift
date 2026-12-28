@@ -555,8 +555,10 @@ final class LockedBox<Value>: @unchecked Sendable {
             ? ProcessResult(exitCode: 1, stdout: "", stderr: "Volume failed to eject: in use") : nil
     }
 
+    var actions = MountActions(runner: runner, state: state)
+    actions.ejectPatience = 0
     let error = #expect(throws: CommandError.self) {
-        _ = try MountActions(runner: runner, state: state).uninstall(config: config, scope: .user, unload: false, dryRun: false)
+        _ = try actions.uninstall(config: config, scope: .user, unload: false, dryRun: false)
     }
 
     #expect(error?.message.contains("in use") == true)

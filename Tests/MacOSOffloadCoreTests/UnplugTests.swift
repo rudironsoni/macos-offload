@@ -164,6 +164,26 @@ struct ReusedDiskNumberTests {
         #expect(try state.attachments().attachments(of: inner).isEmpty)
     }
 
+    /// Seen on a Mac with a high load: "failed to unmount", and a moment later it worked.
+    @Test func aReleaseTriesAgainWhenMacOSRefusesAnUnmount() throws {
+        defer { detachAll() }
+        let attached = try attach(image, at: "/other")
+        let device = try #require(attached.wholeDisk)
+        let refusals = LockedBox(2)
+        let refusing = RefusingRunner(runner: runner, refusals: refusals)
+        try HeldImageRelease(runner: refusing, state: state).release(attached, device: device, force: false)
+        #expect(refusals.value == 0)
+        #expect(try state.attachments().attachments(of: image).isEmpty)
+
+        let again = try attach(image, at: "/other")
+        refusals.update { $0 = .max }
+        let error = #expect(throws: CommandError.self) {
+            try HeldImageRelease(runner: refusing, state: state, timeout: 1).release(again, device: try #require(again.wholeDisk), force: false)
+        }
+        #expect(error?.exitCode == 75 && error?.message.contains("failed to unmount") == true)
+        #expect(try state.attachments().contains(imagePath: image, mountedAt: work + "/other"))
+    }
+
     @Test func aReleaseStopsWhenTheMacStartsToSleep() throws {
         defer { detachAll() }
         let image = try attach(image, at: "/other")
@@ -196,5 +216,19 @@ struct ReusedDiskNumberTests {
         _ = try MountActions().mount(managedMount: mount, dryRun: false, rollback: nil)
         #expect(try state.attachments().contains(imagePath: image, mountedAt: mount.mountPoint))
         #expect(try state.attachments().attachments(of: image).count == 1)
+    }
+}
+
+/// Refuses the first unmounts as macOS does when something still uses the volume.
+private struct RefusingRunner: CommandRunning {
+    let runner: SystemCommandRunner
+    let refusals: LockedBox<Int>
+
+    func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
+        guard executable == "/usr/sbin/diskutil", arguments.first == "unmount", refusals.value > 0 else {
+            return try runner.run(executable, arguments: arguments, environment: environment)
+        }
+        refusals.update { $0 -= 1 }
+        return ProcessResult(exitCode: 1, stdout: "", stderr: "Volume OffloadReuse on disk27s1 failed to unmount")
     }
 }

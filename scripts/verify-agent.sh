@@ -53,7 +53,7 @@ examine() {
   [ -n "$image" ] || { echo "the disk is not mounted"; return; }
   echo "--- $image"; ls -la "$image"
   hdiutil attach -nomount "$image" || return 0
-  device=$(hdiutil info | awk -v image="$image" '/^image-path/ { own = index($0, image) } own && /^\/dev\/disk[0-9]+[ \t]/ { print $1; exit }')
+  device=$(hdiutil info | awk -v image="$image" '/^image-path/ { own = index($0, image) } own && !found && /^\/dev\/disk[0-9]+[ \t]/ { print $1; found = 1 }')
   diskutil list "$device" || true
   for container in $(diskutil list "$device" | awk '/Apple_APFS/ { print $NF }'); do fsck_apfs -n "/dev/r$container" || true; done
   hdiutil detach "$device" || true

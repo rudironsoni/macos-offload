@@ -319,9 +319,10 @@ func setupMovesAndRestoresRealFolders() throws {
 
 // MARK: - a busy image
 
-/// Seen on GitHub: one "Resource busy" rolled back a whole restore. It was over a moment later.
-@Test(arguments: [false, true])
-func aMomentarilyBusyImageDoesNotStopARemoval(alreadyUnmounted: Bool) throws {
+/// One refusal rolled back a whole restore, seen with the first text on GitHub and with the second on a Mac
+/// with a high load. It was over a moment later. macOS has more texts, so the text must not matter.
+@Test(arguments: [false, true], ["hdiutil: couldn't eject \"disk7\" - Resource busy", "Volume failed to eject", ""])
+func aMomentarilyBusyImageDoesNotStopARemoval(alreadyUnmounted: Bool, message: String) throws {
     let tries = LockedBox(0)
     let state = LockedBox<LiveState?>(nil)
     let archives = LockedBox<ManagedMount?>(nil)
@@ -331,7 +332,7 @@ func aMomentarilyBusyImageDoesNotStopARemoval(alreadyUnmounted: Bool) throws {
         if tries.value < 3 {
             // The volume can be gone already while the image itself is still busy.
             if alreadyUnmounted { state.value?.keepOnlyTheImage(mount) }
-            return ProcessResult(exitCode: 1, stdout: "", stderr: "hdiutil: couldn't eject \"disk7\" - Resource busy")
+            return ProcessResult(exitCode: 1, stdout: "", stderr: message)
         }
         state.value?.detach(mount)
         return ProcessResult(exitCode: 0, stdout: "", stderr: "")
@@ -342,4 +343,19 @@ func aMomentarilyBusyImageDoesNotStopARemoval(alreadyUnmounted: Bool) throws {
     archives.update { $0 = mount }
     _ = try world.actions.unmount(managedMount: mount, dryRun: false)
     #expect(try tries.value == 3 && world.state.attachments().isEmpty)
+}
+
+@Test func anImageThatStaysInUseIsReportedAsBusy() throws {
+    let world = try ComponentWorld { executable, arguments in
+        guard executable == "/usr/sbin/diskutil", arguments.first == "eject" else { return nil }
+        return ProcessResult(exitCode: 1, stdout: "", stderr: "Volume failed to eject")
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let mount = try #require(Components.mounts(ids: ["archives"], config: world.config).first)
+    var actions = world.actions
+    actions.ejectPatience = 0.6
+    let error = #expect(throws: CommandError.self) { try actions.unmount(managedMount: mount, dryRun: false) }
+    #expect(error?.exitCode == 75 && error?.message.contains("Volume failed to eject") == true)
+    #expect(world.runner.commands.filter { $0.hasPrefix("/usr/sbin/diskutil eject") }.count >= 2)
+    #expect(try world.state.mounts().entry(at: mount.mountPoint) != nil)
 }

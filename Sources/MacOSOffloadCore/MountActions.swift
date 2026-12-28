@@ -51,6 +51,8 @@ public struct MountActions {
     var writeProbe: @Sendable (MountEntry) throws -> Void = WriteProbe.run
     /// The settings of the user who installs. Only `install` reads them.
     var environment = ProcessInfo.processInfo.environment
+    /// Seconds to try again when macOS does not let go of an image or of the SSD.
+    var ejectPatience: TimeInterval = 10
     /// Called before each long copy.
     public var onStep: (@Sendable (String) -> Void)?
 
@@ -1637,22 +1639,18 @@ public struct MountActions {
         return [command.map(\.shellQuoted).joined(separator: " ")] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
     }
 
-    static func isBusy(_ message: String) -> Bool {
-        let text = message.lowercased()
-        return ["resource busy", "it is busy", "be unmounted", "failed to unmount", "couldn't unmount", "dissented"]
-            .contains { (part: String) in text.contains(part) }
-    }
-
     /// macOS itself opens a volume for a moment, for example to index it. One refusal must not
-    /// undo a whole restore. Never forced: a program that keeps a file open still stops this.
+    /// undo a whole restore. Its messages differ, so only the image that is still there counts.
+    /// Never forced: a program that keeps a file open still stops this.
     private func ejectWhenIdle(_ managedMount: ManagedMount, _ command: [String]) throws {
-        let deadline = Date() + 10
+        let deadline = Date() + ejectPatience
         var step: () throws -> Void = { try runOrThrow(command) }
         while true {
             do { return try step() } catch {
-                guard Self.isBusy(describe(error)), Date() < deadline else { throw error }
+                guard Date() < deadline else { throw CommandError(describe(error), exitCode: 75) }
             }
             usleep(500_000)
+            try PowerWindow.check()
             // The mount can change hands meanwhile. Look again before every try.
             let attached = try state.attachments().attachments(of: managedMount.imagePath)
             if try state.mounts().entry(at: managedMount.mountPoint) == nil {

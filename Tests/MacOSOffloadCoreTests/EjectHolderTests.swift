@@ -133,7 +133,8 @@ func aFailedLookupOfOpenFilesNeverBlocksAnEject(_ code: Int32) throws {
     let busy = ProcessResult(exitCode: 1, stdout: "", stderr: "Unmount of disk987 failed: at least one volume could not be unmounted")
     let seen = LockedBox(Seen())
     let world = try ejectWorld(seen)
-    seen.update { $0.ejects = [busy, busy] }
+    let other = ProcessResult(exitCode: 1, stdout: "", stderr: "Volume failed to eject")
+    seen.update { $0.ejects = [busy, other] }
     _ = try world.eject()
     #expect(world.changes.filter { $0.hasSuffix("/dev/disk987s1") }.count == 3)
     #expect(world.snapshot()?.state == .waitingForVolume)

@@ -49,6 +49,10 @@ jobs:
         timeout-minutes: 5
         run: bash scripts/verify-agent.sh
 
+      - name: Pull a disk during writes and look for damage in the image
+        timeout-minutes: 5
+        run: bash scripts/verify-image-after-pull.sh
+
       - name: Check the agent that launchd runs
         timeout-minutes: 5
         run: bash scripts/verify-agent.sh --load
