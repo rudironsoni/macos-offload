@@ -172,7 +172,7 @@ private let reopen = "Open a new terminal. Terminals that are open now still loo
 }
 
 /// The command prints more after the list of what it did.
-@Test func theAdviceIsTheLastLineOfAFullUninstall() throws {
+@Test func theAdviceIsTheLastLineOfAFullUninstallOrRestore() throws {
     let tool = try #require(builtTool())
     let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
     try fm.createDirectory(atPath: config.xcodeRoot, withIntermediateDirectories: true)
@@ -193,5 +193,10 @@ private let reopen = "Open a new terminal. Terminals that are open now still loo
         let lines = try run(["mounts", "uninstall"] + more)
         #expect(lines.contains { $0.contains("Your files are still on the SSD") })
         #expect(lines.last == reopen && lines.filter { $0.contains(reopen) }.count == 1, "\(lines)")
+    }
+    _ = try run(["mounts", "install", "--only", "cocoapods", "--scope", "user"])
+    for more in [["--dry-run"], []] {
+        let lines = try run(["mounts", "restore", "--leave-on-ssd"] + more)
+        #expect(lines.last?.hasSuffix(reopen) == true && lines.filter { $0.contains(reopen) }.count == 1, "\(lines)")
     }
 }
