@@ -134,7 +134,7 @@ private extension ComponentWorld {
     }
     #expect(world.alerts.isEmpty)
     #expect(world.check().checks.contains { $0.detail?.contains("interrupted") == true })
-    #expect(throws: CommandError.self) { try agent.reconcile() }
+    #expect(throws: CommandError.self) { try world.agent().reconcile() }
     #expect(world.alerts.count == 1 && world.alerts.first?.contains("mounts recover") == true)
 }
 
