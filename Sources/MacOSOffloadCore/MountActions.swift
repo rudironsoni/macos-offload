@@ -64,7 +64,8 @@ public struct MountActions {
         reserve: SpaceReserve = SpaceReserve(),
         probe: MountProbing? = nil
     ) {
-        self.probe = probe ?? MountProbeFactory.matching(runner)
+        let probe = probe ?? MountProbeFactory.matching(runner)
+        self.probe = probe
         self.runner = runner
         self.fileManager = fileManager
         let state = state ?? MountStateFactory.matching(runner)
@@ -73,7 +74,7 @@ public struct MountActions {
         self.images = images
         let releaser = ImageReleaseFactory.matching(runner, state: state, images: images)
         self.releaser = releaser
-        self.release = ManagedRelease(state: state, releaser: releaser)
+        self.release = ManagedRelease(state: state, releaser: releaser, probe: probe)
         self.reserve = reserve
     }
 
@@ -508,7 +509,17 @@ public struct MountActions {
               fileManager.fileExists(atPath: root) else {
             return config
         }
-        return config.replacingRoot(root)
+        return withEarlierRoots(config.replacingRoot(root), volumeUUID: saved.volumeUUID)
+    }
+
+    /// Only our own record for the same volume counts, and only while nothing else is at the old place.
+    private func withEarlierRoots(_ config: StorageConfig, volumeUUID: String) -> StorageConfig {
+        guard let known = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.knownRoots,
+              known.volumeUUID.caseInsensitiveCompare(volumeUUID) == .orderedSame else { return config }
+        let earlier = known.paths.filter { !PathMatching.same($0, config.root) && isGone($0) }
+        var config = config
+        config.earlierRoots = earlier.isEmpty ? nil : earlier
+        return config
     }
 
     /// Like `effectiveConfig`, but with every identity check of a reconcile: the root must be
@@ -1023,7 +1034,7 @@ public struct MountActions {
                 unavailable.append(managedMount.id)
                 checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) storage path", detail: describe(error)))
                 // Report a mismatched backend from the inventory without probing the unsafe path.
-                if let attachments, !attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) {
+                if let attachments, !attachments.show(managedMount, probe: probe) {
                     checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) uses configured sparsebundle", detail: managedMount.imagePath))
                 }
                 continue
@@ -1045,7 +1056,7 @@ public struct MountActions {
             checks.append(mountCheck(managedMount, mounts: mountEntries))
             // After a quick replug both tables can agree while the old mount still returns ENXIO.
             if mountEntries.entry(at: managedMount.mountPoint) == nil ||
-                !attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) ||
+                !attachments.show(managedMount, probe: probe) ||
                 isSymlink(managedMount.mountPoint) {
                 unavailable.append(managedMount.id)
             } else if probe.isDead(mountPoint: managedMount.mountPoint) {
@@ -1253,7 +1264,7 @@ public struct MountActions {
             let notes = PathMatching.same(root, saved.rootPath)
                 ? []
                 : ["volume \(saved.volumeUUID) is mounted somewhere else: using \(root.shellQuoted) for \(saved.rootPath.shellQuoted)"]
-            return ResolvedVolume(uuid: saved.volumeUUID, config: config.replacingRoot(root), notes: notes)
+            return ResolvedVolume(uuid: saved.volumeUUID, config: withEarlierRoots(config.replacingRoot(root), volumeUUID: saved.volumeUUID), notes: notes)
         }
 
         guard fileManager.fileExists(atPath: config.root) else {
@@ -1374,7 +1385,7 @@ public struct MountActions {
             guard mounts.entry(at: managedMount.mountPoint) != nil else {
                 throw CommandError("mount did not appear after reconciliation: \(managedMount.mountPoint)", exitCode: 69)
             }
-            guard attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) else {
+            guard attachments.show(managedMount, probe: probe) else {
                 throw CommandError(
                     "mountpoint is mounted from a different backend: \(managedMount.mountPoint)",
                     exitCode: 78
@@ -1424,13 +1435,15 @@ public struct MountActions {
             snapshot.verifiedEjectionAt = verified
             snapshot.lastSleep = history
         }
+        snapshot.attachedRoots = attachedRoots(for: snapshot, previous: previous?.knownRoots)
         if let previous, previous.lastSleep == snapshot.lastSleep,
            previous.verifiedEjectionAt == snapshot.verifiedEjectionAt,
            previous.state == snapshot.state,
            previous.rootPath == snapshot.rootPath,
            previous.volumeUUID == snapshot.volumeUUID,
            previous.mountedIDs == snapshot.mountedIDs,
-           previous.lastError == snapshot.lastError {
+           previous.lastError == snapshot.lastError,
+           previous.attachedRoots == snapshot.attachedRoots {
             return
         }
         try MountLifecycleFiles.write(
@@ -1438,6 +1451,17 @@ public struct MountActions {
             config: config,
             fileManager: fileManager
         )
+    }
+
+    /// Written before the images are attached, so a later rename cannot come first.
+    private func attachedRoots(for snapshot: MountLifecycleSnapshot, previous: AttachedRoots?) -> AttachedRoots? {
+        guard let uuid = snapshot.volumeUUID, [.reconciling, .ready].contains(snapshot.state) else { return previous }
+        var paths = previous?.volumeUUID == uuid ? previous?.paths ?? [] : []
+        paths.removeAll { PathMatching.same($0, snapshot.rootPath) }
+        if !paths.isEmpty, let attached = try? state.attachments() {
+            paths.removeAll { attached.attachments(under: $0).isEmpty }
+        }
+        return AttachedRoots(volumeUUID: uuid, paths: paths + [snapshot.rootPath])
     }
 
     // Mounts may be reconciled long after installation. Recheck both sides even
@@ -1476,7 +1500,7 @@ public struct MountActions {
             let occupants = attachments.filter { attachment in
                 attachment.mountPoints.contains { PathMatching.same($0, managedMount.mountPoint) }
             }
-            let isConfiguredImage = attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)
+            let isConfiguredImage = attachments.show(managedMount, probe: probe)
             // Force is only for a mount that is proven dead: what a pulled disk leaves behind.
             // A dry run changes nothing, so it does not probe either.
             let isDead = !dryRun
@@ -1560,7 +1584,7 @@ public struct MountActions {
         dryRun: Bool
     ) throws -> [String] {
         var actions: [String] = []
-        for attachment in attachments.attachments(of: managedMount.imagePath)
+        for attachment in attachments.attachments(of: managedMount, probe: probe)
         where !attachment.mountPoints.contains(where: { PathMatching.same($0, managedMount.mountPoint) }) {
             actions.append(contentsOf: try eject(attachment, force: false, dryRun: dryRun))
         }
@@ -1836,7 +1860,7 @@ public struct MountActions {
     }
 
     private func backendCheck(_ managedMount: ManagedMount, attachments: [DiskImageAttachment]) -> DoctorCheck {
-        if attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) {
+        if attachments.show(managedMount, probe: probe) {
             return DoctorCheck(.pass, "Mount \(managedMount.id) uses configured sparsebundle", detail: managedMount.imagePath)
         }
         if managedMount.id == "devices", isPhysicalExternalAPFS(managedMount.mountPoint) {

@@ -17,6 +17,7 @@ struct ManagedRelease: Sendable {
     var flusher: MountFlusher?
     /// One at a time is four times slower, and more did not help an idle Mac.
     var width = 8
+    var probe: MountProbing = SystemMountProbe()
 
     /// Closes everything that can be closed. An image that fails does not stop the others, except
     /// that simulators keep the runtimes and the Xcode that they use. `progress` gets each result
@@ -104,7 +105,7 @@ struct ManagedRelease: Sendable {
     /// Throws when something else is mounted there, or when our image is mounted somewhere else.
     func attachment(of mount: ManagedMount) throws -> DiskImageAttachment? {
         let isMounted = try state.mounts().entry(at: mount.mountPoint) != nil
-        let attached = try state.attachments().attachments(of: mount.imagePath)
+        let attached = try state.attachments().attachments(of: mount, probe: probe)
         let here = attached.first { $0.mountPoints.contains { PathMatching.same($0, mount.mountPoint) } }
         if isMounted, here == nil {
             throw CommandError("refusing to detach mountpoint from a different backend: \(mount.mountPoint)", exitCode: 78)

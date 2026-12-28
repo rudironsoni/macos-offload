@@ -109,7 +109,7 @@ extension MountActions {
         try StorageTransfer.checkAPFS(path)
         let table = try state.mounts()
         let attached = try state.attachments().contains { attachment in
-            if PathMatching.same(attachment.imagePath, path) { return true }
+            if ![attachment].attachments(of: mount, probe: probe).isEmpty { return true }
             var other = stat()
             return stat(attachment.imagePath, &other) == 0
                 && other.st_dev == image.st_dev && other.st_ino == image.st_ino

@@ -93,6 +93,13 @@ public struct SleepReport: Codable, Equatable, Sendable {
     public internal(set) var recoveredAt: Date?
 }
 
+/// Every place that the disk had while images got attached. macOS keeps listing an image there after
+/// the disk got another name, so a place is kept until none of its images is attached any more.
+struct AttachedRoots: Codable, Equatable, Sendable {
+    let volumeUUID: String
+    var paths: [String]
+}
+
 public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let state: MountLifecycleState
@@ -103,6 +110,7 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     public let lastError: String?
     public internal(set) var lastSleep: SleepReport?
     public internal(set) var verifiedEjectionAt: Date?
+    var attachedRoots: AttachedRoots?
 
     public init(
         schemaVersion: Int = 1,
@@ -120,6 +128,13 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
         self.mountedIDs = mountedIDs
         self.lastTransitionAt = lastTransitionAt
         self.lastError = lastError
+    }
+
+    /// Older versions saved only the root of the last reconcile.
+    var knownRoots: AttachedRoots? {
+        if let attachedRoots { return attachedRoots }
+        guard state == .ready, let volumeUUID else { return nil }
+        return AttachedRoots(volumeUUID: volumeUUID, paths: [rootPath])
     }
 }
 

@@ -529,7 +529,15 @@ public enum Components {
     }
 
     public static func mounts(ids: [String], config: StorageConfig, catalogue: [Component] = all) -> [ManagedMount] {
-        catalogue.filter { ids.contains($0.id) }.flatMap { $0.mounts(config: config) }
+        let mounts = catalogue.filter { ids.contains($0.id) }.flatMap { $0.mounts(config: config) }
+        guard let roots = config.earlierRoots else { return mounts }
+        return mounts.map { mount in
+            guard mount.imagePath.hasPrefix(config.root + "/") else { return mount }
+            var mount = mount
+            let place = mount.imagePath.dropFirst(config.root.count)
+            mount.earlierImagePaths = roots.map { $0 + place }
+            return mount
+        }
     }
 }
 

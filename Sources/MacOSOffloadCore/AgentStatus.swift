@@ -238,7 +238,7 @@ extension MountActions {
         var checks: [DoctorCheck] = []
         for mount in mounts where !mount.readOnlyRuntime {
             guard let entry = table.entry(at: mount.mountPoint),
-                  attachments.contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint) else { continue }
+                  attachments.show(mount, probe: probe) else { continue }
             let label = "Mount \(mount.id) accepts writes"
             do {
                 try writeProbe(entry)

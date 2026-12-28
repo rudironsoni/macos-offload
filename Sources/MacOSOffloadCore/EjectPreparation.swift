@@ -415,7 +415,7 @@ extension MountActions {
             }
             let remaining = try state.attachments()
             let target = try ejectTarget(config, saved: saved)
-            guard installed.allSatisfy({ remaining.attachments(of: $0.imagePath).isEmpty }),
+            guard installed.allSatisfy({ remaining.attachments(of: $0, probe: probe).isEmpty }),
                   target.DeviceNode == volume.DeviceNode,
                   try !sleep || target.devicesToConfirm() == volume.devicesToConfirm() else {
                 throw CommandError("volume changed or image still attached", exitCode: 75)

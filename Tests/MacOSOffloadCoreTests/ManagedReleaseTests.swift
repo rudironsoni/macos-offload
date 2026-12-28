@@ -1,4 +1,5 @@
 import Darwin
+import DiskArbitration
 import Foundation
 import Testing
 @testable import MacOSOffloadCore
@@ -303,6 +304,35 @@ struct RealReleaseTests {
         #expect(left.isEmpty)
     }
 
+    /// Disk Arbitration asks every program that listens and waits for each. The release must not.
+    @Test func aProgramThatNeverAnswersDoesNotDelayARelease() throws {
+        defer { detachAll() }
+        let busy = mounts[0]
+        let listener = SilentListener()
+        let session = try #require(DASessionCreate(nil))
+        let device = try #require(try actions.state.mounts().entry(at: busy.mountPoint)?.device)
+        let name = (device as NSString).lastPathComponent as CFString
+        DARegisterDiskUnmountApprovalCallback(session, [kDADiskDescriptionMediaBSDNameKey: name] as CFDictionary, { _, context in
+            Unmanaged<SilentListener>.fromOpaque(context!).takeUnretainedValue().ask()
+            return nil
+        }, Unmanaged.passUnretained(listener).toOpaque())
+        DASessionSetDispatchQueue(session, listener.queue)
+        defer {
+            listener.answer.signal()
+            DASessionSetDispatchQueue(session, nil)
+            listener.queue.sync {}
+        }
+        // The proof that the listener is there: diskutil waits for it.
+        let result = try? SystemCommandRunner().run("/usr/sbin/diskutil", arguments: ["unmount", busy.mountPoint], environment: [:], timeoutSeconds: 3)
+        try #require(listener.asked.wait(timeout: .now()) == .success && result?.succeeded != true)
+
+        let start = ContinuousClock.now
+        #expect(actions.release.release(mounts, deadline: .now + .seconds(8)).allSatisfy { $0.error == nil })
+        // Through Disk Arbitration it took 9.9 seconds.
+        #expect(ContinuousClock.now - start < .seconds(5))
+        #expect(Set(try attached().map(\.imagePath)).intersection(mounts.map(\.imagePath)).isEmpty)
+    }
+
     /// The state after a kill between the unmount and the eject.
     @Test func imagesThatACrashLeftAttachedAreMountedAgainOrReleased() throws {
         defer { detachAll() }
@@ -313,5 +343,16 @@ struct RealReleaseTests {
         for mount in mounts.prefix(3) { try #require(HeldImageRelease.unmount(mount.mountPoint, 0) == 0) }
         #expect(actions.release.release(mounts, deadline: .now + .seconds(30)).allSatisfy { $0.error == nil })
         #expect(Set(try attached().map(\.imagePath)).intersection(mounts.map(\.imagePath)).isEmpty)
+    }
+}
+
+private final class SilentListener: @unchecked Sendable {
+    let queue = DispatchQueue(label: "silent-listener")
+    let asked = DispatchSemaphore(value: 0)
+    let answer = DispatchSemaphore(value: 0)
+
+    func ask() {
+        asked.signal()
+        _ = answer.wait(timeout: .now() + 60)
     }
 }

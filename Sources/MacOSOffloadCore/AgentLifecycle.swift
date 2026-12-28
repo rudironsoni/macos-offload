@@ -247,7 +247,7 @@ final class AgentLifecycle {
                     var issues: [String] = []
                     let attached = try actions.state.attachments()
                     for mount in mounts where !ids.contains(mount.id) {
-                        if !attached.attachments(of: mount.imagePath).isEmpty {
+                        if !attached.attachments(of: mount, probe: actions.probe).isEmpty {
                             report.components[mount.id] = "unmounted, image still attached"
                             issues.append("\(mount.id) still attached")
                         } else {
@@ -303,7 +303,7 @@ final class AgentLifecycle {
                                 throw CommandError("nested mounts")
                             }
                             _ = try actions.unmount(managedMount: mount, dryRun: false, unlock: false)
-                            guard try actions.state.attachments().attachments(of: mount.imagePath).isEmpty else {
+                            guard try actions.state.attachments().attachments(of: mount, probe: actions.probe).isEmpty else {
                                 throw CommandError("image still attached")
                             }
                             ids.removeAll { $0 == mount.id }
