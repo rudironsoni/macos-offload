@@ -382,7 +382,7 @@ final class AgentLifecycle {
 
     private func available(at path: String, profiles: [String]) throws -> Set<String> {
         let result = try actions.runner.run("/usr/bin/xcrun",
-            arguments: ["simctl"] + profiles + ["--set", path, "list", "runtimes", "-j"], environment: [:], timeoutSeconds: 10)
+            arguments: ["simctl"] + profiles + ["--set", path, "list", "runtimes", "-j"], environment: EjectPreparation.simctlEnvironment(), timeoutSeconds: 10)
         guard result.succeeded else { throw CommandError(result.stderr) }
         let listing = try JSONDecoder().decode(Listing.self, from: Data(result.stdout.utf8))
         return Set(listing.runtimes.filter(\.isAvailable).map(\.identifier))

@@ -511,6 +511,12 @@ final class LiveState: MountStateReading, @unchecked Sendable {
     private let lock = NSLock()
     private var mounted: [ManagedMount] = []
     private var withoutVolume: Set<String> = []
+    private var others: [DiskImageAttachment] = []
+
+    /// An image of another program.
+    func attachOther(_ image: String, at mountPoint: String) {
+        lock.withLock { others.append(DiskImageAttachment(imagePath: image, devices: ["/dev/disk90"], mountPoints: [mountPoint])) }
+    }
 
     func keepOnlyTheImage(_ mount: ManagedMount) {
         lock.withLock { _ = withoutVolume.insert(mount.id) }
@@ -545,7 +551,7 @@ final class LiveState: MountStateReading, @unchecked Sendable {
         lock.withLock {
             mounted.enumerated().map { index, mount in
                 DiskImageAttachment(imagePath: mount.imagePath, devices: ["/dev/disk\(20 + index)", "/dev/disk\(20 + index)s1"], mountPoints: withoutVolume.contains(mount.id) ? [] : [mount.mountPoint])
-            }
+            } + others
         }
     }
 }

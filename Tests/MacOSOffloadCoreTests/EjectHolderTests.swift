@@ -12,6 +12,10 @@ private struct Seen: Sendable {
     var ejects: [ProcessResult] = []
     var node = "/dev/disk987s1"
     var ignoresTerm = false
+    /// Mount points of other volumes on the same physical disk.
+    var siblings: [String] = []
+    /// Asked at the moment of `diskutil eject`.
+    var onEject: @Sendable () -> Void = {}
 }
 
 /// A world whose SSD passes the checks of an eject, with the processes and open files of `seen`.
@@ -19,8 +23,23 @@ private func ejectWorld(_ seen: LockedBox<Seen>, components: [String] = ["archiv
     let root = LockedBox("")
     let world = try ComponentWorld { exe, args in
         if args.starts(with: ["info", "-plist"]) {
-            let info: [String: Any] = ["Internal": false, "VolumeUUID": "local:" + root.value, "MountPoint": root.value, "DeviceNode": seen.value.node]
+            let info: [String: Any] = ["Internal": false, "VolumeUUID": "local:" + root.value, "MountPoint": root.value, "DeviceNode": seen.value.node,
+                                       "APFSPhysicalStores": [["APFSPhysicalStore": "disk986s2"]]]
             let data = try? PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            return ProcessResult(exitCode: 0, stdout: String(decoding: data ?? Data(), as: UTF8.self), stderr: "")
+        }
+        if args == ["list", "-plist"], !seen.value.siblings.isEmpty {
+            let volumes = [["DeviceIdentifier": "disk987s1", "MountPoint": root.value]]
+            let others = seen.value.siblings.enumerated().map { ["DeviceIdentifier": "disk988s\($0.offset + 1)", "MountPoint": $0.element] }
+            let disks: [[String: Any]] = [
+                ["DeviceIdentifier": "disk986", "Partitions": [["DeviceIdentifier": "disk986s2"], ["DeviceIdentifier": "disk986s3"]]],
+                ["DeviceIdentifier": "disk987", "APFSPhysicalStores": [["DeviceIdentifier": "disk986s2"]], "APFSVolumes": volumes],
+                ["DeviceIdentifier": "disk988", "APFSPhysicalStores": [["DeviceIdentifier": "disk986s3"]], "APFSVolumes": others],
+                ["DeviceIdentifier": "disk3", "APFSPhysicalStores": [["DeviceIdentifier": "disk0s2"]],
+                 "APFSVolumes": [["DeviceIdentifier": "disk3s1", "MountPoint": "/internal"]]]
+            ]
+            let list: [String: Any] = ["AllDisks": ["disk986", "disk987", "disk988", "disk3"], "AllDisksAndPartitions": disks]
+            let data = try? PropertyListSerialization.data(fromPropertyList: list, format: .xml, options: 0)
             return ProcessResult(exitCode: 0, stdout: String(decoding: data ?? Data(), as: UTF8.self), stderr: "")
         }
         if exe == "/bin/ps", let pid = args.last.flatMap({ Int($0) }) {
@@ -44,6 +63,7 @@ private func ejectWorld(_ seen: LockedBox<Seen>, components: [String] = ["archiv
             }
             return ProcessResult(exitCode: seen.value.lsofExit, stdout: lines.joined(separator: "\n"), stderr: "")
         }
+        if args == ["eject", "/dev/disk987s1"] { seen.value.onEject() }
         if args == ["eject", "/dev/disk987s1"], !seen.value.ejects.isEmpty {
             let next = seen.value.ejects[0]
             seen.update { $0.ejects.removeFirst() }
@@ -154,6 +174,100 @@ func aFailedLookupOfOpenFilesNeverBlocksAnEject(_ code: Int32) throws {
     let actions = MountActions(runner: runner, state: world.state, probe: StaticMountProbe(dead: []))
     #expect(throws: CommandError.self) { try actions.eject(config: world.config, dryRun: false) }
     #expect(runner.commands.filter { $0 == "/usr/sbin/diskutil eject /dev/disk987s1" }.count == 1)
+}
+
+@Test func imagesOfOthersAndOtherVolumesAreNamedBeforeAnythingStops() throws {
+    let seen = LockedBox(Seen())
+    let world = try ejectWorld(seen)
+    let node = world.config.root + "/bin/node"
+    let other = try engineTemporaryDirectory()
+    world.state.attachOther(world.config.root + "/Downloads/tool.dmg", at: "/Volumes/Tool")
+    world.state.attachOther("/elsewhere/other.dmg", at: "/Volumes/Other")
+    seen.update {
+        $0.siblings = [other]
+        $0.processes = [(33, node), (60, "/opt/editor")]
+        $0.files = [(33, ["txt 0x1 \(node)"]), (60, ["7 0x1 \(other)/notes"])]
+    }
+    let error = try #require(#expect(throws: CommandError.self) { try world.eject() })
+    #expect(error.exitCode == 75)
+    #expect(error.message.contains("eject it: tool.dmg at /Volumes/Tool"))
+    #expect(!error.message.contains("/Volumes/Other"))
+    #expect(world.changes.isEmpty)
+    #expect(world.runner.commands.contains { $0.contains("lsof") && $0.contains(other) && !$0.contains("/internal") })
+    #expect(world.attached == ["archives"])
+}
+
+@Test func anEjectThatFailsMountsEverythingAgain() throws {
+    let seen = LockedBox(Seen())
+    let world = try ejectWorld(seen, components: ["archives", "previews", "derived-data"])
+    let before = world.attached
+    let attached = LockedBox(0)
+    world.onAttach = { attached.update { $0 += 1 } }
+    world.failEject = ["archives"]
+    let busy = try #require(#expect(throws: CommandError.self) { try world.eject() })
+    #expect(busy.exitCode == 75)
+    #expect(busy.message.contains("archives is busy"))
+    #expect(busy.message.contains("Everything is mounted again."))
+    #expect(world.attached == before)
+    #expect(attached.value == 2, "one busy image kept the others from being closed")
+    #expect(world.snapshot()?.state == .ready)
+
+    // The last step fails too.
+    world.failEject = []
+    seen.update { $0.ejects = [ProcessResult(exitCode: 1, stdout: "", stderr: "Resource busy")] }
+    let last = try #require(#expect(throws: CommandError.self) { try world.eject() })
+    #expect(last.exitCode == 75 && last.message.contains("Everything is mounted again."))
+    #expect(world.attached == before)
+
+    // What cannot come back is listed with the command for it.
+    world.failAttach = ["previews"]
+    seen.update { $0.ejects = [ProcessResult(exitCode: 1, stdout: "", stderr: "Resource busy")] }
+    let partly = try #require(#expect(throws: CommandError.self) { try world.eject() })
+    #expect(partly.exitCode == 75)
+    #expect(partly.message.contains("Not mounted: previews"), "\(partly.message)")
+    #expect(partly.message.contains(AgentLifecycle.repairCommand(world.config)))
+}
+
+@Test func anEjectHoldsTheLockUntilDiskutilReturns() throws {
+    let seen = LockedBox(Seen())
+    let world = try ejectWorld(seen)
+    let wasFree = LockedBox<[Bool]>([])
+    let config = world.config
+    seen.update {
+        $0.onEject = {
+            let free = (try? MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 0) {}) != nil
+            wasFree.update { $0.append(free) }
+        }
+    }
+    _ = try world.eject()
+    #expect(wasFree.value == [false])
+}
+
+/// Finder's eject stops nothing, so what `macos-offload eject` would stop is in the way of it.
+@Test func theAgentNamesSimulatorsAndBuildsAndNeverStopsThem() throws {
+    let seen = LockedBox(Seen())
+    let world = try ejectWorld(seen, components: ["devices", "derived-data"])
+    let config = world.config
+    let saved = try #require(world.saved())
+    let mounts = try ManagedMounts.installed(config: config)
+    let scope = EjectScope(volume: config.root, device: "/dev/disk987s1", mounts: mounts, installed: mounts, config: config, saved: saved)
+    func inTheWay() throws -> String { try world.actions.blockers(scope, stopped: nil, prep: EjectPreparation(runner: world.runner)) }
+    #expect(try inTheWay().isEmpty)
+
+    seen.update { $0.processes = [(50, "launchd_sim"), (51, "/usr/bin/xcodebuild"), (52, "/Applications/Xcode.app/Contents/MacOS/Xcode"),
+                                  (53, "/usr/libexec/mds"), (54, "/usr/bin/swift-build")]
+                  $0.files = [(53, ["7 0x1 \(config.root)/x"])] }
+    let text = try inTheWay()
+    #expect(text.contains("shut down the simulators"))
+    #expect(text.contains("wait for the build to finish: xcodebuild (PID 51)"))
+    #expect(!text.contains("PID 52"), "an idle Xcode is not in the way")
+    #expect(!text.contains("PID 54"), "a Swift package builds somewhere else")
+    #expect(!text.contains("PID 53"), "nobody can quit a part of macOS")
+    #expect(world.changes.isEmpty)
+
+    seen.update { $0.lsofExit = 124 }
+    let unknown = #expect(throws: CommandError.self) { try inTheWay() }
+    #expect(unknown?.exitCode == 75)
 }
 
 /// Docker Desktop and OrbStack keep their disk where their own settings say, also when they are
