@@ -239,7 +239,9 @@ extension EjectPreparation {
     private static func leavesByItself(_ tool: Tool) -> Bool {
         let system = ["/System/Library/", "/usr/libexec/", "/usr/sbin/", "/Library/Apple/"]
         let simulator = ["/CoreSimulator", ".simruntime/", "/Simulator.app/"]
-        return tool.name == "macos-offload" || tool.name.hasPrefix("launchd_sim")
+        // How `ps` shows a program that is ending. Nobody can quit it, and the eject waits for it.
+        let isEnding = ["<defunct>", "<exiting>"].contains(tool.path) || (tool.path.hasPrefix("(") && tool.path.hasSuffix(")"))
+        return isEnding || tool.name == "macos-offload" || tool.name.hasPrefix("launchd_sim")
             || system.contains { (part: String) in tool.path.hasPrefix(part) }
             || simulator.contains { (part: String) in tool.path.contains(part) }
     }

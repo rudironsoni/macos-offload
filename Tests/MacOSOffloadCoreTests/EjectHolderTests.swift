@@ -268,6 +268,23 @@ func aRealDiskWithAShellInItIsEjectedAfterTheShellLeaves() throws {
     #expect(prep.holders(on: ["/disk"], ignoring: []).map(\.pid) == [53])
 }
 
+/// Seen on macOS 15 right after an app started in a simulator. Its helpers were ending, so macOS
+/// knew neither their path nor their parent, and the eject told the user to quit them.
+@Test(arguments: ["(BackgroundShortc)", "<defunct>", "<exiting>"])
+func aProgramThatIsEndingDoesNotStopAnEject(_ name: String) {
+    struct Fixed: CommandRunning {
+        let name: String
+        func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
+            let processes = ["\(getuid()) 51 \(name)", "\(getuid()) 52 /opt/editor (beta)", "\(getuid()) 53 (tool)/bin/editor"]
+            let files = [51, 52, 53].map { "p\($0)\nf5\nG0x1;0x0\nn/disk/file" }
+            return ProcessResult(exitCode: 0, stdout: (executable == "/bin/ps" ? processes : files).joined(separator: "\n"), stderr: "")
+        }
+    }
+    var prep = EjectPreparation(runner: Fixed(name: name))
+    prep.parent = { _ in nil }
+    #expect(prep.holders(on: ["/disk"], ignoring: []).map(\.pid) == [52, 53])
+}
+
 @Test func theParentOfAProcessIsRead() {
     #expect(EjectPreparation.parent(of: getpid()) == getppid())
     #expect(EjectPreparation.parent(of: -1) == nil)
