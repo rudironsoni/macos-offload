@@ -77,14 +77,15 @@ extension MountActions {
             lines.append("  eject it: the volume at \(nested.mountPoint)")
         }
 
-        if let holders = prep.findHolders(on: places, ignoring: stopped ?? []) {
-            let advice = prep.advice(holders)
+        let use = prep.diskUse(on: places)
+        if let use {
+            let advice = prep.advice(prep.holders(use, ignoring: stopped ?? []))
             if !advice.isEmpty { lines.append(advice) }
         } else if stopped == nil {
             throw CommandError("cannot find out which programs use the SSD", exitCode: 75)
         }
-        if stopped == nil {
-            lines += try prep.sessions(using: scope.mounts)
+        if stopped == nil, let use {
+            lines += try prep.sessions(using: scope.mounts, use: use)
             do { try prep.requireStoppedVMs(machines(on: scope.volume, home: scope.config.home, saved: scope.saved)) }
             catch let error as CommandError where error.exitCode == 75 {
                 try PowerWindow.check()
@@ -118,12 +119,14 @@ extension EjectPreparation {
     static func simctlEnvironment() -> [String: String] { [:] }
 
     /// Simulators and builds that use these images. Nobody stops them when Finder ejects the SSD.
-    func sessions(using mounts: [ManagedMount]) throws -> [String] {
+    func sessions(using mounts: [ManagedMount], use: DiskUse) throws -> [String] {
         let ids = Set(mounts.map(\.id))
-        let running = try processes().filter { $0.uid == getuid() }
+        let running = use.running.filter { $0.uid == getuid() }
         var lines: [String] = []
-        let hasSimulators = mounts.contains { $0.isDeviceSet || $0.isRuntime || $0.id == "xcode-apps" }
-        if hasSimulators, running.contains(where: { $0.name.hasPrefix("launchd_sim") }) { lines.append("  shut down the simulators") }
+        // A simulator that keeps everything on the Mac is not in the way.
+        if try hasSimulator(use, folders: mounts.filter(\.isDeviceSet).map(\.mountPoint)) { lines.append("  shut down the simulators") }
+        // `macos-offload eject` stops it, and nobody else does.
+        for app in running where app.path.contains("/Simulator.app/") && use.used[app.pid] != nil { lines.append("  quit it: \(app.label)") }
         // Xcode and a build of a Swift package only count while they have a file open there.
         let elsewhere: Set<String> = ["Xcode", "swift-build", "swift-frontend", "swift-test", "xctest"]
         for tool in running where !elsewhere.contains(tool.name) && !ids.isDisjoint(with: Self.components(usedBy: tool)) {

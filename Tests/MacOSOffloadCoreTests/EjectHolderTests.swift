@@ -245,7 +245,7 @@ func aFailedLookupOfOpenFilesNeverBlocksAnEject(_ code: Int32) throws {
 
     seen.update { $0.processes = [(50, "launchd_sim"), (51, "/usr/bin/xcodebuild"), (52, "/Applications/Xcode.app/Contents/MacOS/Xcode"),
                                   (53, "/usr/libexec/mds"), (54, "/usr/bin/swift-build")]
-                  $0.files = [(53, ["7 0x1 \(config.root)/x"])] }
+                  $0.files = [(50, ["7 0x1 \(config.deviceMount)/A/data/x"]), (53, ["7 0x1 \(config.root)/x"])] }
     let text = try inTheWay()
     #expect(text.contains("shut down the simulators"))
     #expect(text.contains("wait for the build to finish: xcodebuild (PID 51)"))
@@ -257,6 +257,39 @@ func aFailedLookupOfOpenFilesNeverBlocksAnEject(_ code: Int32) throws {
     seen.update { $0.lsofExit = 124 }
     let unknown = #expect(throws: CommandError.self) { try inTheWay() }
     #expect(unknown?.exitCode == 75)
+}
+
+/// The folder of the devices can be on the Mac while other parts for simulators are on the SSD.
+@Test(arguments: ["test-devices", "xcode-apps", "runtimes", "devices"])
+func onlyASimulatorThatUsesTheSSDIsInTheWay(_ id: String) throws {
+    let seen = LockedBox(Seen())
+    let world = try ejectWorld(seen, components: ["archives", id])
+    let config = world.config
+    let saved = try #require(world.saved())
+    let mounts = try ManagedMounts.installed(config: config)
+    let folder = try #require(mounts.first { $0.id != "archives" }).mountPoint
+    let scope = EjectScope(volume: config.root, device: "/dev/disk987s1", mounts: mounts, installed: mounts, config: config, saved: saved)
+    func inTheWay() throws -> String {
+        var prep = EjectPreparation(runner: world.runner)
+        prep.parent = { [71: 70][$0] }
+        return try world.actions.blockers(scope, stopped: nil, prep: prep)
+    }
+    let onTheMac = "launchd_sim \(config.home)/Elsewhere/Devices/A/data/var/run/launchd_bootstrap.plist"
+    seen.update { $0.processes = [(70, "launchd_sim"), (71, "/bin/assetsd")]; $0.arguments = [70: onTheMac] }
+    #expect(try inTheWay().isEmpty, "it uses nothing on the SSD")
+
+    // One of its programs has a file there.
+    seen.update { $0.files = [(71, ["9 0x1 \(folder)/x"])] }
+    #expect(try inTheWay() == "  shut down the simulators")
+
+    // It has just started, and has no file open yet.
+    seen.update { $0.files = []; $0.arguments = [70: "launchd_sim \(folder)/A/data/var/run/launchd_bootstrap.plist"] }
+    #expect(try inTheWay() == (id.hasSuffix("devices") ? "  shut down the simulators" : ""))
+
+    // The app of an Xcode on the SSD, with its simulators on the Mac.
+    let app = folder + "/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator"
+    seen.update { $0.processes.append((72, app)); $0.arguments = [70: onTheMac]; $0.files = [(72, ["txt 0x1 \(app)"])] }
+    #expect(try inTheWay() == "  quit it: Simulator (PID 72)")
 }
 
 /// Docker Desktop and OrbStack keep their disk where their own settings say, also when they are

@@ -18,6 +18,8 @@ struct EjectPreparation {
             return last.hasPrefix("-") ? String(last.dropFirst()) : last
         }
         var label: String { "\(name) (PID \(pid))" }
+        /// The first process of a booted simulator.
+        var isSimulator: Bool { path.contains("launchd_sim") }
     }
 
     private func checked(_ executable: String, _ arguments: [String], environment: [String: String] = [:]) throws -> String {
@@ -190,13 +192,20 @@ extension EjectPreparation {
         findHolders(on: paths, ignoring: toolFolders) ?? []
     }
 
+    /// Who has something open on a disk.
+    struct DiskUse {
+        /// The value says whether the working folder is there.
+        let used: [pid_t: Bool]
+        let running: [Tool]
+    }
+
     /// Nil when lsof gave no answer.
-    func findHolders(on paths: [String], ignoring toolFolders: [String]) -> [Holder]? {
+    func diskUse(on paths: [String]) -> DiskUse? {
         // lsof exits with 1 when one of the paths has no user, so its output is what counts.
         guard let result = try? runner.run("/usr/sbin/lsof", arguments: ["-w", "+fg", "-F", "pufGn"] + paths,
                                            environment: [:], timeoutSeconds: 10),
               result.exitCode != 124, let running = try? processes() else { return nil }
-        var used: [pid_t: Bool] = [:] // Whether the working folder is there.
+        var used: [pid_t: Bool] = [:]
         var pid: pid_t = 0
         var file = ""
         for line in result.stdout.split(separator: "\n") {
@@ -213,12 +222,33 @@ extension EjectPreparation {
             default: break
             }
         }
-        let simulators = Set(running.filter { $0.path.contains("launchd_sim") }.map(\.pid))
-        return running.filter { tool in
-            used[tool.pid] != nil && tool.uid == getuid() && tool.pid != getpid() && !Self.leavesByItself(tool)
+        return DiskUse(used: used, running: running)
+    }
+
+    /// Nil when lsof gave no answer.
+    func findHolders(on paths: [String], ignoring toolFolders: [String]) -> [Holder]? {
+        diskUse(on: paths).map { holders($0, ignoring: toolFolders) }
+    }
+
+    func holders(_ use: DiskUse, ignoring toolFolders: [String]) -> [Holder] {
+        let simulators = Set(use.running.filter(\.isSimulator).map(\.pid))
+        return use.running.filter { tool in
+            use.used[tool.pid] != nil && tool.uid == getuid() && tool.pid != getpid() && !Self.leavesByItself(tool)
                 && !isBelow(simulators, tool.pid)
                 && !toolFolders.contains { PathMatching.isDescendant(tool.path, of: $0) }
-        }.map { Holder(pid: $0.pid, name: $0.name, isInFolder: used[$0.pid] == true, path: $0.path) }
+        }.map { Holder(pid: $0.pid, name: $0.name, isInFolder: use.used[$0.pid] == true, path: $0.path) }
+    }
+
+    /// A booted simulator that has a file open there, or whose devices are in one of these folders.
+    func hasSimulator(_ use: DiskUse, folders: [String]) throws -> Bool {
+        let simulators = use.running.filter { $0.isSimulator && $0.uid == getuid() }.map(\.pid)
+        let roots = Set(simulators)
+        if use.used.keys.contains(where: { roots.contains($0) || isBelow(roots, $0) }) { return true }
+        // It has just started, or its programs are idle.
+        return try simulators.contains { pid in
+            let arguments = try runner.run("/bin/ps", arguments: ["-ww", "-o", "args=", "-p", String(pid)], environment: [:], timeoutSeconds: 5).stdout
+            return folders.contains { arguments.contains($0 + "/") }
+        }
     }
 
     /// Every program of a simulator comes from its launchd_sim. The path in `ps` does not always tell.
