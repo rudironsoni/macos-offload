@@ -106,19 +106,6 @@ public enum TextParsers {
         return value.localizedCaseInsensitiveContains("apfs")
     }
 
-    public static func ownersEnabled(fromDiskutilInfo output: String) -> Bool? {
-        guard let value = value(forDiskutilKey: "Owners", in: output) else {
-            return nil
-        }
-        if value.localizedCaseInsensitiveContains("enabled") {
-            return true
-        }
-        if value.localizedCaseInsensitiveContains("disabled") {
-            return false
-        }
-        return nil
-    }
-
     public static func diskProtocol(fromDiskutilInfo output: String) -> String? {
         value(forDiskutilKey: "Protocol", in: output)
     }

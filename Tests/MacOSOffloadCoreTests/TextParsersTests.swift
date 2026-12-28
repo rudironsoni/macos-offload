@@ -47,14 +47,12 @@ import Testing
        Volume Name:              XcodeSimulatorDevicesAPFS
        Mount Point:              /Volumes/ExternalXcode
        File System Personality:  APFS
-       Owners:                   Enabled
     """
 
     #expect(TextParsers.volumeName(fromDiskutilInfo: output) == "XcodeSimulatorDevicesAPFS")
     #expect(TextParsers.volumeMountPoint(fromDiskutilInfo: output) == "/Volumes/ExternalXcode")
     #expect(TextParsers.fileSystemPersonality(fromDiskutilInfo: output) == "APFS")
     #expect(TextParsers.isAPFS(fromDiskutilInfo: output))
-    #expect(TextParsers.ownersEnabled(fromDiskutilInfo: output) == true)
 }
 
 @Test func diskutilParserReportsMissingValues() {
@@ -64,13 +62,6 @@ import Testing
     #expect(TextParsers.volumeMountPoint(fromDiskutilInfo: output) == nil)
     #expect(TextParsers.fileSystemPersonality(fromDiskutilInfo: output) == nil)
     #expect(!TextParsers.isAPFS(fromDiskutilInfo: output))
-    #expect(TextParsers.ownersEnabled(fromDiskutilInfo: output) == nil)
-}
-
-@Test func diskutilOwnersParserDetectsDisabledOwners() {
-    let output = "   Owners:                    Disabled\n"
-
-    #expect(TextParsers.ownersEnabled(fromDiskutilInfo: output) == false)
 }
 
 @Test func hdiutilInfoRequiresImageAndMountPointInSameBlock() {

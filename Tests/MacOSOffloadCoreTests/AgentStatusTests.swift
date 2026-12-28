@@ -237,3 +237,16 @@ func theWriteProbeWorksOnARealImageAndLeavesNothing() throws {
         #expect(error?.exitCode == 69 && error?.message == "The SSD is not connected. There is nothing to eject.")
     }
 }
+
+/// The mount table has the answer. One query for each image made status take seconds.
+@Test func statusAsksDiskutilNothingAboutMountedImages() throws {
+    let world = try ComponentWorld()
+    _ = try world.install()
+    let before = world.runner.commands.count
+    let checks = world.actions.mountChecks(config: world.config, scope: .user, includeLaunchd: false)
+    let points = ManagedMounts.catalogue(config: world.config).map(\.mountPoint)
+    #expect(world.attached.isEmpty == false)
+    #expect(!world.runner.commands.dropFirst(before).contains { command in points.contains { command.contains("info \($0)") } })
+    let answers = checks.filter { $0.label.hasSuffix("filesystem is APFS") || $0.label.hasSuffix("owners are enabled") }
+    #expect(answers.count == world.attached.count * 2 && answers.allSatisfy { $0.status == .pass })
+}

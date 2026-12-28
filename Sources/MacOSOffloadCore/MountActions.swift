@@ -1036,8 +1036,8 @@ public struct MountActions {
                 checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) has a stale attachment", detail: managedMount.mountPoint))
                 continue
             }
-            checks.append(apfsCheck(managedMount))
-            checks.append(ownersCheck(managedMount))
+            checks.append(apfsCheck(managedMount, mounts: mountEntries))
+            checks.append(ownersCheck(managedMount, mounts: mountEntries))
             checks.append(backendCheck(managedMount, attachments: attachments))
         }
 
@@ -1832,23 +1832,16 @@ public struct MountActions {
         return DoctorCheck(.pass, "Mount \(managedMount.id) is mounted at \(managedMount.mountPoint)", detail: entry.summary)
     }
 
-    private func apfsCheck(_ managedMount: ManagedMount) -> DoctorCheck {
-        let result = try? runner.run("/usr/sbin/diskutil", arguments: ["info", managedMount.mountPoint], environment: [:])
-        guard let result, result.succeeded, TextParsers.isAPFS(fromDiskutilInfo: result.stdout) else {
-            return DoctorCheck(.fail, "Mount \(managedMount.id) filesystem is APFS", detail: managedMount.mountPoint)
-        }
-        return DoctorCheck(.pass, "Mount \(managedMount.id) filesystem is APFS")
+    private func apfsCheck(_ managedMount: ManagedMount, mounts: [MountEntry]) -> DoctorCheck {
+        let label = "Mount \(managedMount.id) filesystem is APFS"
+        return mounts.entry(at: managedMount.mountPoint)?.fileSystem == "apfs"
+            ? DoctorCheck(.pass, label) : DoctorCheck(.fail, label, detail: managedMount.mountPoint)
     }
 
-    private func ownersCheck(_ managedMount: ManagedMount) -> DoctorCheck {
-        let result = try? runner.run("/usr/sbin/diskutil", arguments: ["info", managedMount.mountPoint], environment: [:])
-        guard let result, result.succeeded else {
-            return DoctorCheck(.fail, "Mount \(managedMount.id) owners are enabled", detail: managedMount.mountPoint)
-        }
-        if TextParsers.ownersEnabled(fromDiskutilInfo: result.stdout) == true {
-            return DoctorCheck(.pass, "Mount \(managedMount.id) owners are enabled")
-        }
-        return DoctorCheck(.fail, "Mount \(managedMount.id) owners are enabled", detail: managedMount.mountPoint)
+    private func ownersCheck(_ managedMount: ManagedMount, mounts: [MountEntry]) -> DoctorCheck {
+        let label = "Mount \(managedMount.id) owners are enabled"
+        return mounts.entry(at: managedMount.mountPoint)?.ownersIgnored == false
+            ? DoctorCheck(.pass, label) : DoctorCheck(.fail, label, detail: managedMount.mountPoint)
     }
 
     private func backendCheck(_ managedMount: ManagedMount, attachments: [DiskImageAttachment]) -> DoctorCheck {
