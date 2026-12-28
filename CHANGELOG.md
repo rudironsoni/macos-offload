@@ -4,7 +4,20 @@
 - Remember the SSD. Commands no longer need `--root` or `MACOS_OFFLOAD_ROOT` after the first install.
 - Add `tools clean` to delete the old caches of tools that now use the SSD.
 - Try again when macOS keeps a disk image busy for a moment. One refusal could undo a whole restore.
-- Move Rust toolchains and JetBrains caches as disk images at their normal paths, so that they work from the Dock too.
+- Move Rust, Python and Node toolchains, the pnpm store, the Android SDK and virtual devices, Playwright browsers, Hugging Face and Ollama models, Colima and JetBrains caches as disk images at their normal paths. They work from every terminal, editor and the Dock.
+- Show an unplugged SSD as `OFFLINE` with exit code 69 in `mounts status` and `doctor`, and notify once when it disconnects.
+- Name the programs that keep the SSD in use before `eject` stops anything.
+- Keep components on the Mac with `setup --except`, and remember it.
+- Show a plan with sizes before data moves, progress during copies, and the free space before and after.
+- Shut down simulators that macOS 26 keeps running after their disk was pulled. Their apps lost what they saved after the reconnect.
+- Make the `xcrun`, `simctl` and `xcodebuild` wrappers links to the tool. They start in about 60 ms with a healthy SSD.
+- Respect the DerivedData folder of Xcode and your own `TMPDIR` in the wrappers.
+- Warn when the agent is turned off, old, blocked by privacy settings or not running, and after a macOS update.
+- Take over installs and agents from before the rename to `macos-offload`.
+- Add `mounts compact --detach`. Leave new images with rebuildable data out of Time Machine.
+- Download runtimes for iOS 18 and later with Apple's own command.
+- Stop a restore that would leave files of optional tools on the SSD, unless you add `--leave-on-ssd`.
+- Print help for `--help` after any command and never run it.
 - Start `simctl` and builds at once while the agent writes to a slow or busy disk. They could be refused after a minute.
 - Keep `DYLD_*` variables for programs that start through a launcher.
 - Warn instead of failing in `doctor` when no simulator runtime is installed. Say in one line when nothing is set up yet.

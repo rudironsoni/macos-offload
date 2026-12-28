@@ -64,8 +64,20 @@ macos-offload version</code></pre>
 macos-offload setup</code></pre>
         <p>
           Setup finds the SSD, shows how much space each folder uses and asks before it uses the disk, moves optional tools, deletes old caches or edits <code>~/.zshrc</code>.
-          It copies every file, compares the copy and keeps a backup on the SSD. It never writes files owned by root. See <a href="operations.html">restore and recovery</a>.
+          It copies every file, compares the copy and keeps a backup on the SSD. Before the work starts it shows a plan with sizes, and at the end the free space on the Mac. It never writes files owned by root. See <a href="operations.html">restore and recovery</a>.
         </p>
+
+        <h2>Keep a second backup</h2>
+        <p>
+          Archives and simulator data cannot be made again. After setup the data and its backup are both on the one SSD, and a backup of only this Mac no longer covers them. Include the SSD in your backups.
+        </p>
+
+        <h2>After an update</h2>
+        <p>
+          The old agent keeps running after <code>brew upgrade</code>. Start the new one, then check the setup.
+        </p>
+        <pre><code>macos-offload mounts repair --load
+macos-offload doctor</code></pre>
 
         <h2>Check the result</h2>
         <pre><code>macos-offload mounts status

@@ -32,6 +32,8 @@ brew install macos-offload
 - Xcode applications in the external Xcode folder or a user-owned app image
 - Runtime installer downloads and optional external simulator runtimes
 - optional `xcrun`, `simctl`, and `xcodebuild` shims that check the external disk before a command runs
+- Package caches of Homebrew, Cargo, uv, Go, pip, SwiftPM, Bun and Gradle
+- On request: Rust, Node and Python toolchains, Android SDK, Playwright browsers, AI models and more. See [Tool storage](#tool-storage)
 
 ## Quick Start
 
@@ -44,12 +46,16 @@ macos-offload setup
 It finds the SSD and asks before it uses it. It shows how much space each folder uses now and what you can choose:
 
 - **Always moved:** simulators, Xcode build data, archives, device support files and previews. New downloads and caches of Homebrew, Cargo, uv, Go, pip, SwiftPM, Bun and Gradle also go to the SSD.
-- **You choose:** Rust toolchains, JetBrains caches and the npm cache. These tools stop working while the SSD is unplugged. The npm cache is not copied. It starts empty on the SSD.
+- **You can keep any of these on the Mac:** name them when setup asks, or use `--except archives`. The tool remembers your choice.
+- **You choose:** larger tools that use 50 MB or more on this Mac, such as Rust, Python and Node toolchains, the Android SDK, Playwright browsers, AI models and JetBrains caches. Setup shows their sizes. These tools stop working while the SSD is unplugged. The npm cache is not copied. It starts empty on the SSD.
 - **You choose:** delete the old caches on your Mac. The tools download or build them again.
 - **You choose:** add a marked block to `~/.zshrc`, or to the `.zshrc` in your `ZDOTDIR`, so that new terminals use the SSD.
-- **You do it yourself:** OrbStack and Docker Desktop move their own data. Setup shows how much they use and where that setting is.
+- **You do it yourself:** OrbStack and Docker Desktop move their own data. Setup shows how much they use, where that setting is and the command that checks the result.
+- **You do it yourself:** an Xcode in `/Applications` stays there. Setup shows its size and the commands to move it. An Xcode on the SSD cannot run while the SSD is unplugged.
 
-Every file is copied, compared and also kept as a backup on the SSD. A large simulator folder can take a long time. Preview everything with `macos-offload setup --dry-run`. Nothing is changed until you confirm. If you already have an older or smaller install, setup names what is not on the SSD yet and offers to add it.
+Before it changes anything, setup shows a plan with sizes. During the copies it says what it is doing, and at the end it shows the free space on the Mac before and after. Every file is copied, compared and also kept as a backup on the SSD. A large simulator folder can take a long time. Preview everything with `macos-offload setup --dry-run`. Nothing is changed until you confirm. If you already have an older or smaller install, setup names what is not on the SSD yet and offers to add it.
+
+**Keep a second backup.** Archives and simulator data cannot be made again. After setup the data and its backup are both on the one SSD, and a backup of only this Mac no longer covers them. Include the SSD in your backups.
 
 The tool remembers the SSD, so later commands need no path:
 
@@ -57,10 +63,11 @@ The tool remembers the SSD, so later commands need no path:
 macos-offload mounts status   # is everything on the SSD?
 macos-offload doctor          # check the whole setup
 macos-offload eject           # before you unplug the SSD
+macos-offload mounts repair --load      # after an update of macos-offload
 macos-offload mounts restore --unload   # move everything back and stop using the SSD
 ```
 
-For scripts, name every choice: `macos-offload setup --root /Volumes/YourExternalVolume --yes --add rustup --clean-caches --shell`. Without `--add`, `--clean-caches` or `--shell`, `--yes` leaves that part out. Setup never picks an SSD without your answer. The other commands take the same `--root`, or read `MACOS_OFFLOAD_ROOT`. The examples below use it:
+For scripts, name every choice: `macos-offload setup --root /Volumes/YourExternalVolume --yes --add rustup --clean-caches --shell`. Without `--add`, `--clean-caches` or `--shell`, `--yes` leaves that part out. Use `--except archives,previews` to keep folders on the Mac. Setup never picks an SSD without your answer. The other commands take the same `--root`, or read `MACOS_OFFLOAD_ROOT`. The examples below use it:
 
 ```sh
 export MACOS_OFFLOAD_ROOT="/Volumes/YourExternalVolume"
@@ -92,7 +99,7 @@ Close Xcode and Simulator, shut down all simulators and stop builds before movin
 - `--migrate` makes a verified backup and copies its contents into an empty image. Allow room for both copies and extra space for image creation. An occupied image causes migration to stop without merging.
 - `--backup-only` makes the same backup and mounts the image without adding the local files to it. Your old local files will only be in the backup.
 
-Both choices retain the backup under `$MACOS_OFFLOAD_ROOT/Xcode/UserBackups/mounts/<operation-uuid>/<component>`. Verification checks names, file types, permissions, symlink targets and file contents. The tool rejects symlinked mount paths and refuses to detach another backend. Keep an independent backup as well. The images and these backups share a disk.
+Both choices retain the backup under `$MACOS_OFFLOAD_ROOT/Xcode/UserBackups/mounts/<operation-uuid>/<component>`. The command prints a plan with sizes first, then one line per copy. Verification checks names, file types, permissions, symlink targets and file contents. The tool rejects symlinked mount paths and refuses to detach another backend. Keep an independent backup as well. The images and these backups share a disk.
 
 ### Restore, recover and eject
 
@@ -103,11 +110,11 @@ macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --only 
 macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --unload --dry-run
 ```
 
-Restore verifies a staged copy on the internal disk and refuses to replace an occupied folder. A full restore removes the user installation. Images and backups stay on the SSD. Restore does not import files saved separately by `--backup-only`.
+Restore verifies a staged copy on the internal disk and refuses to replace an occupied folder. A full restore removes the user installation. Images and backups stay on the SSD. If files of an optional tool would stay on the SSD, the restore stops and says how to move them back. Add `--leave-on-ssd` to leave them there on purpose. Package caches are not copied back. The tools download them again. Restore does not import files saved separately by `--backup-only`.
 
 Sockets and pipes that a stopped program left behind hold no data. Migration, backup, restore and tool transfers skip them and list the skipped paths.
 
-If a migration or restore fails, the tool tries to undo the changes, including the agent file it replaced. An agent that ran before starts again. If that fails, the error says so. Then run `mounts repair --load`. An interrupted operation or failed user uninstall can leave a journal at `~/Library/Application Support/macos-offload/mount-operation.json`. Close busy tools, reconnect the same disk and preview recovery with the original home and configured root. Recovery checks the saved UUID even if macOS assigned another mount point.
+If a migration or restore fails, the tool tries to undo the changes, including the agent file it replaced. An agent that ran before starts again. If that fails, the error says so. Then run `mounts repair --load`. An interrupted operation or failed user uninstall can leave a journal at `~/Library/Application Support/macos-offload/mount-operation.json`. Close busy tools, reconnect the same disk and preview recovery with the original home and configured root. Recovery checks the saved UUID even if macOS assigned another mount point. An interrupted install can also be undone without the SSD. If a folder was filled again in the meantime, recovery keeps the new files beside it as `<folder>.new-<uuid>`.
 
 ```sh
 macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run
@@ -117,7 +124,7 @@ Repeat without `--dry-run` to undo the unfinished operation. Keep the journal an
 
 After a successful migration the tool deletes the old local copy. If it cannot, it prints a warning, and `mounts status` shows the path until the copy is gone. `mounts repair` tries again. It only deletes a copy whose files are all in the backup.
 
-Save your work before running `macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"`. Preview with `--dry-run`. Eject shuts down simulators in managed device sets, waits for shutdown, then sends SIGTERM to your processes whose executables are on the external volume, including tools outside the storage root. It flushes and detaches the images before ejecting the disk. If eject fails, leave the disk connected.
+Save your work before running `macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"`. Preview with `--dry-run`. Eject first looks for programs that use the SSD. If it finds one, it stops nothing and says what to do, for example `cd out of it or close it: zsh (PID 123)` or `run gradle --stop: Gradle daemon (PID 456)`. Then it shuts down simulators in managed device sets, waits for shutdown and sends SIGTERM to your processes whose executables are on the external volume, including tools outside the storage root. It lists what it stopped. It flushes and detaches the images before ejecting the disk. If eject fails, leave the disk connected.
 
 ### Components and profiles
 
@@ -137,12 +144,26 @@ Each managed folder is a component. `macos-offload components` lists them, says 
 | `runtime-image` (explicit yolo choice) | `~/Library/Developer/Offload/RuntimeImage` |
 | `rustup` (yolo) | `~/.rustup` |
 | `jetbrains` (yolo) | `~/Library/Caches/JetBrains` |
+| `uv-python` (yolo) | `~/.local/share/uv/python` |
+| `mise` (yolo) | `~/.local/share/mise` |
+| `nvm` (yolo) | `~/.nvm` |
+| `pnpm` (yolo) | `~/Library/pnpm/store` |
+| `android-sdk` (yolo) | `~/Library/Android/sdk` |
+| `android-avd` (yolo) | `~/.android/avd` |
+| `playwright` (yolo) | `~/Library/Caches/ms-playwright` |
+| `huggingface` (yolo) | `~/.cache/huggingface/hub` |
+| `ollama` (yolo) | `~/.ollama/models` |
+| `colima` (yolo) | `~/.colima` |
+
+`macos-offload components` also says whether the data of a component can be built again, downloaded again, or cannot be made again, and on which macOS versions it was tested with a real disk. `xcode-apps`, `runtimes` and `runtime-image` are experimental: they are not tested with a real Xcode or a real Apple runtime.
+
+If one of the optional folders is a link that you made yourself, the `yolo` profile leaves it as it is. If you name the component, the install is refused and says why.
 
 A first `mounts install` selects the six standard mounts, the installer directory and the default tool stores. To start with fewer folders, use `--only devices,derived-data` or exclude folders with `--except archives`. The `yolo` profile also allows components that can break running tools when unplugged. An explicit `mounts install --profile yolo` adds any missing standard components, the Xcode image, the writable runtime image and YOLO tool stores. If you already chose the read-only runtime it keeps that variant. A plain repeat install keeps the saved selection. Existing local data still requires a migration choice.
 
 The agent, status, flush, doctor and shims read the selection from `mounts.json`. An install from 0.3.3 keeps its three mounts (`devices`, `derived-data`, `archives`). Install or repair upgrades the file to schema version 2, which 0.3.3 refuses to read.
 
-- **Add folders** with `mounts install --only previews` or select a profile with `mounts repair --profile default --except previews`. Both commands keep existing components. On an existing install, `--except` alone adds nothing.
+- **Add folders** with `mounts install --only previews` or select a profile with `mounts repair --profile default --except previews`. Both commands keep existing components. On an existing install, `--except` alone adds nothing. A component that you exclude, remove or restore stays on the Mac until you name it again with `--only` or `setup --add`.
 - **Remove folders** with `mounts uninstall --only archives`. To keep just the named components and remove the rest, use `mounts uninstall --except devices,archives`. The data stays in the images. Removal unlocks the empty folders on the Mac. Removing or restoring `xcode-apps` also restores the Xcodes settings managed by this tool, even if other components remain installed.
 - **Remove the whole user install** with `mounts uninstall --unload`. This removes the agent and saved selection after all the mounts detach. It also removes the block that setup added to `~/.zshrc`.
 
@@ -154,7 +175,7 @@ If a first install fails, the tool detaches what it mounted and forgets the sele
 
 The default tools keep their usual command names. The tool installs launchers in `~/.local/bin` for `brew`, `cargo`, `uv`, `uvx`, `go`, `pip`, `pip3`, `swift`, `bun`, `bunx` and `gradle`. Selecting `npm` adds `npm` and `npx`. A launcher finds the next program of that name on PATH, checks the SSD identity and starts the program with its storage on the SSD. It leaves the Homebrew prefix, settings files and shell startup files alone.
 
-Put `~/.local/bin` first on PATH. Except for `brew`, `npm` and `npx`, a launcher is only made for a program that is already installed. Run `mounts repair` after you install another one.
+Put `~/.local/bin` first on PATH. A launcher is only made for a program that is already installed. Run `mounts repair` after you install another one.
 
 Some programs do not go through a launcher, such as `pip` in a virtual environment, `python3 -m pip`, `./gradlew` and a `uv` that is installed in `~/.local/bin`. To cover them in your terminal, let setup edit `~/.zshrc`, or add this line yourself:
 
@@ -162,11 +183,13 @@ Some programs do not go through a launcher, such as `pip` in a virtual environme
 eval "$(macos-offload tools env)"
 ```
 
-It sets the storage of uv, Go, pip, Bun and Gradle for that shell. If the SSD is absent, it warns and sets nothing. If you unplug the SSD while the shell is open, run the line again or open a new shell.
+It sets the storage of uv, Go, pip, Bun and Gradle for that shell. If the SSD is absent, it warns and sets nothing. With the line alone, run it again after you unplug or reconnect the SSD.
 
-- Your own setting wins if you already set a variable such as `GOCACHE` or `CARGO_HOME`. This does not apply to Homebrew and npm.
+- Your own setting wins if you already set a variable such as `GOCACHE`, `CARGO_HOME`, `HOMEBREW_CACHE` or `npm_config_cache`.
+- `brew doctor` warns that another `brew` shadows Homebrew. That is the launcher, and it is harmless. Do not follow its advice about PATH. To avoid the warning, leave `homebrew` out with `--except homebrew`.
 - Cargo keeps sign-ins, `config.toml` and installed programs in `~/.cargo`. Gradle keeps `gradle.properties` and its init scripts in `~/.gradle`. The SSD holds links to them.
 - If `~/.cargo/config.toml` contains relative paths, Cargo uses `~/.cargo` for projects outside your home, so that the paths keep their meaning.
+- With the block from setup, open terminals follow the SSD. The settings go away when it is unplugged and return when it is back.
 - `swift` uses the SSD for `build`, `test`, `run` and `package`. Everything else runs exactly as typed.
 - Applications such as Xcode and Android Studio do not use the launchers.
 
@@ -180,51 +203,65 @@ macos-offload tools clean
 It only deletes the usual cache folders in your home, and only for tools whose storage on the SSD is in use. It leaves folders behind links, on other volumes or in a place you chose yourself. It also keeps a cache that a running program or one of your own settings, such as `GOMODCACHE`, still uses, and says why.
 
 - Check `command -v brew`, `brew --cache` and `go env GOCACHE`. Absolute executable paths and applications with a separate PATH bypass the launchers. Homebrew settings files can override the cache location.
-- When their storage is unavailable, the launchers of default tools warn and use the normal folders on the Mac. This covers an absent SSD, an unfinished operation and a damaged configuration. The npm and npx launchers stop in all these cases, with exit code 69 when the SSD is absent. A running server started through npx may still need files in that cache. Stop it before ejecting.
+- When their storage is unavailable, the launchers of default tools warn and use the normal folders on the Mac. This covers an absent SSD, an unfinished operation and a damaged configuration. They say `SSD offline` when it is absent, or the real reason. The npm and npx launchers stop in all these cases, with exit code 69 when the SSD is absent. So do rustup, Cargo from rustup, Colima, and the pnpm commands that need the store. Set `MACOS_OFFLOAD_SHIM_BYPASS=1` to skip the check for one command. A running server started through npx may still need files in that cache. Stop it before ejecting.
 - Installation never overwrites an unrelated launcher. If `~/.local/bin` is a symlink or already holds your own program, the install warns, skips that launcher and sets up the rest. Setup does the same for the `xcrun`, `simctl` and `xcodebuild` wrappers. Naming `homebrew` with `--only`, or installing `npm`, reports an error instead. Uninstall removes only unchanged launchers. If the offload binary is missing, the launchers pass through to the underlying programs.
 
 If a tool store or the installer directory is missing, the images still mount. `mounts status` names the missing folder and `mounts repair` checks it again. Repair recreates missing caches, but not folders that you adopted.
 
-Tool stores are ordinary directories under `$MACOS_OFFLOAD_ROOT/Tools`. Select them using the same profile and component flags as mounts. For the YOLO tools other than npm, use `tools run` to apply settings to one command and its children. The command stops before starting the child if a selected store is unavailable. Commands launched separately keep their own settings.
+There are three kinds of tool storage:
+
+- **Package caches** are ordinary directories under `$MACOS_OFFLOAD_ROOT/Tools`. The launchers point the tools at them.
+- **Toolchains, SDKs, browsers and models** are disk images at their usual folder, such as `~/.nvm`. They work from every terminal, editor and script with no special command. While the SSD is away the folder is empty and locked, so the tool stops with an error and does not download everything again to the Mac. Some errors are unclear. nvm, for example, only says that a command is not found.
+- **Docker Desktop and OrbStack** move their data with their own setting. The tool checks that the setting points to the SSD, and names a wrong path when the SSD came back under another name.
+
+For the package caches, npm, Docker and OrbStack you can also use `tools run` to apply the settings to one command and its children. The command stops before starting the child if a selected store is unavailable.
 
 New Homebrew, Go, pip, uv, SwiftPM and Bun cache folders use `ID.noindex` as a Spotlight hint. The tool asks macOS to exclude these folders from backups and warns if it cannot verify the flag. Existing and adopted folders keep their names and settings. The tool leaves Spotlight privacy settings, the volume itself, Archives, devices, models, VM disks and `UserBackups` alone. Check your backup coverage separately before trusting the SSD with irreplaceable files.
 
-| Tier | IDs | Scope |
-| --- | --- | --- |
-| Default | `homebrew`, `uv`, `pip`, `bun`, `go` | Downloads, package caches, Go build and module caches |
-| Default | `cargo`, `gradle` | Cargo home including its registry, Gradle user home |
-| Default | `swiftpm` | Shared SwiftPM cache for build, test, run and package commands |
-| YOLO | `npm`, `pnpm` | npm and npx cache, pnpm store |
-| YOLO | `uv-python`, `mise`, `nvm` | Toolchain homes, with automatic downloads disabled where supported |
-| YOLO | `android-sdk`, `android-avd`, `playwright` | SDK, virtual devices and browser binaries |
-| YOLO | `ollama`, `huggingface` | Models for the Ollama server and Hugging Face caches |
-| YOLO | `orbstack`, `docker`, `colima` | Product-owned virtual disks and Colima home |
+| Tier | IDs | Scope | While the SSD is away |
+| --- | --- | --- | --- |
+| Default | `homebrew`, `uv`, `pip`, `bun`, `go`, `swiftpm` | Downloads, package and build caches | Works with the normal cache on the Mac |
+| Default | `cargo`, `gradle` | Cargo registry and Gradle user home | Works with the normal folder on the Mac |
+| YOLO | `npm` | npm and npx cache | Stops |
+| YOLO | `rustup`, `uv-python`, `mise`, `nvm`, `pnpm` | Toolchains and the pnpm store | Stops |
+| YOLO | `android-sdk`, `android-avd`, `playwright`, `jetbrains` | SDK, virtual devices, browsers and editor caches | Stops |
+| YOLO | `ollama`, `huggingface` | Models. Sign-ins and keys stay on the Mac | Stops |
+| YOLO | `orbstack`, `docker`, `colima` | Virtual disks | Stops |
+
+pnpm links projects to its store. Projects that stay on the Mac get full copies instead, so moving only the store can use more space on the Mac. Setup does not offer it.
+
+When its folder is not reachable, Gradle can fail with a message that does not mention the disk. Reconnect the SSD, or run `gradle --stop` and start the build again.
 
 ```sh
-macos-offload mounts install --profile yolo --only homebrew,npm,go,gradle,android-sdk,android-avd --dry-run
+macos-offload mounts install --profile yolo --only homebrew,npm,android-sdk,playwright --dry-run
 macos-offload tools run go -- go env GOCACHE GOMODCACHE
 macos-offload tools adopt gradle "$MACOS_OFFLOAD_ROOT/ExistingGradle" --dry-run
-macos-offload tools run gradle,android-sdk,android-avd -- ./gradlew tasks
+macos-offload tools run gradle -- ./gradlew tasks
 macos-offload tools import go /path/to/cache-tree --dry-run
 macos-offload tools export go "$HOME/RecoveredGoCaches" --dry-run
 ```
 
 Set `MACOS_OFFLOAD_ROOT` or pass `--root PATH` before the command separator. Apply a previewed install before using its stores. Close the affected tools before transferring data. `tools adopt` records an existing directory under the storage root by relative path. `tools import` copies into a fresh directory, verifies the copy and saves its location. Neither replaces a populated store. `tools export` copies to an unused path whose parent exists. The original stays in place. Export before removing a tool selection if you want a local copy. Restore and uninstall stop redirection and leave these directories on the SSD.
 
-Review whole tool homes before copying. Cargo and Gradle homes may contain credentials, settings and executable scripts. Use only a trusted disk. Keep the same pnpm store for a project, since changing it can cause pnpm to recreate dependencies. Run `tools run nvm -- nvm exec VERSION COMMAND` with an adopted nvm installation. Use `tools run ollama -- ollama serve` for the server.
+Review whole tool homes before copying. Cargo and Gradle homes may contain credentials, settings and executable scripts. Use only a trusted disk.
 
-Use the product's storage controls to relocate virtual disks. Stop the product before adopting its existing directory. Docker Desktop and OrbStack require their configured directory and a nonempty `Docker.raw` or `data.img.raw` there before a managed command starts. Colima uses `COLIMA_HOME`. Use the Android device manager to move AVDs with absolute paths. VM stores support adoption only. The eject command checks for running VM processes and asks you to stop them. Launching a GUI directly bypasses the command checks.
+Use the product's storage controls to relocate virtual disks. Stop the product before adopting its existing directory. Docker Desktop and OrbStack require their configured directory and a nonempty `Docker.raw` or `data.img.raw` there before a managed command starts. Docker Desktop and OrbStack stores support adoption only. The eject command checks for running VM processes and asks you to stop them. Launching a GUI directly bypasses the command checks.
 
 ### When the external disk is unplugged
 
-The tool is built for a disk that can disappear at any time:
+The tool is built for a disk that can disappear at any time. The Mac, git, the shell and the Command Line Tools keep working. What needs the SSD stops with a message:
+
+- `mounts status` and `doctor` print one line, `OFFLINE`, and exit with code 69. This is not a fault. A locked disk is named as locked.
+- You get one notification, `SSD disconnected`. There is none after `macos-offload eject` or during sleep.
 
 - While no image is mounted, each empty managed folder is read-only (mode 0555). A build or simulator that runs without the disk fails with "Permission denied" instead of quietly writing to the internal disk. `mounts uninstall` makes the folders writable again. A folder containing local data stays untouched until you choose a data policy.
 - The agent writes pending data in every mounted image to the disk every 5 seconds. Data written less than about 5 seconds before an unplug can still be lost. `macos-offload mounts flush` does one flush now.
 - A quick reconnect can leave a dead attachment listed at the correct path. The agent, `mounts status` and `doctor --strict` check whether the mounted image still responds. The probe sets the root directory's existing timestamps and requests a full sync. The mount engine only forces a detach after confirming a device error on a managed image.
-- Before releasing a dead simulator image, the tool tries to shut down lingering devices in that set and waits for shutdown. If CoreSimulator cannot read the set, the agent logs the failure and continues recovery. It never requests a global shutdown or deletes a device.
+- Before releasing a dead simulator image, the tool tries to shut down lingering devices in that set and waits for shutdown. If CoreSimulator cannot read the set, the agent logs the failure and continues recovery. It never requests a global shutdown or deletes a device. macOS 26 keeps a running simulator alive after its disk was pulled. Its apps would then save to a disk that is gone, so the agent shuts such a simulator down when the SSD is back. Start it again as usual.
 - The disk is found by its volume UUID, so it may come back under another name or mount path. The saved root does not change.
 - If the mount table or the list of attached images cannot be read, commands stop with an error. They never treat "unknown" as "not mounted".
+
+In the automated test, which pulls a disk during writes, the last 2 to 4 seconds of new files were lost and no file was damaged. To try it with your own cable, `scripts/try-unplug.sh` in the source uses throwaway files. Use a spare disk, because a pull can damage what other programs write to that disk.
 
 Use `macos-offload eject` before disconnecting. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
 
@@ -245,11 +282,13 @@ Remove `--dry-run` to apply a previewed command. The profile installs the user m
 
 The install command runs `xcodes download` followed by `xcodes install --path`. It sets the child process home to `Xcode/XcodesCLI` on the SSD so Xcodes can stage its archive and configuration there. It also sets a temporary directory on the SSD for extraction. Install aria2 with `brew install aria2` so that downloads go straight to the SSD. Without aria2, Xcodes keeps a running download on the internal disk, whatever the temporary directory says. The tool then warns you and stops if less than 16 GiB is free there. If such a download is interrupted, the error names the file that may remain. Xcodes may prompt for sign-in again. Leave at least 40 GiB free for Xcode or 16 GiB for a runtime download. These are preflight estimates. Actual requirements vary.
 
-Adoption copies an existing Xcode, verifies the Apple signature and version and refuses to overwrite a destination. It keeps the original unless you confirm moving it to Trash in a terminal. A failed copy is removed. If that is impossible, for example because the SSD disconnected, the error names it. The next run lists copies left by an interrupted one. It keeps the selected Xcode in place. Use the actual installed app name with `xcodes run` to set `DEVELOPER_DIR` for one command. If the selected external Xcode disappears, reconnect the disk or switch back to installed Command Line Tools yourself with `sudo xcode-select -s /Library/Developer/CommandLineTools`. The agent never runs that command.
+Adoption copies an existing Xcode, verifies the Apple signature and version and refuses to overwrite a destination. It keeps the original unless you confirm moving it to Trash in a terminal. A failed copy is removed. If that is impossible, for example because the SSD disconnected, the error names it. The next run lists copies left by an interrupted one. It keeps the selected Xcode in place. Use the actual installed app name with `xcodes run` to set `DEVELOPER_DIR` for one command. If the selected external Xcode disappears, reconnect the disk or switch back to installed Command Line Tools yourself with `sudo xcode-select -s /Library/Developer/CommandLineTools`. The agent never runs that command. `doctor` fails when the selected Xcode is not there and prints this line.
+
+You can run `xcodes adopt` again to finish an adoption. It checks the copy that is there and offers to move the original to the Trash. Empty the Trash to free the space.
 
 ### External simulator runtimes
 
-Apple's system runtimes and `/Library/Developer/CoreSimulator` stay internal. Use `macos-offload xcodes runtime-download "iOS 17.5"` to download an installer using Xcodes. This alone does not install a runtime. Xcodes 2.2.1 downloads installers up to iOS 17 only and refuses iOS 18 and later. For those, Apple's `xcodebuild -downloadPlatform iOS -exportPath FOLDER -buildVersion VERSION` exports the installer to a folder that you choose. Use trusted Apple files. Choose one of these two modes.
+These modes are experimental and not tested with a real Apple runtime. Apple's system runtimes and `/Library/Developer/CoreSimulator` stay internal. Use `macos-offload xcodes runtime-download "iOS 26.2"` to download an installer to the SSD. For iOS and tvOS 18, watchOS 11, visionOS 2 and later it uses Apple's own `xcodebuild -downloadPlatform`. Older versions need the Xcodes CLI. This alone does not install a runtime. The command prints the line that installs it on the internal disk. Use trusted Apple files. Choose one of these two modes.
 
 **Writable runtimes** use an APFS sparsebundle. Existing user runtime folders require an explicit migration choice. To import an additional unpacked bundle, point to the actual `.simruntime` folder, for example on a mounted installer.
 
@@ -289,15 +328,15 @@ For a mounted simulator device set, the agent watches runtime availability. If a
 
 ### What the shims do
 
-Installation checks all three script paths before writing. It updates scripts it wrote for this home, also when they name an earlier storage root, and preserves unrelated files and edited wrappers. If a conflict is reported, inspect the named path and choose another `--shim-dir` or move your script yourself.
+The shims are links to `macos-offload` in `~/.local/bin`. Installation replaces scripts from earlier versions and preserves unrelated files and edited wrappers. A full uninstall removes the links. If a conflict is reported, inspect the named path and choose another `--shim-dir` or move your script yourself.
 
 The shims decide first what a command needs, then run the real tool in place of themselves, so input, signals, live output and exit codes are the tool's own.
 
 - Commands that never touch the managed folders run exactly as typed and never look at the disk: `xcodebuild -version`, `-license`, `-runFirstLaunch`, `-downloadPlatform`, `-create-xcframework`, `xcrun --find`, `simctl help`, `simctl list runtimes`, and others. The optional runtime images require the SSD for runtime queries through the shims. Unrelated tools pass through `xcrun`, such as `xcrun clang` or `xcrun swift`.
 - Queries and exports such as `xcodebuild -list`, `-showBuildSettings` or `-exportArchive` use the disk when it is there. Without it they still run, after one warning line on stderr.
-- Builds and simulator commands that need a selected folder require the disk. When it is absent, the shim prints the reason and exits with code 69. A build that names its own `-derivedDataPath` on the Mac still runs, unless it uses a simulator. An archive also needs its own `-archivePath`.
+- Builds and simulator commands that need a selected folder require the disk. When it is absent, the shim prints the reason and exits with code 69. A build with its own `-derivedDataPath` on the Mac, or a DerivedData folder on the Mac in the settings of Xcode, still runs, unless it uses a simulator. An archive also needs its own `-archivePath`.
 - When the disk is connected but its storage cannot be made ready, the shim says so, points to `macos-offload mounts status`, and exits with the code of that error.
-- Your arguments are never replaced or dropped. For an `xcodebuild` command that loads a project and does not name its own `-clonedSourcePackagesDirPath`, the shim adds one on the disk. It sets `TMPDIR` to the disk, and `NSUnbufferedIO=YES` for `xcodebuild` unless you set that variable yourself.
+- Your arguments are never replaced or dropped. For an `xcodebuild` command that loads a project and does not name its own `-clonedSourcePackagesDirPath`, the shim adds one on the disk. It sets `TMPDIR` to the disk unless you chose a folder yourself, and `NSUnbufferedIO=YES` for `xcodebuild` unless you set that variable yourself.
 - After a full uninstall, shims you left in place run the real tools untouched while the disk is absent. An unfinished operation still blocks them until you run `mounts recover`.
 - `MACOS_OFFLOAD_SHIM_BYPASS=1` runs the real tool untouched. If the `macos-offload` binary is removed, the shims run the real tools with no checks, and `macos-offload doctor --require-shims` reports that as a failure.
 
@@ -318,15 +357,23 @@ An existing reserve keeps its size. For another size, release it and run `--rest
 
 The tool uses `diskutil image` when `create blank` supports `--fs`. On systems such as macOS 15 that lack this option, it uses `hdiutil` for image creation and attachment. Before formatting a new image, the tool checks its device against the attachment inventory. If cleanup cannot be confirmed after a failure, keep the reported image and inspect it in Disk Utility before retrying.
 
-### Compact detached images
+### Get space back on the SSD
 
-Keep the SSD connected. Quit tools using the image and make sure it is detached. An active agent can remount it. Preview the selected images first.
+Files that you delete inside an image do not always free space on the SSD. Quit the tools that use the image, then preview:
 
 ```sh
-macos-offload mounts compact --only device-support --root "$MACOS_OFFLOAD_ROOT" --dry-run
+macos-offload mounts compact --detach --only device-support --dry-run
 ```
 
-Omit `--dry-run` to reclaim unused bands with `hdiutil compact`. Without `--only`, the command checks every installed writable sparsebundle. It refuses to start if a selected image is attached, missing, linked or on a different volume. It never forces a detach. Compaction has no time limit, and a large image can take hours. Free space recovered varies, and a failure on a later image leaves earlier compactions in place.
+Omit `--dry-run` to detach the image, reclaim unused bands with `hdiutil compact` and mount it again. The command says how much was freed. Without `--only`, it takes every installed writable sparsebundle. Without `--detach`, it refuses to start if a selected image is attached. It never forces a detach, and it refuses a missing or linked image or one on a different volume. Compaction has no time limit, and a large image can take hours. Free space recovered varies, and a failure on a later image leaves earlier compactions in place.
+
+### The agent, updates and privacy
+
+- **After an update of `macos-offload`** the old agent keeps running. `mounts status` says so. Run `macos-offload mounts repair --load`.
+- **After a macOS update** you get a notification. Run `macos-offload doctor`. It writes, reads and deletes one small file in each mounted image.
+- **If the agent is turned off** in System Settings > General > Login Items & Extensions, `mounts status` says so. Turn it on there.
+- **If macOS blocks access to the SSD**, allow `macos-offload` in System Settings > Privacy & Security under Files & Folders or Full Disk Access. Then run `macos-offload mounts repair --load`.
+- **From `xcode-offload` or `xcode-storage`**, the names before 0.3.3: install and repair take over the saved SSD and remove the old agent of your user. For old system files they print the command to run.
 
 ### Encrypted volumes
 
@@ -409,8 +456,11 @@ macos-offload unmount devices
 macos-offload install-shims
 macos-offload mounts install|repair|status|verify|uninstall|restore|recover|eject|compact|flush|reserve
 macos-offload tools run|env|clean|adopt|import|export
+macos-offload components
 macos-offload xcodes install-profile|uninstall-profile|doctor|env|install|adopt|run|runtime-download|runtime-import
 macos-offload sim runtimes|devices|recreate|reset|verify|open
 ```
+
+Add `--help` to any command to see its options. It never runs the command.
 
 The docs site has the command reference, runbooks, and troubleshooting notes.

@@ -101,8 +101,8 @@ macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore</code></pre>
 
         <h2>Maintain storage</h2>
         <p>Unlock an encrypted SSD in Finder or Disk Utility. The agent waits for the configured volume UUID and never needs your password.</p>
-        <p>For a detached image, keep the SSD connected and preview compaction. Omit <code>--dry-run</code> to reclaim unused space. If the agent has remounted the image the command stops. It never detaches a busy image.</p>
-        <pre><code>macos-offload mounts compact --only device-support --dry-run</code></pre>
+        <p>Files that you delete inside an image do not always free space on the SSD. Preview compaction, then omit <code>--dry-run</code>. With <code>--detach</code> the command detaches an idle image, compacts it and mounts it again. It never detaches a busy image.</p>
+        <pre><code>macos-offload mounts compact --detach --only device-support --dry-run</code></pre>
         <p>New Homebrew, Go, pip, uv, SwiftPM and Bun caches request backup exclusion and use a <code>.noindex</code> suffix to discourage Spotlight indexing. Existing and adopted directories keep their settings. Check your backup plan for Archives, devices, models, VM disks and UserBackups. No volume-wide settings change.</p>
 
         <h2>Verify in a scratch root</h2>
@@ -158,14 +158,14 @@ macos-offload mounts uninstall --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --onl
         <p>Shut down simulators and close Xcode and Simulator. Keep the images mounted. Restore checks free space, copies the current image contents to the Mac and verifies them before detaching. It refuses to overwrite a local folder containing data. It leaves the image and all backups on the external disk. Files saved with <code>--backup-only</code> remain separate.</p>
         <pre><code>macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --only archives --dry-run
 macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --unload --dry-run</code></pre>
-        <p>Choose one preview and remove <code>--dry-run</code> to proceed. A full restore also removes the user installation.</p>
+        <p>Choose one preview and remove <code>--dry-run</code> to proceed. A full restore also removes the user installation. If files of an optional tool would stay on the SSD, the restore stops and says how to move them. Add <code>--leave-on-ssd</code> to leave them there.</p>
 
         <h2>Undo an interrupted operation</h2>
-        <p>If automatic rollback fails or an uninstall stops partway through, keep the journal in <code>~/Library/Application Support/macos-offload/mount-operation.json</code>. Close busy tools and reconnect the same volume. Preview the steps below, then repeat without <code>--dry-run</code>. Inspect any retained staging directories and images before retrying.</p>
+        <p>If automatic rollback fails or an uninstall stops partway through, keep the journal in <code>~/Library/Application Support/macos-offload/mount-operation.json</code>. Close busy tools and reconnect the same volume. An interrupted install can also be undone without it. Preview the steps below, then repeat without <code>--dry-run</code>. Inspect any retained staging directories and images before retrying.</p>
         <pre><code>macos-offload mounts recover --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>
 
         <h2>Eject the disk</h2>
-        <p>Save your work. Eject waits for managed simulators to shut down and sends SIGTERM to your tools running from anywhere on this volume. It flushes and detaches the images, then ejects the disk. Leave the disk connected on failure.</p>
+        <p>Save your work. Eject first names the programs that use the disk, with what to do about each. While there are any it stops nothing. Then it waits for managed simulators to shut down and sends SIGTERM to your tools running from anywhere on this volume. It flushes and detaches the images, then ejects the disk. Leave the disk connected on failure.</p>
         <p>To request sleep after eject, close Xcode and preview the command below. Remove <code>--dry-run</code> to proceed. Active sessions, builds, tests or device operations can block the request. Sleep is requested only after the external APFS volume and its backing devices have disappeared. If the operation stops, check the disk before retrying. Tools may already have stopped.</p>
         <pre><code>macos-offload eject --sleep --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>
         <pre><code>macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>

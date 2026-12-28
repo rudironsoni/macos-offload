@@ -42,7 +42,7 @@
           <p class="eyebrow">reference</p>
           <h1>Command reference</h1>
           <p class="lead">
-            Use <code>--dry-run</code> before a command changes mount state, launchd jobs, or files under Apple developer paths. Add <code>--verbose</code> when you need raw commands or the full mount-check list.
+            Add <code>--help</code> to any command to see its options without running it. Use <code>--dry-run</code> before a command changes mount state, launchd jobs, or files under Apple developer paths. Add <code>--verbose</code> when you need raw commands or the full mount-check list.
           </p>
         </div>
 
@@ -57,14 +57,15 @@
         <h2>Health checks</h2>
         <pre><code>macos-offload doctor [--root PATH] [--home PATH] [--require-shims] [--skip-simctl] [--strict] [--json]</code></pre>
         <p>
-          With a saved selection, <code>doctor</code> checks the installed stores, mounted images, APFS state and backing paths. A mount-only install does not require the auxiliary folders created by <code>init</code>. Use <code>--strict</code> for launchd checks or <code>--skip-simctl</code> to skip simulator queries.
+          With a saved selection, <code>doctor</code> checks the installed stores, mounted images, APFS state and backing paths. A mount-only install does not require the auxiliary folders created by <code>init</code>. Use <code>--strict</code> for launchd checks or <code>--skip-simctl</code> to skip simulator queries. When the SSD is not connected, <code>doctor</code> and <code>mounts status</code> print <code>OFFLINE</code> and exit with code 69. Both show the space that is held on the SSD instead of the Mac.
         </p>
 
         <h2>Setup</h2>
-        <pre><code>macos-offload setup [--root PATH] [--home PATH] [--add rustup,jetbrains,npm] [--clean-caches|--keep-caches] [--shell|--no-shell] [--no-load] [--yes] [--dry-run]</code></pre>
+        <pre><code>macos-offload setup [--root PATH] [--home PATH] [--add LIST] [--except LIST] [--clean-caches|--keep-caches] [--shell|--no-shell] [--no-load] [--yes] [--dry-run]</code></pre>
         <p>
           <code>setup</code> finds the SSD, shows the space each folder uses, asks what to move and does the whole install. Run it again at any time. With <code>--yes</code> it asks nothing, needs <code>--root</code> the first time and leaves out every option you do not name.
           On an older or smaller install, <code>--add</code> also accepts the default components that are not on the SSD yet.
+          <code>--except</code> keeps components on the Mac, and the tool remembers that until you name them again.
           Later commands find the SSD by themselves.
         </p>
 
@@ -90,12 +91,12 @@ macos-offload unmount devices [--root PATH] [--dry-run] [--verbose]</code></pre>
         <h2>Install shims</h2>
         <pre><code>macos-offload install-shims [--root PATH] [--shim-dir PATH] [--dry-run] [--verbose]</code></pre>
         <p>
-          Shims wrap <code>xcrun</code>, <code>simctl</code>, and <code>xcodebuild</code>. They are optional when APFS mount mode is active. Installation stops before writing if a script is unrelated or edited.
+          Shims wrap <code>xcrun</code>, <code>simctl</code>, and <code>xcodebuild</code>. They are optional when APFS mount mode is active. They are links to <code>macos-offload</code> and replace the scripts of earlier versions. Unrelated and edited files are kept.
           A shim decides first what the command needs. Commands that never touch the managed folders, such as <code>xcodebuild -version</code> or <code>simctl help</code>, run exactly as typed.
           So does every tool that is run through <code>xcrun</code>, such as <code>xcrun clang</code>.
           Queries and exports such as <code>xcodebuild -list</code> run without the external disk after one warning line. Builds and simulator commands are not started without the disk: the shim prints the reason and exits with code 69.
           When the disk is connected but its storage cannot be made ready, the shim points to <code>macos-offload mounts status</code> and exits with the code of that error.
-          The shim never replaces or drops your arguments. For an <code>xcodebuild</code> command that loads a project and does not name its own <code>-clonedSourcePackagesDirPath</code>, it adds one on the disk. It sets <code>TMPDIR</code> to the disk.
+          The shim never replaces or drops your arguments. For an <code>xcodebuild</code> command that loads a project and does not name its own <code>-clonedSourcePackagesDirPath</code>, it adds one on the disk. It sets <code>TMPDIR</code> to the disk unless you chose a folder yourself.
           If the <code>macos-offload</code> binary is removed, the shims run the real tools with no checks, and <code>doctor --require-shims</code> reports that as a failure.
           After a full uninstall, shims you left in place run the real tools while the disk is absent.
           Set <code>MACOS_OFFLOAD_SHIM_BYPASS=1</code> to run the real tool untouched.
@@ -114,11 +115,11 @@ macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all
 macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
 macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
 macos-offload mounts verify --scratch-root PATH [--mode user|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-sim-delete]
-macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
+macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--leave-on-ssd] [--unload] [--dry-run] [--verbose]
 macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
 macos-offload eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
 macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
-macos-offload mounts compact [--only LIST] [--root PATH] [--home PATH] [--dry-run]
+macos-offload mounts compact [--detach] [--only LIST] [--root PATH] [--home PATH] [--dry-run]
 macos-offload mounts flush [--root PATH] [--home PATH]
 macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
 macos-offload components [--home PATH] [--json]</code></pre>
@@ -134,7 +135,7 @@ macos-offload components [--home PATH] [--json]</code></pre>
           Use <code>mounts uninstall --unload</code> to remove the whole user install and its saved list.
         </p>
         <p>
-          <code>mounts compact</code> reclaims space in detached, writable sparsebundles. Use <code>--only</code> to select installed images and <code>--dry-run</code> to check them without making changes. No image is ejected. Compaction has no time limit.
+          <code>mounts compact</code> reclaims space in writable sparsebundles. With <code>--detach</code> it detaches idle images without force and mounts them again afterwards. Use <code>--only</code> to select installed images and <code>--dry-run</code> to check them without making changes. Compaction has no time limit.
           <code>mounts flush</code> writes pending data in every mounted image to the external disk now. The agent does the same every 5 seconds.
           <code>mounts reserve</code> shows the free space of the external disk. <code>--release</code> deletes the reserve file to get room back on a full disk, and <code>--restore</code> creates it again.
         </p>
@@ -144,9 +145,9 @@ macos-offload components [--home PATH] [--json]</code></pre>
 macos-offload tools env [--root PATH] [--home PATH]
 macos-offload tools clean [--root PATH] [--home PATH] [--dry-run]
 macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]</code></pre>
-        <p>Use <code>components</code> to list the IDs and macOS requirements. The JSON fields <code>minimumMacOS</code> and <code>supported</code> describe the OS version check. A default install makes launchers in <code>~/.local/bin</code> for brew, cargo, uv, uvx, go, pip, pip3, swift, bun, bunx and gradle, if the program is installed. Selecting <code>npm</code> adds npm and npx. This directory must precede the tools on PATH. With the disk absent, the default tools warn and use their normal folders. npm and npx stop. The launchers leave user configuration files alone.</p>
+        <p>Use <code>components</code> to list the IDs and macOS requirements. The JSON fields <code>minimumMacOS</code> and <code>supported</code> describe the OS version check. A default install makes launchers in <code>~/.local/bin</code> for brew, cargo, uv, uvx, go, pip, pip3, swift, bun, bunx and gradle, if the program is installed. Selecting <code>npm</code> adds npm and npx. This directory must precede the tools on PATH. With the disk absent, the default tools say <code>SSD offline</code> and use their normal folders. npm, npx, rustup, Cargo from rustup, Colima and pnpm stop with exit code 69. The launchers leave user configuration files alone.</p>
         <p><code>tools env</code> prints shell settings for programs that no launcher reaches, such as <code>./gradlew</code> and pip in a virtual environment. Add <code>eval "$(macos-offload tools env)"</code> to <code>~/.zshrc</code>.</p>
-        <p>For one command, or for the YOLO tools, use <code>tools run</code> to set storage for the child process. For example, <code>macos-offload tools run go -- go env GOCACHE</code> prints the chosen build cache. A missing store blocks the command. Use <code>adopt</code> for an existing directory under the root. Import and export verify copies and preserve originals. Export first if you need a local copy before uninstall.</p>
+        <p>Toolchains, SDKs, browsers and models are disk images at their usual folders and need no special command. For the package caches, npm, Docker and OrbStack you can use <code>tools run</code> to set storage for one command. For example, <code>macos-offload tools run go -- go env GOCACHE</code> prints the chosen build cache. A missing store blocks the command. Use <code>adopt</code> for an existing directory under the root. Import and export verify copies and preserve originals. Export first if you need a local copy before uninstall.</p>
         <p>Use each VM product to move its own disks. Stop virtual machines before adopting their directories or ejecting. A managed Docker Desktop or OrbStack launch checks the configured path and disk file. Direct GUI launches bypass these checks.</p>
 
         <h2>xcodes compatibility</h2>
