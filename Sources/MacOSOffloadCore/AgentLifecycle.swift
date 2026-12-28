@@ -278,10 +278,20 @@ final class AgentLifecycle {
                     try record()
                     let prep = EjectPreparation(runner: actions.runner, profiles: mounts.profileArguments(current))
                     let busy = try prep.busyComponents()
-                    for mount in active.detachOrder {
+                    let ordered = active.detachOrder
+                    // A fifth of the time belongs to the last flush.
+                    let start = ContinuousClock.now
+                    let closing = start + start.duration(to: deadline) * 4 / 5
+                    for (index, mount) in ordered.enumerated() {
                         try PowerWindow.check()
                         let prefix = mount.readOnlyRuntime ? "read-only" : "flushed"
                         do {
+                            let left = ContinuousClock.now.duration(to: closing)
+                            guard left > .zero else { throw CommandError("no time left to close it before sleep") }
+                            // Images in use must leave time for all that come after them.
+                            var actions = actions
+                            let share = left / (2 * (ordered.count - index)) / Duration.seconds(1)
+                            actions.ejectPatience = min(actions.ejectPatience, share)
                             if mount.isRuntime || mount.id == "xcode-apps" {
                                 guard !active.contains(where: { $0.isDeviceSet && ids.contains($0.id) }) else {
                                     throw CommandError("a dependent simulator store is still busy")

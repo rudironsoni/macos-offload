@@ -266,6 +266,51 @@ func aBusyImageStopsNoCommand(_ command: String) throws {
     #expect(syncer.synced.last == world.config.root)
 }
 
+/// Each close and each flush takes a moment here, as on a real disk.
+private struct SlowSyncer: VolumeSyncing {
+    let recorded = RecordingSyncer()
+    func sync(mountPoint: String) throws { usleep(100_000); try recorded.sync(mountPoint: mountPoint) }
+}
+
+/// Half of the remaining time for each busy image left nothing for the idle ones after them.
+@Test func severalBusyImagesLeaveTimeForTheOthersBeforeSleep() throws {
+    let world = try ComponentWorld { _, arguments in
+        if arguments.first == "eject" { usleep(300_000) }
+        return nil
+    }
+    world.ejectPatience = MountActions().ejectPatience
+    let ids = independent + ["device-support-watchos"]
+    _ = try world.install(ComponentRequest(only: ids))
+    let order = Components.mounts(ids: ids, config: world.config).detachOrder.map(\.id)
+    try #require(order.count == 7)
+    world.failEject = Set(order.prefix(4))
+    let syncer = SlowSyncer()
+    try AgentLifecycle(config: world.config, actions: world.actions, flusher: MountFlusher(state: world.state, syncer: syncer)).sleep()
+    #expect(Set(world.attached) == Set(order.prefix(4)))
+    #expect(world.snapshot()?.lastSleep?.summary == "partial, backing volume flushed")
+    #expect(syncer.recorded.synced.filter { $0 == world.config.root }.count == 2 && syncer.recorded.synced.last == world.config.root)
+}
+
+/// When even one try for each image takes too long, the last flush still has its time.
+@Test func theLastFlushBeforeSleepHasItsOwnTime() throws {
+    let world = try ComponentWorld { _, arguments in
+        if arguments.first == "eject" { usleep(600_000) }
+        return nil
+    }
+    world.ejectPatience = MountActions().ejectPatience
+    let ids = Components.all.map(\.id).filter { !["xcode-apps", "runtimes", "runtime-image"].contains($0) }
+    _ = try world.install(ComponentRequest(profile: .yolo, only: ids))
+    try #require(world.attached.count >= 12)
+    world.failEject = Set(world.attached)
+    let syncer = RecordingSyncer()
+    let agent = AgentLifecycle(config: world.config, actions: world.actions, flusher: MountFlusher(state: world.state, syncer: syncer))
+    try agent.sleep(deadline: .now + .seconds(6))
+    let sleep = try #require(world.snapshot()?.lastSleep)
+    #expect(sleep.summary == "partial, backing volume flushed")
+    #expect(sleep.components.values.contains { $0.contains("no time left") })
+    #expect(syncer.synced.last == world.config.root && syncer.synced.filter { $0 == world.config.root }.count == 2)
+}
+
 // MARK: - real images
 
 @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))

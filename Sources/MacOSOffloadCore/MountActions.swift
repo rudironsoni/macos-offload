@@ -1643,7 +1643,7 @@ public struct MountActions {
             return ["not mounted \(managedMount.mountPoint.shellQuoted)"] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
         }
         try PowerWindow.check()
-        if !dryRun { try release.release(managedMount, deadline: .now + .seconds(PowerWindow.patience(ejectPatience))) }
+        if !dryRun { try release.release(managedMount, deadline: .now + .seconds(ejectPatience)) }
         let plan = releaser.plan(attachment, device: attachment.wholeDisk ?? "", at: managedMount.mountPoint, force: false)
         return [plan] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
     }
