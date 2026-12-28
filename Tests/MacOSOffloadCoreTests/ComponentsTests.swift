@@ -469,10 +469,12 @@ final class ComponentWorld: @unchecked Sendable {
         set { patience.update { $0 = newValue } }
     }
     private let patience = LockedBox<TimeInterval>(0)
+    var diskSiblings: @Sendable (String, [MountEntry]) -> [MountEntry] = { _, _ in [] }
 
     var actions: MountActions {
         var actions = MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: StaticMountProbe(dead: []))
         actions.ejectPatience = ejectPatience
+        actions.diskSiblings = diskSiblings
         return actions
     }
 

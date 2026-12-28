@@ -16,6 +16,16 @@ import Testing
     #expect(!listener.isWatching)
 }
 
+@Test func theDiskBelowAVolumeIsFoundWithoutAskingMacOS() throws {
+    let device = try #require(EjectHooks().volume("/System/Volumes/Data")?.device)
+    let chain = DiskFamily.chain("/dev/" + device)
+    #expect(chain.first == device && chain.count > 2, "\(chain)")
+    let siblings = DiskFamily.siblings(of: device, in: try SystemMountState().mounts())
+    #expect(siblings.contains { $0.mountPoint == "/System/Volumes/VM" || $0.mountPoint == "/System/Volumes/Preboot" })
+    #expect(!siblings.contains { $0.mountPoint == "/System/Volumes/Data" })
+    #expect(DiskFamily.chain("disk98765s1").isEmpty)
+}
+
 /// Two disposable disks. The listener is asked about its own and not about the other, macOS gets the
 /// text of a refusal, and the agent can eject a disk itself.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run the real agent against a disposable disk: attach, unplug by force, reconnect elsewhere, and
-# recover from an image that cannot attach at first. Everything is in temporary folders.
+# recover from an image that cannot attach at first. Then eject it the way Finder does, with programs
+# and other listeners in the way. Everything is in temporary folders.
 #
 # By default the agent is a child of this script. With --load, launchd runs it, and the script also
 # checks restarts and Ctrl-C during a repair. That is for disposable CI machines only.
@@ -21,10 +22,12 @@ second="$work/SSD 1"
 root="$first/offload"
 home="$work/home"
 archives="$home/Library/Developer/Xcode/Archives"
+parts=archives,derived-data,previews,device-support,device-support-watchos,device-support-tvos,device-support-visionos,test-devices
 mkdir -p "$first" "$second" "$home" "$work/tmp"
 export HOME="$home" CFFIXED_USER_HOME="$home" TMPDIR="$work/tmp/"
 unset MACOS_OFFLOAD_ROOT
 agent=
+helper=
 step() { echo "==> $*"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 wait_for() { # seconds, description, command
@@ -37,10 +40,21 @@ wait_for() { # seconds, description, command
 mounted() { mount | grep -Fq " on $archives ("; }
 unmounted() { ! mounted; }
 readable() { [ "$(cat "$archives/marker" 2>/dev/null)" = kept ]; }
+count() { mount | grep -Fc " on $home/" || true; }
+all_mounted() { [ "$(count)" = 8 ] && readable; }
+connected() { mount | grep -Fq " on $first ("; }
+gone() { ! connected; }
 connect() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$1" "$disk"; }
 pull() { hdiutil detach -quiet -force "$1"; }
 agent_pid() { launchctl print "gui/$(id -u)/$label" 2>/dev/null | awk '$1 == "pid" { print $3; exit }'; }
 running() { [ -n "$(agent_pid)" ]; }
+start_agent() { # environment for the agent
+  env "$@" "$bin" mounts agent --root "$root" --home "$home" >>"$work/agent.log" 2>&1 &
+  agent=$!
+}
+# Prints what diskutil says when it fails.
+eject() { local start=$SECONDS; diskutil eject "$first" >"$work/eject" 2>&1 && return; sed 's/^/    /' "$work/eject"; echo "    after $((SECONDS - start)) s"; return 1; }
+stop_helper() { [ -z "$helper" ] || { kill -9 "$helper" 2>/dev/null || true; wait "$helper" 2>/dev/null || true; helper=; }; }
 stop_agent() {
   if [ $load = 1 ]; then launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
   elif [ -n "$agent" ]; then kill "$agent" 2>/dev/null || true; kill -CONT "$agent" 2>/dev/null || true; wait "$agent" 2>/dev/null || true; agent=; fi
@@ -62,12 +76,13 @@ cleanup() {
   result=$?
   trap - EXIT
   stop_agent
+  stop_helper
   [ $result = 0 ] || examine >&2 || true
-  mounted && hdiutil detach -quiet "$archives" || true
-  for folder in "$first" "$second" "$work/edit"; do
+  mount | sed -n "s|^/dev/[^ ]* on \($home/.*\) (.*|\1|p" | while read -r folder; do hdiutil detach -quiet "$folder" || true; done
+  for folder in "$first" "$second" "$work/edit" "$work/copy"; do
     if mount | grep -Fq " on $folder ("; then hdiutil detach -quiet "$folder" || result=1; fi
   done
-  if [ $result = 0 ]; then rm -f "$disk"; else
+  if [ $result = 0 ]; then rm -f "$disk" "$work/copy.sparseimage"; else
     echo "Kept $work" >&2
     [ $load = 0 ] || log show --last 3m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' >&2 || true
     cat "$home/Library/Application Support/macos-offload/mount-state.json" >&2 || true
@@ -80,7 +95,7 @@ trap cleanup EXIT
 hdiutil create -quiet -size 10g -type SPARSE -fs APFS -volname OffloadAgent "$disk"
 connect "$first"
 mkdir "$root"
-"$bin" mounts install --only archives --root "$root" --home "$home" >/dev/null
+"$bin" mounts install --only $parts --root "$root" --home "$home" >/dev/null
 echo kept >"$archives/marker"
 "$bin" mounts flush --root "$root" --home "$home" >/dev/null
 
@@ -107,11 +122,130 @@ PY
   done
 else
   step "the agent runs as a child process"
-  "$bin" mounts agent --root "$root" --home "$home" >"$work/agent.log" 2>&1 &
-  agent=$!
+  start_agent
   sleep 1
   kill -0 "$agent" || fail "agent ended"
 fi
+
+step "a plain eject 10 times with 8 components"
+refused=0
+for round in 1 2 3 4 5 6 7 8 9 10; do
+  echo "$round" >"$archives/round"
+  started=$SECONDS
+  # After a refusal the agent goes on and ejects the disk itself.
+  eject || { refused=$((refused + 1)); wait_for 70 "round $round: the disk was not ejected" gone; }
+  gone || fail "round $round: still connected"
+  [ "$(count)" = 0 ] || fail "round $round: images are still mounted"
+  echo "    round $round: $((SECONDS - started)) s"
+  [ "$round" != 10 ] || cp -c "$disk" "$work/copy.sparseimage" 2>/dev/null || cp "$disk" "$work/copy.sparseimage"
+  connect "$first"
+  wait_for 60 "round $round: not everything came back" all_mounted
+  [ "$(cat "$archives/round")" = "$round" ] || fail "round $round: the last write is lost"
+done
+echo "    diskutil was refused $refused times"
+
+step "the eject command works 10 times next to the agent"
+for round in 1 2 3 4 5 6 7 8 9 10; do
+  "$bin" eject --root "$root" --home "$home" >"$work/eject" 2>&1 || { cat "$work/eject"; fail "round $round: the eject command failed"; }
+  gone || fail "round $round: still connected"
+  connect "$first"
+  wait_for 60 "round $round: not everything came back" all_mounted
+done
+
+step "an ejected copy of the disk changes nothing"
+mkdir "$work/copy"
+before=$(mount | grep -F " on $home/" | sort)
+hdiutil attach -quiet -nobrowse -owners on -mountpoint "$work/copy" "$work/copy.sparseimage"
+sleep 3
+diskutil eject "$work/copy"
+sleep 2
+[ "$(mount | grep -F " on $home/" | sort)" = "$before" ] || fail "the copy changed the mounts"
+all_mounted || fail "the copy changed something"
+
+step "a program with a file open"
+sleep 300 <"$archives/marker" &
+helper=$!
+if eject; then fail "the disk was ejected under a program"; fi
+all_mounted || fail "something was closed"
+stop_helper
+eject || wait_for 70 "not ejected after the program left" gone
+connect "$first"
+wait_for 60 "not everything came back" all_mounted
+
+swiftc -o "$work/second-listener" scripts/second-listener.swift
+listen() {
+  : >"$work/listener"
+  "$work/second-listener" "$(mount | sed -n "s|^/dev/\([^ ]*\) on $first (.*|\1|p")" "$1" >"$work/listener" 2>&1 &
+  helper=$!
+  wait_for 10 "the second listener did not start" grep -q ready "$work/listener"
+}
+step "a second listener that refuses"
+listen refuse
+if eject; then fail "the second listener was not asked"; fi
+wait_for 40 "not everything came back" all_mounted
+connected || fail "the disk is gone"
+stop_helper
+
+step "a second listener that never answers"
+listen hang
+eject || wait_for 70 "not ejected next to a listener that hangs" gone
+[ "$(count)" = 0 ] || fail "images came back before the disk was gone"
+stop_helper
+connect "$first"
+wait_for 60 "not everything came back" all_mounted
+
+if [ $load = 0 ]; then
+  # Without the flush timer only the event itself can save the write.
+  stop_agent
+  start_agent MACOS_OFFLOAD_FLUSH_SECONDS=0
+  wait_for 30 "not everything is mounted" all_mounted
+  sleep 2
+  step "a forced unmount saves the last write"
+  device=$(mount | sed -n "s|^/dev/\([^ ]*\) on $first (.*|\1|p")
+  echo forced >"$archives/last"
+  diskutil unmount force "$first" || true
+  wait_for 30 "still mounted" gone
+  diskutil mount -mountPoint "$first" "$device" >/dev/null
+  wait_for 60 "not everything came back" all_mounted
+  [ "$(cat "$archives/last")" = forced ] || fail "the last write is lost"
+
+  step "SIGTERM saves the last write and detaches nothing"
+  echo term >"$archives/last"
+  kill -TERM "$agent"
+  code=0; wait "$agent" || code=$?; agent=
+  [ $code = 0 ] || fail "the agent ended with $code"
+  [ "$(count)" = 8 ] || fail "the agent detached images"
+  pull "$first"
+  connect "$first"
+  start_agent
+  wait_for 60 "not everything came back" all_mounted
+  [ "$(cat "$archives/last")" = term ] || fail "the last write is lost"
+fi
+
+# The images close within a few milliseconds of each other, so the two moments are before and after that.
+for moment in "before the images close" "after the images closed"; do
+  step "an agent that is killed during an eject, $moment"
+  [ $load = 0 ] || agent=$(agent_pid)
+  diskutil eject "$first" >"$work/eject" 2>&1 &
+  ejecting=$!
+  if [ "$moment" = "before the images close" ]; then sleep 0.1
+  else for _ in $(seq 1 500); do [ "$(count)" = 8 ] || break; done; fi
+  kill -STOP "$agent"
+  left=$(count)
+  kill -0 "$ejecting" 2>/dev/null || fail "the agent had already answered"
+  kill -9 "$agent"
+  echo "    killed with $left of 8 mounted, before it answered"
+  if [ "$moment" = "before the images close" ]; then [ "$left" = 8 ] || fail "the images were closed already"
+  else [ "$left" -lt 8 ] || fail "no image was closed"; fi
+  wait "$ejecting" || sed 's/^/    /' "$work/eject"
+  if [ $load = 0 ]; then wait "$agent" 2>/dev/null || true; start_agent; else agent=; fi
+  connected || connect "$first"
+  wait_for 60 "not everything came back" all_mounted
+  readable || fail "the data is gone"
+  eject || wait_for 70 "not ejected after the restart" gone
+  connect "$first"
+  wait_for 60 "not everything came back" all_mounted
+done
 
 step "unplug by force"
 pull "$first"

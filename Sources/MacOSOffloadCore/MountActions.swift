@@ -56,6 +56,8 @@ public struct MountActions {
     var environment = ProcessInfo.processInfo.environment
     /// Seconds to try again when macOS does not let go of an image or of the SSD.
     var ejectPatience: TimeInterval = 10
+    /// Other volumes on the disk of this device. Only tests set it.
+    var diskSiblings: @Sendable (String, [MountEntry]) -> [MountEntry] = { DiskFamily.siblings(of: $0, in: $1) }
     /// Called for each mount that was cut off by force because its disk is gone.
     var onForcedRelease: (@Sendable (DiskImageAttachment) -> Void)?
     /// Called before each long copy.
@@ -1357,6 +1359,9 @@ public struct MountActions {
               let relative = saved.volumeRelativePath ?? Self.relativePath(belowVolumes: saved.rootPath) else {
             return nil
         }
+        // A copy of the disk has the same UUID, and the lookup below can name it instead.
+        if fileManager.fileExists(atPath: saved.rootPath), let here = try? detectVolume(of: saved.rootPath), here.relativePath == relative,
+           here.uuid.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame { return saved.rootPath }
         guard let volume = try VolumeInfo.read(saved.volumeUUID, runner: runner),
               volume.VolumeUUID?.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame else {
             return nil

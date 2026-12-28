@@ -4,18 +4,22 @@ import Foundation
 /// Unmounts and ejects a whole disk without force, on a session and a queue of its own: the approval
 /// session cannot get an answer while it gives one.
 struct DiskEjector: Sendable {
-    var runner: any CommandRunning = SystemCommandRunner()
     var timeout: TimeInterval = 30
 
     /// Why macOS refused, or nil. `device` is the volume. Everything on its physical disk leaves.
     func eject(_ device: String) -> String? {
         guard !DiskApproval.isCurrentQueue else { return "a disk cannot be ejected on the approval queue" }
-        guard let family = DiskList.read(runner)?.family(of: device), family.physical.count == 1, let physical = family.physical.first,
+        let chain = DiskFamily.chain(device)
+        guard chain.count > 1, let physical = chain.last, let table = try? SystemMountState().mounts(),
               let session = DASessionCreate(kCFAllocatorDefault) else { return "macOS does not say which disk \(device) is on" }
         DASessionSetDispatchQueue(session, DispatchQueue(label: "io.github.rudironsoni.macos-offload.disk-eject"))
         defer { DASessionSetDispatchQueue(session, nil) }
         // A container is a whole disk of its own, and leaves with the physical one only when it is unmounted.
-        let mounted = family.disks.filter { disk in disk.volumes.contains { $0.MountPoint != nil } }.map(\.DeviceIdentifier)
+        let own = table.first { DiskFamily.name($0.device) == device }.map { [$0] } ?? []
+        let mounted = Set((own + DiskFamily.siblings(of: device, in: table)).compactMap { entry -> String? in
+            let digits = DiskFamily.name(entry.device).dropFirst("disk".count).prefix(while: \.isNumber)
+            return digits.isEmpty ? nil : "disk" + digits
+        }).sorted()
         for whole in mounted {
             if let refusal = ask(session, whole, { disk, context in
                 DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionWhole), diskAnswer, context)

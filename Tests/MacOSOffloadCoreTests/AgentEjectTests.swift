@@ -32,7 +32,7 @@ private final class Desk: @unchecked Sendable {
         world.onAttach = { attachments.update { $0 += 1 } }
     }
 
-    static let limits = EjectLimits(answer: 3, lock: 0.5, look: 5, finish: 20, hold: 30, stop: 10)
+    static let limits = EjectLimits(answer: 3, lock: 0.5, look: 5, settle: 0, finish: 20, hold: 30, stop: 10)
 
     /// Images that were attached since the start.
     let attachments: LockedBox<Int>
@@ -75,6 +75,15 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         desk.context.send(.pathLost(device: "disk987s1"))
         try MountLifecycleFiles.withLock(config: desk.world.config, fileManager: .default, timeoutSeconds: 10) {}
         #expect(desk.ejects.value.isEmpty, "the agent ejects nothing that macOS ejects")
+    }
+
+    @Test func macOSGetsAMomentAfterTheLastImageLeft() throws {
+        var limits = Desk.limits
+        limits.settle = 0.6
+        let desk = try Desk(limits: limits)
+        let answer = desk.ask()
+        #expect(answer.text == nil && answer.seconds >= 0.6)
+        #expect(EjectLimits().settle == 0.5)
     }
 
     @Test func outOfTimeGoesOnClosingAndEjectsItselfOnce() throws {

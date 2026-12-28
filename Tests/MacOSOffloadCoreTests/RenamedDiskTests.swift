@@ -76,6 +76,40 @@ private struct RenamedWorld {
     #expect(try world.state.attachments().isEmpty)
 }
 
+/// A byte copy has the same UUID, and a lookup by UUID can name either of the two.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func aCopyOfTheDiskIsNeverTakenForTheDisk() throws {
+    let runner = SystemCommandRunner()
+    let work = try engineTemporaryDirectory()
+    let places = ["disk", "copy"].map { work + "/" + $0 }
+    @discardableResult func hdiutil(_ arguments: String...) throws -> Bool {
+        try runner.run("/usr/bin/hdiutil", arguments: arguments, environment: [:]).succeeded
+    }
+    func attach(_ place: String) throws { try #require(try hdiutil("attach", "-quiet", "-nobrowse", "-mountpoint", place, place + ".sparseimage")) }
+    func detach() { for place in places where (try? SystemMountState().mounts().entry(at: place)) != nil { _ = try? hdiutil("detach", "-quiet", place) } }
+    defer {
+        detach()
+        for place in places { try? FileManager.default.removeItem(atPath: place + ".sparseimage") }
+    }
+    for place in places { try FileManager.default.createDirectory(atPath: place, withIntermediateDirectories: true) }
+    try #require(try hdiutil("create", "-quiet", "-size", "200m", "-type", "SPARSE", "-fs", "APFS", "-volname", "Same", places[0] + ".sparseimage"))
+    try attach(places[0])
+    let config = StorageConfig(root: places[0] + "/offload", home: try engineTemporaryDirectory())
+    try FileManager.default.createDirectory(atPath: config.root, withIntermediateDirectories: true)
+    let uuid = try #require(try VolumeInfo.read(places[0], runner: runner)?.VolumeUUID)
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: config.root, volumeUUID: uuid, volumeRelativePath: "offload",
+        components: ["archives"]), config: config, fileManager: .default)
+    detach()
+    try FileManager.default.copyItem(atPath: places[0] + ".sparseimage", toPath: places[1] + ".sparseimage")
+    for order in [places, places.reversed()] {
+        for place in order { try attach(place) }
+        #expect(try VolumeInfo.read(places[1], runner: runner)?.VolumeUUID == uuid)
+        #expect(MountActions().effectiveConfig(config).root == config.root, "attached first: \(order[0])")
+        #expect(try MountActions().resolvedConfig(config).root == config.root, "attached first: \(order[0])")
+        detach()
+    }
+}
+
 @Test func theOldPlaceIsForgottenWhenNoImageUsesIt() throws {
     let world = try RenamedWorld()
     try world.rename()

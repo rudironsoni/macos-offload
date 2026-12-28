@@ -28,20 +28,6 @@ func ejectWorld(_ seen: LockedBox<Seen>, components: [String] = ["archives"]) th
             let data = try? PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             return ProcessResult(exitCode: 0, stdout: String(decoding: data ?? Data(), as: UTF8.self), stderr: "")
         }
-        if args == ["list", "-plist"], !seen.value.siblings.isEmpty {
-            let volumes = [["DeviceIdentifier": "disk987s1", "MountPoint": root.value]]
-            let others = seen.value.siblings.enumerated().map { ["DeviceIdentifier": "disk988s\($0.offset + 1)", "MountPoint": $0.element] }
-            let disks: [[String: Any]] = [
-                ["DeviceIdentifier": "disk986", "Partitions": [["DeviceIdentifier": "disk986s2"], ["DeviceIdentifier": "disk986s3"]]],
-                ["DeviceIdentifier": "disk987", "APFSPhysicalStores": [["DeviceIdentifier": "disk986s2"]], "APFSVolumes": volumes],
-                ["DeviceIdentifier": "disk988", "APFSPhysicalStores": [["DeviceIdentifier": "disk986s3"]], "APFSVolumes": others],
-                ["DeviceIdentifier": "disk3", "APFSPhysicalStores": [["DeviceIdentifier": "disk0s2"]],
-                 "APFSVolumes": [["DeviceIdentifier": "disk3s1", "MountPoint": "/internal"]]]
-            ]
-            let list: [String: Any] = ["AllDisks": ["disk986", "disk987", "disk988", "disk3"], "AllDisksAndPartitions": disks]
-            let data = try? PropertyListSerialization.data(fromPropertyList: list, format: .xml, options: 0)
-            return ProcessResult(exitCode: 0, stdout: String(decoding: data ?? Data(), as: UTF8.self), stderr: "")
-        }
         if exe == "/bin/ps", let pid = args.last.flatMap({ Int($0) }) {
             return ProcessResult(exitCode: 0, stdout: seen.value.arguments[pid] ?? "", stderr: "")
         }
@@ -72,6 +58,9 @@ func ejectWorld(_ seen: LockedBox<Seen>, components: [String] = ["archives"]) th
         return nil
     }
     root.update { $0 = world.config.root }
+    world.diskSiblings = { _, _ in
+        seen.value.siblings.map { MountEntry(device: "/dev/disk988s1", mountPoint: $0, fileSystem: "apfs", ownersIgnored: false) }
+    }
     _ = try world.install(ComponentRequest(profile: .yolo, only: components))
     return world
 }
@@ -193,7 +182,7 @@ func aFailedLookupOfOpenFilesNeverBlocksAnEject(_ code: Int32) throws {
     #expect(error.message.contains("eject it: tool.dmg at /Volumes/Tool"))
     #expect(!error.message.contains("/Volumes/Other"))
     #expect(world.changes.isEmpty)
-    #expect(world.runner.commands.contains { $0.contains("lsof") && $0.contains(other) && !$0.contains("/internal") })
+    #expect(world.runner.commands.contains { $0.contains("lsof") && $0.contains(other) })
     #expect(world.attached == ["archives"])
 }
 

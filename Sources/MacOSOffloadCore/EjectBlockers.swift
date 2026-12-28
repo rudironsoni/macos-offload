@@ -1,46 +1,34 @@
 import Darwin
 import Foundation
+import IOKit
 
-/// `diskutil list -plist`: which volumes leave together when one physical disk is ejected.
-struct DiskList: Decodable {
-    struct Volume: Decodable {
-        let DeviceIdentifier: String
-        let MountPoint: String?
-    }
-    struct Store: Decodable { let DeviceIdentifier: String }
-    struct Disk: Decodable {
-        let DeviceIdentifier: String
-        let Partitions: [Volume]?
-        let APFSVolumes: [Volume]?
-        let APFSPhysicalStores: [Store]?
-
-        var volumes: [Volume] { (Partitions ?? []) + (APFSVolumes ?? []) }
-        /// The disks that hold its data. A container has its stores on another disk.
-        var physical: Set<String> {
-            guard let stores = APFSPhysicalStores, !stores.isEmpty else { return [DeviceIdentifier] }
-            return Set(stores.map { DiskList.whole($0.DeviceIdentifier) })
-        }
-    }
-
-    let AllDisksAndPartitions: [Disk]
-
+/// Which volumes leave together when one physical disk is ejected. From the I/O Registry:
+/// `diskutil list` waits as long as macOS waits for our answer to an eject.
+enum DiskFamily {
     /// "disk7s1" for "/dev/disk7s1".
     static func name(_ device: String) -> String { device.hasPrefix("/dev/") ? String(device.dropFirst(5)) : device }
 
-    static func whole(_ device: String) -> String { "disk" + name(device).dropFirst(4).prefix(while: \.isNumber) }
-
-    /// The physical disks below this volume, and everything on them.
-    func family(of device: String) -> (physical: Set<String>, disks: [Disk]) {
-        let name = Self.name(device)
-        let own = AllDisksAndPartitions.first { disk in disk.volumes.contains { $0.DeviceIdentifier == name } }
-        let physical: Set<String> = own?.physical ?? []
-        return (physical, AllDisksAndPartitions.filter { !$0.physical.isDisjoint(with: physical) })
+    /// The disk itself and every disk below it: "disk7s1", "disk7", "disk6s2", "disk6".
+    static func chain(_ device: String) -> [String] {
+        let start = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, name(device)))
+        guard start != 0 else { return [] }
+        var names: [String] = []
+        var current: io_registry_entry_t = start
+        while current != 0 {
+            let value = IORegistryEntryCreateCFProperty(current, "BSD Name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+            if let own = value as? String { names.append(own) }
+            var parent: io_registry_entry_t = 0
+            let result = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
+            IOObjectRelease(current)
+            current = result == KERN_SUCCESS ? parent : 0
+        }
+        return names
     }
 
-    static func read(_ runner: any CommandRunning) -> DiskList? {
-        guard let result = try? runner.run("/usr/sbin/diskutil", arguments: ["list", "-plist"], environment: [:], timeoutSeconds: 10),
-              result.succeeded else { return nil }
-        return try? PropertyListDecoder().decode(DiskList.self, from: Data(result.stdout.utf8))
+    /// The other volumes on the same physical disk.
+    static func siblings(of device: String, in mounts: [MountEntry]) -> [MountEntry] {
+        guard let physical = chain(device).last else { return [] }
+        return mounts.filter { $0.device.hasPrefix("/dev/disk") && name($0.device) != name(device) && chain($0.device).last == physical }
     }
 }
 
@@ -73,9 +61,7 @@ extension MountActions {
     /// is stopped, so simulators and builds count too, and no answer in time is an error.
     func blockers(_ scope: EjectScope, stopped: [String]?, prep: EjectPreparation) throws -> String {
         let table = try state.mounts()
-        let family = DiskList.read(runner)?.family(of: scope.device).disks ?? []
-        let siblings = family.flatMap(\.volumes).compactMap(\.MountPoint).filter { $0.hasPrefix("/") && !PathMatching.same($0, scope.volume) }
-        let volumes = [scope.volume] + siblings
+        let volumes = [scope.volume] + diskSiblings(scope.device, table).map(\.mountPoint)
         // lsof knows a volume only by the exact name in the mount table.
         let places = volumes + scope.mounts.compactMap { table.entry(at: $0.mountPoint)?.mountPoint }
         var lines: [String] = []

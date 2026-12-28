@@ -6,6 +6,9 @@ struct EjectLimits: Sendable {
     var answer: TimeInterval = 7.5
     var lock: TimeInterval = 2
     var look: TimeInterval = 5
+    /// Parts of macOS look at the SSD right after its images left. Measured with 8 images: 8 of 30
+    /// ejects failed when we answered at once, and none of 30 after this pause.
+    var settle: TimeInterval = 0.5
     var finish: TimeInterval = 60
     /// From the request. macOS can still wait for another program.
     var hold: TimeInterval = 15
@@ -25,7 +28,7 @@ struct EjectHooks: Sendable {
             let on = raw + MemoryLayout<statfs>.offset(of: \.f_mntonname)!
             return (String(cString: from.assumingMemoryBound(to: CChar.self)), String(cString: on.assumingMemoryBound(to: CChar.self)))
         }
-        return (DiskList.name(names.0), names.1)
+        return (DiskFamily.name(names.0), names.1)
     }
     /// Unmounts and ejects the whole disk without force. Returns why macOS refused, or nil.
     var eject: @Sendable (String) -> String? = { DiskEjector().eject($0) }
@@ -85,7 +88,7 @@ extension MountAgentContext {
     /// program or a lock runs on another thread, and this one waits with a limit.
     func mayUnmount(device: String) -> String? {
         let answer = EjectAnswer()
-        guard let job = job(for: DiskList.name(device), answer: answer) else { return nil }
+        guard let job = job(for: DiskFamily.name(device), answer: answer) else { return nil }
         let first: [AgentState.Action] = eventLock.withLock {
             ejectAnswer = answer
             // A second request during `finishing` waits for the same work.
@@ -191,9 +194,12 @@ extension MountAgentContext {
                 usleep(20_000)
             }
             try writeWaiting(job)
+            pause()
             send(.closed)
         }
     }
+
+    private func pause() { Thread.sleep(forTimeInterval: limits.settle) }
 
     /// Without an error, so that the loss of the SSD is no surprise.
     private func writeWaiting(_ job: EjectJob) throws {
@@ -301,7 +307,7 @@ extension MountAgentContext {
             let refusal: String?
             do {
                 let target = try actions.ejectTarget(job.config, saved: job.saved)
-                guard DiskList.name(target.DeviceNode) == job.device else { throw CommandError("the disk changed", exitCode: 75) }
+                guard DiskFamily.name(target.DeviceNode) == job.device else { throw CommandError("the disk changed", exitCode: 75) }
                 refusal = hooks.eject(job.device)
             } catch { refusal = actions.describe(error) }
             guard let refusal else {
