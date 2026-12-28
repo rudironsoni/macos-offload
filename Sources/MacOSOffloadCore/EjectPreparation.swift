@@ -321,7 +321,7 @@ extension MountActions {
         }
     }
 
-    /// macOS keeps a disk open for a moment after the images are gone. See `ejectWhenIdle` for images.
+    /// macOS keeps a disk open for a moment after the images are gone.
     private func ejectWhenIdle(_ volume: ExternalVolume, uuid: String, prep: EjectPreparation) throws {
         let deadline = Date() + ejectPatience
         while true {

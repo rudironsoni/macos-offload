@@ -44,6 +44,7 @@ public struct MountActions {
     let state: MountStateReading
     private let images: DiskImageTool
     private let releaser: ImageReleasing
+    let release: ManagedRelease
     let reserve: SpaceReserve
     let probe: MountProbing
     /// The used bytes of the volume at a mount point. Nil when none is mounted there.
@@ -70,7 +71,9 @@ public struct MountActions {
         self.state = state
         let images = DiskImageTool(runner: runner)
         self.images = images
-        self.releaser = ImageReleaseFactory.matching(runner, state: state, images: images)
+        let releaser = ImageReleaseFactory.matching(runner, state: state, images: images)
+        self.releaser = releaser
+        self.release = ManagedRelease(state: state, releaser: releaser)
         self.reserve = reserve
     }
 
@@ -1608,58 +1611,18 @@ public struct MountActions {
                 }
             }
         }
-        return [releaser.plan(attachment, device: device, force: force)]
+        return [releaser.plan(attachment, device: device, at: nil, force: force)]
     }
 
     func unmount(managedMount: ManagedMount, dryRun: Bool, unlock: Bool = true) throws -> [String] {
         try rejectSymlink(managedMount.mountPoint)
-        let mounts = try state.mounts()
-        guard mounts.entry(at: managedMount.mountPoint) != nil else {
-            guard try state.attachments().attachments(of: managedMount.imagePath).isEmpty else {
-                throw CommandError("image still attached outside the managed mount. Check Disk Utility: \(managedMount.imagePath)", exitCode: 75)
-            }
+        guard let attachment = try release.attachment(of: managedMount) else {
             return ["not mounted \(managedMount.mountPoint.shellQuoted)"] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
         }
-
-        guard try state.attachments().contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) else {
-            throw CommandError("refusing to detach mountpoint from a different backend: \(managedMount.mountPoint)", exitCode: 78)
-        }
-
         try PowerWindow.check()
-        let command = images.ejectCommand(target: managedMount.mountPoint, force: false)
-        if !dryRun {
-            try ejectWhenIdle(managedMount, command)
-            guard try state.mounts().entry(at: managedMount.mountPoint) == nil else {
-                throw CommandError("still mounted after eject: \(managedMount.mountPoint)", exitCode: 78)
-            }
-            guard try state.attachments().attachments(of: managedMount.imagePath).isEmpty else {
-                throw CommandError("image still attached after eject: \(managedMount.imagePath)", exitCode: 75)
-            }
-        }
-        return [command.map(\.shellQuoted).joined(separator: " ")] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
-    }
-
-    /// macOS itself opens a volume for a moment, for example to index it. One refusal must not
-    /// undo a whole restore. Its messages differ, so only the image that is still there counts.
-    /// Never forced: a program that keeps a file open still stops this.
-    private func ejectWhenIdle(_ managedMount: ManagedMount, _ command: [String]) throws {
-        let deadline = Date() + ejectPatience
-        var step: () throws -> Void = { try runOrThrow(command) }
-        while true {
-            do { return try step() } catch {
-                guard Date() < deadline else { throw CommandError(describe(error), exitCode: 75) }
-            }
-            usleep(500_000)
-            try PowerWindow.check()
-            // The mount can change hands meanwhile. Look again before every try.
-            let attached = try state.attachments().attachments(of: managedMount.imagePath)
-            if try state.mounts().entry(at: managedMount.mountPoint) == nil {
-                // Unmounted, but the image itself was still busy.
-                step = { for attachment in attached { _ = try eject(attachment, force: false, dryRun: false) } }
-            } else if !attached.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) {
-                throw CommandError("refusing to detach mountpoint from a different backend: \(managedMount.mountPoint)", exitCode: 78)
-            }
-        }
+        if !dryRun { try release.release(managedMount, deadline: .now + .seconds(PowerWindow.patience(ejectPatience))) }
+        let plan = releaser.plan(attachment, device: attachment.wholeDisk ?? "", at: managedMount.mountPoint, force: false)
+        return [plan] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
     }
 
     /// On a folder that did not exist before the install. The mounted image hides it.

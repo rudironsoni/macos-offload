@@ -448,7 +448,8 @@ final class ComponentWorld: @unchecked Sendable {
                 attachHook.value()
                 return nil
             }
-            if arguments.first == "eject", let target = arguments.last, let mount = all.first(where: { $0.mountPoint == target }) {
+            if arguments.first == "eject", let target = arguments.last,
+               let mount = all.first(where: { $0.mountPoint == target }) ?? state.mount(on: target) {
                 if box.value.failEject.contains(mount.id) {
                     return ProcessResult(exitCode: 1, stdout: "", stderr: "\(mount.id) is busy")
                 }
@@ -512,6 +513,11 @@ final class LiveState: MountStateReading, @unchecked Sendable {
 
     func detach(_ mount: ManagedMount) {
         lock.withLock { mounted.removeAll { $0.id == mount.id } }
+    }
+
+    /// The one whose image has this whole disk.
+    func mount(on device: String) -> ManagedMount? {
+        lock.withLock { mounted.indices.first { device == "/dev/disk\(20 + $0)" }.map { mounted[$0] } }
     }
 
     func isMounted(at path: String) -> Bool {

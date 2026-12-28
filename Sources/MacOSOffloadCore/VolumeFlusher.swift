@@ -31,16 +31,38 @@ public struct FlushOutcome: Equatable, Sendable {
     public let error: String?
 }
 
+/// A flush has the volume open and cannot be stopped, not even by its caller. macOS refuses to
+/// eject a disk that this process has open.
+final class FlushesInProgress: @unchecked Sendable {
+    static let shared = FlushesInProgress()
+    private let lock = NSLock()
+    private var running = 0
+
+    var count: Int { lock.withLock { running } }
+
+    func during<T>(_ flush: () throws -> T) rethrows -> T {
+        lock.withLock { running += 1 }
+        defer { lock.withLock { running -= 1 } }
+        return try flush()
+    }
+}
+
 /// Writes inside a mounted sparsebundle stay in memory for a while. If the disk is pulled in
 /// that window they are lost, even after fsync. One full sync makes everything before it safe,
 /// so the agent flushes every mounted image every few seconds.
 public struct MountFlusher: Sendable {
     private let state: MountStateReading
     private let syncer: VolumeSyncing
+    let inProgress: FlushesInProgress
 
     public init(state: MountStateReading = SystemMountState(), syncer: VolumeSyncing = SystemVolumeSyncer()) {
+        self.init(state: state, syncer: syncer, inProgress: .shared)
+    }
+
+    init(state: MountStateReading, syncer: VolumeSyncing, inProgress: FlushesInProgress) {
         self.state = state
         self.syncer = syncer
+        self.inProgress = inProgress
     }
 
     /// Flushes each managed mount that is really mounted from its image, then the external
@@ -69,7 +91,7 @@ public struct MountFlusher: Sendable {
 
     func sync(_ path: String) -> FlushOutcome {
         do {
-            try syncer.sync(mountPoint: path)
+            try inProgress.during { try syncer.sync(mountPoint: path) }
             return FlushOutcome(path: path, error: nil)
         } catch {
             return FlushOutcome(path: path, error: (error as? CommandError)?.message ?? error.localizedDescription)

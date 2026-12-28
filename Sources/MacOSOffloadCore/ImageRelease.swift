@@ -1,10 +1,24 @@
 import Darwin
 import Foundation
 
-/// Releases an attached image that nobody should use any more.
-protocol ImageReleasing {
-    func plan(_ attachment: DiskImageAttachment, device: String, force: Bool) -> String
-    func release(_ attachment: DiskImageAttachment, device: String, force: Bool) throws
+/// Releases an attached image that nobody should use any more. `mountPoint` is the managed folder
+/// that shows it, or nil for a leftover.
+protocol ImageReleasing: Sendable {
+    func plan(_ attachment: DiskImageAttachment, device: String, at mountPoint: String?, force: Bool) -> String
+    /// One try. Nil when macOS let go of the image, else why it did not.
+    func attempt(_ attachment: DiskImageAttachment, device: String, at mountPoint: String?, force: Bool) throws -> String?
+}
+
+extension ImageReleasing {
+    /// macOS itself opens a volume for a moment, for example to index it. Its reasons differ, so any
+    /// refusal is tried again until the time is up.
+    func release(_ attachment: DiskImageAttachment, device: String, force: Bool, patience: TimeInterval = 5) throws {
+        let deadline = ContinuousClock.now + .seconds(patience)
+        while let refusal = try attempt(attachment, device: device, at: nil, force: force) {
+            guard ContinuousClock.now < deadline else { throw CommandError(refusal, exitCode: 75) }
+            usleep(200_000)
+        }
+    }
 }
 
 /// macOS gives a freed disk number to the next disk that is connected. An SSD that comes back
@@ -14,31 +28,27 @@ protocol ImageReleasing {
 struct HeldImageRelease: ImageReleasing {
     private static let eject: UInt = 0x2000_6415 // DKIOCEJECT, a macro that Swift cannot import
 
-    let runner: CommandRunning
     let state: MountStateReading
-    var timeout: TimeInterval = 5
+    /// Not through Disk Arbitration: a slow program that listens there would delay every image.
+    var unmountVolume: @Sendable (String, Int32) -> Int32 = { unmount($0, $1) }
 
-    func plan(_ attachment: DiskImageAttachment, device: String, force: Bool) -> String {
-        "release attached image \(attachment.imagePath.shellQuoted)"
+    /// The error number, or 0.
+    static func unmount(_ mountPoint: String, _ flags: Int32) -> Int32 {
+        Darwin.unmount(mountPoint, flags) == 0 ? 0 : errno
     }
 
-    func release(_ attachment: DiskImageAttachment, device: String, force: Bool) throws {
-        // macOS may be taking a dead image down at the same time and then waits for our handle.
-        // So a busy image is let go and checked again from the start.
-        let deadline = Date() + timeout
-        while let refusal = try attempt(attachment, device: device, force: force) {
-            guard Date() < deadline else { throw CommandError("cannot eject \(device): \(refusal)", exitCode: 75) }
-            usleep(200_000)
-        }
+    func plan(_ attachment: DiskImageAttachment, device: String, at mountPoint: String?, force: Bool) -> String {
+        mountPoint.map { "release image at \($0.shellQuoted)" } ?? "release attached image \(attachment.imagePath.shellQuoted)"
     }
 
-    /// Nil when the image is released, else why macOS did not let go of it.
-    private func attempt(_ attachment: DiskImageAttachment, device: String, force: Bool) throws -> String? {
-        let busy = "it is busy"
+    /// macOS may be taking a dead image down at the same time and then waits for our handle.
+    /// So a busy image is let go here, and the next try checks everything again.
+    func attempt(_ attachment: DiskImageAttachment, device: String, at _: String?, force: Bool) throws -> String? {
         try PowerWindow.check()
-        guard let image = try hold(device) else {
+        guard let image = hold(device) else {
+            let reason = "cannot open \(device): \(String(cString: strerror(errno)))"
             let isAttached = try state.attachments().attachments(of: attachment.imagePath).contains { $0.devices.contains(device) }
-            return isAttached ? busy : nil
+            return isAttached ? reason : nil
         }
         defer { close(image) }
         guard let current = try state.attachments().attachments(of: attachment.imagePath)
@@ -49,15 +59,13 @@ struct HeldImageRelease: ImageReleasing {
         var others: [Int32] = []
         defer { others.forEach { close($0) } }
         for other in current.devices where other != device && DiskImageAttachment.isWholeDisk(other) {
-            guard let held = try hold(other) else { return busy }
+            guard let held = hold(other) else { return "cannot open \(other): \(String(cString: strerror(errno)))" }
             others.append(held)
         }
         for mountPoint in current.mountPoints {
-            let result = try runner.run("/usr/sbin/diskutil", arguments: ["unmount"] + (force ? ["force"] : []) + [mountPoint],
-                                        environment: [:], timeoutSeconds: 60)
-            guard try result.succeeded || state.mounts().entry(at: mountPoint) == nil else {
-                let text = result.stderr.isEmpty ? result.stdout : result.stderr
-                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let code = unmountVolume(mountPoint, force ? MNT_FORCE : 0)
+            guard try code == 0 || state.mounts().entry(at: mountPoint) == nil else {
+                return "cannot unmount \(mountPoint): \(String(cString: strerror(code)))"
             }
         }
         others.forEach { close($0) }
@@ -66,23 +74,13 @@ struct HeldImageRelease: ImageReleasing {
         try PowerWindow.check()
         guard ioctl(image, Self.eject) != 0 else { return nil }
         let code = errno
-        if code == EBUSY { return busy }
-        guard code == ENXIO || code == ENODEV else {
-            throw CommandError("cannot eject \(device): \(String(cString: strerror(code)))", exitCode: 75)
-        }
-        return nil
+        return code == ENXIO || code == ENODEV ? nil : "cannot eject \(device): \(String(cString: strerror(code)))"
     }
 
-    /// Nil when the device is going away or busy.
-    private func hold(_ device: String) throws -> Int32? {
-        let raw = device.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
-        let descriptor = open(raw, O_RDONLY | O_CLOEXEC)
-        if descriptor >= 0 { return descriptor }
-        let code = errno
-        guard [ENOENT, ENXIO, ENODEV, EBUSY].contains(code) else {
-            throw CommandError("cannot open \(device): \(String(cString: strerror(code)))", exitCode: 75)
-        }
-        return nil
+    /// Nil, with errno, when the device is going away or busy.
+    private func hold(_ device: String) -> Int32? {
+        let descriptor = open(device.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk"), O_RDONLY | O_CLOEXEC)
+        return descriptor < 0 ? nil : descriptor
     }
 }
 
@@ -91,23 +89,23 @@ struct CommandImageRelease: ImageReleasing {
     let runner: CommandRunning
     let images: DiskImageTool
 
-    func plan(_ attachment: DiskImageAttachment, device: String, force: Bool) -> String {
-        images.ejectCommand(target: device, force: force).map(\.shellQuoted).joined(separator: " ")
+    func plan(_: DiskImageAttachment, device: String, at mountPoint: String?, force: Bool) -> String {
+        images.ejectCommand(target: mountPoint ?? device, force: force).map(\.shellQuoted).joined(separator: " ")
     }
 
-    func release(_ attachment: DiskImageAttachment, device: String, force: Bool) throws {
-        let command = images.ejectCommand(target: device, force: force)
+    func attempt(_: DiskImageAttachment, device: String, at mountPoint: String?, force: Bool) throws -> String? {
+        let command = images.ejectCommand(target: mountPoint ?? device, force: force)
         let result = try runner.run(command[0], arguments: Array(command.dropFirst()), environment: [:], timeoutSeconds: 300)
-        guard result.succeeded else {
-            throw CommandError("command failed: \(command.joined(separator: " "))\n\(result.stderr)", exitCode: 70)
-        }
+        guard !result.succeeded else { return nil }
+        let detail = (result.stderr + "\n" + result.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+        return detail.isEmpty ? "command failed: \(command.joined(separator: " "))" : detail
     }
 }
 
 enum ImageReleaseFactory {
     static func matching(_ runner: CommandRunning, state: MountStateReading, images: DiskImageTool) -> ImageReleasing {
         runner is SystemCommandRunner
-            ? HeldImageRelease(runner: runner, state: state)
+            ? HeldImageRelease(state: state)
             : CommandImageRelease(runner: runner, images: images)
     }
 }

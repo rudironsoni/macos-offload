@@ -32,7 +32,7 @@ public enum ActionLogFormatter {
         if action.hasPrefix("/usr/sbin/diskutil eject <device>") || action.hasPrefix("/usr/sbin/diskutil image attach --noMount ") {
             return nil
         }
-        if let path = suffix(after: "/usr/sbin/diskutil eject ", in: action) {
+        if let path = suffix(after: "/usr/sbin/diskutil eject ", in: action) ?? suffix(after: "release image at ", in: action) {
             return "Unmount \(displayName(for: path))"
         }
         if action.hasPrefix("/usr/sbin/diskutil image create blank ") {

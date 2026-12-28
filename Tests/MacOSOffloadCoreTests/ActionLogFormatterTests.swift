@@ -45,11 +45,13 @@ import Testing
     let actions = [
         "already mounted /Library/Developer/CoreSimulator/Caches",
         "already mounted /Library/Developer/CoreSimulator/Caches",
+        "release image at /Library/Developer/CoreSimulator/Caches",
         "custom maintenance step"
     ]
 
     #expect(ActionLogFormatter.messages(for: actions) == [
         "CoreSimulator Caches is already mounted",
+        "Unmount CoreSimulator Caches",
         "custom maintenance step"
     ])
 }

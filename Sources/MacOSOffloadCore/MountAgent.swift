@@ -186,6 +186,13 @@ struct PowerWindow: Sendable {
         let remaining = ContinuousClock.now.duration(to: deadline).components
         return min(timeout ?? .infinity, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18)
     }
+
+    /// How long one busy image may be tried. Half of what is left at most: the other images and the
+    /// last flush need time too.
+    static func patience(_ seconds: TimeInterval) throws -> TimeInterval {
+        guard let left = try limit(nil) else { return seconds }
+        return min(seconds, left / 2)
+    }
 }
 
 /// A watchdog must be able to acknowledge sleep even if the worker is in a syscall.

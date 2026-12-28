@@ -157,31 +157,50 @@ struct ReusedDiskNumberTests {
             return before
         }
 
-        try HeldImageRelease(runner: runner, state: late).release(dying, device: device, force: force)
+        try HeldImageRelease(state: late).release(dying, device: device, force: force)
 
         #expect(try #require(returned.value).devices.contains(device) == false)
         #expect(try state.attachments().contains(imagePath: ssd, mountedAt: work + "/ssd"))
         #expect(try state.attachments().attachments(of: inner).isEmpty)
     }
 
-    /// Seen on a Mac with a high load: "failed to unmount", and a moment later it worked.
-    @Test func aReleaseTriesAgainWhenMacOSRefusesAnUnmount() throws {
+    /// Seen on a Mac with a high load: a refusal, and a moment later it worked. The reason must not matter.
+    @Test(arguments: [EBUSY, EIO, EPERM]) func aReleaseTriesAgainWhenMacOSRefusesAnUnmount(code: Int32) throws {
         defer { detachAll() }
         let attached = try attach(image, at: "/other")
         let device = try #require(attached.wholeDisk)
-        let refusals = LockedBox(2)
-        let refusing = RefusingRunner(runner: runner, refusals: refusals)
-        try HeldImageRelease(runner: refusing, state: state).release(attached, device: device, force: false)
-        #expect(refusals.value == 0)
+        let calls = LockedBox<[Int32]>([])
+        var release = HeldImageRelease(state: state)
+        release.unmountVolume = { path, flags in
+            calls.update { $0.append(flags) }
+            return calls.value.count < 3 ? code : HeldImageRelease.unmount(path, flags)
+        }
+        try release.release(attached, device: device, force: false)
+        #expect(calls.value == [0, 0, 0])
         #expect(try state.attachments().attachments(of: image).isEmpty)
 
         let again = try attach(image, at: "/other")
-        refusals.update { $0 = .max }
+        release.unmountVolume = { _, _ in code }
         let error = #expect(throws: CommandError.self) {
-            try HeldImageRelease(runner: refusing, state: state, timeout: 1).release(again, device: try #require(again.wholeDisk), force: false)
+            try release.release(again, device: try #require(again.wholeDisk), force: false, patience: 1)
         }
-        #expect(error?.exitCode == 75 && error?.message.contains("failed to unmount") == true)
+        #expect(error?.exitCode == 75 && error?.message.contains(String(cString: strerror(code))) == true)
         #expect(try state.attachments().contains(imagePath: image, mountedAt: work + "/other"))
+    }
+
+    /// Only a mount that is proven dead is forced. An open file keeps a live one.
+    @Test func aReleaseNeverForcesAFileThatIsOpen() throws {
+        defer { detachAll() }
+        let attached = try attach(image, at: "/other")
+        let open = try #require(fopen(work + "/other/file", "w"))
+        let error = #expect(throws: CommandError.self) {
+            try HeldImageRelease(state: state).release(attached, device: try #require(attached.wholeDisk), force: false, patience: 0.5)
+        }
+        #expect(error?.exitCode == 75 && error?.message.contains("busy") == true)
+        #expect(try state.attachments().contains(imagePath: image, mountedAt: work + "/other"))
+        fclose(open)
+        try HeldImageRelease(state: state).release(attached, device: try #require(attached.wholeDisk), force: false)
+        #expect(try state.attachments().attachments(of: image).isEmpty)
     }
 
     @Test func aReleaseStopsWhenTheMacStartsToSleep() throws {
@@ -196,7 +215,7 @@ struct ReusedDiskNumberTests {
         }
         #expect(throws: CommandError.self) {
             try PowerWindow.$current.withValue(PowerWindow(deadline: nil) { awake.value }) {
-                try HeldImageRelease(runner: runner, state: late)
+                try HeldImageRelease(state: late)
                     .release(DiskImageAttachment(imagePath: image.imagePath, devices: image.devices, mountPoints: []), device: device, force: false)
             }
         }
@@ -216,19 +235,5 @@ struct ReusedDiskNumberTests {
         _ = try MountActions().mount(managedMount: mount, dryRun: false, rollback: nil)
         #expect(try state.attachments().contains(imagePath: image, mountedAt: mount.mountPoint))
         #expect(try state.attachments().attachments(of: image).count == 1)
-    }
-}
-
-/// Refuses the first unmounts as macOS does when something still uses the volume.
-private struct RefusingRunner: CommandRunning {
-    let runner: SystemCommandRunner
-    let refusals: LockedBox<Int>
-
-    func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
-        guard executable == "/usr/sbin/diskutil", arguments.first == "unmount", refusals.value > 0 else {
-            return try runner.run(executable, arguments: arguments, environment: environment)
-        }
-        refusals.update { $0 -= 1 }
-        return ProcessResult(exitCode: 1, stdout: "", stderr: "Volume OffloadReuse on disk27s1 failed to unmount")
     }
 }
