@@ -110,8 +110,8 @@ public struct DiskImageTool: Sendable {
             }
             var device: String?
             do {
-                let attached = try run(["/usr/sbin/diskutil", "image", "attach", "--noMount", imagePath])
-                guard let node = Self.firstDevice(in: attached.stdout), try ownsDevice(node) else {
+                try run(["/usr/sbin/diskutil", "image", "attach", "--noMount", imagePath])
+                guard let node = try state.attachments().attachments(of: imagePath).first?.wholeDisk, try ownsDevice(node) else {
                     throw CommandError("cannot verify the device of the new image. Inspect \(imagePath)", exitCode: 70)
                 }
                 device = node
@@ -131,18 +131,6 @@ public struct DiskImageTool: Sendable {
                 throw error
             }
         }
-    }
-
-    static func firstDevice(in attachOutput: String) -> String? {
-        for line in attachOutput.split(separator: "\n") {
-            guard let field = line.split(whereSeparator: { $0 == "\t" || $0 == " " }).first.map(String.init) else {
-                continue
-            }
-            if DiskImageAttachment.isWholeDisk(field) {
-                return field
-            }
-        }
-        return nil
     }
 
     private func hdiutilCreateCommand(imagePath: String, size: String, volumeName: String) -> [String] {

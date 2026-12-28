@@ -320,7 +320,7 @@ private func login(_ value: LockedBox<String>, _ more: @escaping EngineRunner.Ha
     let value = LockedBox("")
     let runner = login(value) { exe, args in
         guard exe == "/usr/sbin/diskutil", args.first == "info" else { return nil }
-        return ok("   Volume UUID:               AAAA-1111\n" + (args.last == "AAAA-1111" ? "   Mount Point:               \(volume)\n" : ""))
+        return diskInfo(args.last == "AAAA-1111" ? ["VolumeUUID": "AAAA-1111", "MountPoint": volume] : ["VolumeUUID": "AAAA-1111"])
     }
     let tool = mac.tool(runner)
     // Named by the user, and as the saved install names it.
@@ -530,4 +530,63 @@ private func downloading(_ mac: Mac, writes names: [String], free: @escaping (St
     let home = StorageConfig(root: "/x", home: NSHomeDirectory())
     #expect(WrapperRunner(runner: runner).customArchives(archive, config: home) == NSHomeDirectory() + "/MyArchives")
     #expect(runner.commands == ["/usr/bin/defaults read com.apple.dt.Xcode IDECustomDistributionArchivesLocation"])
+}
+
+// MARK: - our own simctl calls of an eject, a move and the agent
+
+/// Keeps the environment of simctl, and gives everything else to the runner of the world.
+private final class SimctlRunner: CommandRunning, @unchecked Sendable {
+    let world: ComponentWorld
+    let developers = LockedBox<[String?]>([])
+    init(_ world: ComponentWorld) { self.world = world }
+    func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
+        if executable == "/usr/bin/xcrun" { developers.update { $0.append(environment["DEVELOPER_DIR"]) } }
+        return try world.runner.run(executable, arguments: arguments, environment: environment)
+    }
+}
+
+private func simulatorWorld(_ processes: LockedBox<[(Int, String)]>) throws -> (world: ComponentWorld, runner: SimctlRunner) {
+    let world = try ComponentWorld { exe, args in
+        if exe == "/bin/ps" {
+            return ok(processes.value.map { "\(getuid()) \($0.0) \($0.1)" }.joined(separator: "\n"))
+        }
+        guard exe == "/usr/bin/xcrun" else { return nil }
+        return ok(args.contains("runtimes") ? #"{"runtimes":[]}"# : #"{"devices":{}}"#)
+    }
+    _ = try world.install(ComponentRequest(only: ["devices"]))
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: world.config.deviceMount)
+    FileManager.default.createFile(atPath: world.config.deviceMount + "/device_set.plist", contents: Data())
+    return (world, SimctlRunner(world))
+}
+
+@Test func simctlOfTheAgentAndOfAMoveRunsWithTheXcodeOfThisMac() throws {
+    let (world, runner) = try simulatorWorld(LockedBox([(111, "/bin/test")]))
+    let places = try placesWithAnXcode()
+    var actions = MountActions(runner: runner, state: world.state, probe: StaticMountProbe(dead: []))
+    actions.xcodes = places
+    let set = world.config.deviceMount
+    let mounts = try ManagedMounts.installed(config: world.config)
+    let prep = actions.preparation(world.config, mounts: mounts)
+    try prep.requireShutdown(at: set)
+    try prep.stopSimulators(at: set)
+    try AgentLifecycle(config: world.config, actions: actions, flusher: MountFlusher(state: world.state, syncer: RecordingSyncer())).reconcile()
+    #expect(runner.developers.value.count == 3)
+    #expect(Set(runner.developers.value) == [places.applications + "/Xcode.app/Contents/Developer"])
+}
+
+@Test func withoutAnXcodeNoSimulatorRuns() throws {
+    let processes = LockedBox([(111, "/bin/test")])
+    let (world, runner) = try simulatorWorld(processes)
+    var actions = MountActions(runner: runner, state: world.state, probe: StaticMountProbe(dead: []))
+    actions.xcodes = XcodePlaces(links: [], applications: try engineTemporaryDirectory())
+    let prep = actions.preparation(world.config, mounts: try ManagedMounts.installed(config: world.config))
+    let set = world.config.deviceMount
+    try prep.requireShutdown(at: set)
+    try prep.stopSimulators(at: set)
+    #expect(runner.developers.value.isEmpty, "macOS would offer to install its tools")
+
+    // Somebody removed the Xcode while its simulators ran.
+    processes.update { $0 = [(70, "launchd_sim")] }
+    let error = #expect(throws: CommandError.self) { try prep.requireShutdown(at: set) }
+    #expect(error?.exitCode == 75 && error?.message.contains("simulator") == true)
 }

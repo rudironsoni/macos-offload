@@ -246,8 +246,7 @@ public struct Doctor {
             return checks
         }
 
-        let diskutilInfo = (try? runner.run("/usr/sbin/diskutil", arguments: ["info", config.deviceMount], environment: [:]))?.stdout ?? ""
-        if TextParsers.volumeName(fromDiskutilInfo: diskutilInfo) == config.apfsDeviceVolumeName {
+        if (try? VolumeInfo.read(config.deviceMount, runner: runner))?.VolumeName == config.apfsDeviceVolumeName {
             if mountLine.contains("noowners") {
                 checks.append(DoctorCheck(.fail, "CoreSimulator Devices APFS volume is mounted noowners"))
             } else {
@@ -322,12 +321,12 @@ public struct Doctor {
 
     private func mountedAPFSCheck(mountPoint: String, label: String) -> DoctorCheck {
         do {
-            let result = try runner.run("/usr/sbin/diskutil", arguments: ["info", mountPoint], environment: [:])
+            let result = try runner.run("/usr/sbin/diskutil", arguments: VolumeInfo.command(mountPoint), environment: [:])
             guard result.succeeded else {
                 return DoctorCheck(.fail, label, detail: commandDetail(result))
             }
 
-            if TextParsers.isAPFS(fromDiskutilInfo: result.stdout) {
+            if VolumeInfo(result)?.isAPFS == true {
                 return DoctorCheck(.pass, label)
             }
             return DoctorCheck(.fail, label, detail: "diskutil did not report APFS for \(mountPoint)")

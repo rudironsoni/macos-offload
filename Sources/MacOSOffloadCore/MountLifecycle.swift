@@ -93,6 +93,13 @@ public struct SleepReport: Codable, Equatable, Sendable {
     public internal(set) var recoveredAt: Date?
 }
 
+/// Every place that the disk had while images got attached. macOS keeps listing an image there after
+/// the disk got another name, so a place is kept until none of its images is attached any more.
+struct AttachedRoots: Codable, Equatable, Sendable {
+    let volumeUUID: String
+    var paths: [String]
+}
+
 public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let state: MountLifecycleState
@@ -103,6 +110,9 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     public let lastError: String?
     public internal(set) var lastSleep: SleepReport?
     public internal(set) var verifiedEjectionAt: Date?
+    /// Why a component is not mounted while the others are.
+    public internal(set) var failures: [String: String]?
+    var attachedRoots: AttachedRoots?
 
     public init(
         schemaVersion: Int = 1,
@@ -121,10 +131,17 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
         self.lastTransitionAt = lastTransitionAt
         self.lastError = lastError
     }
+
+    /// Older versions saved only the root of the last reconcile.
+    var knownRoots: AttachedRoots? {
+        if let attachedRoots { return attachedRoots }
+        guard state == .ready, let volumeUUID else { return nil }
+        return AttachedRoots(volumeUUID: volumeUUID, paths: [rootPath])
+    }
 }
 
 enum MountLifecycleFiles {
-    /// This call runs inside `withLock`.
+    /// This call runs while its process holds the lock. See `LifecycleLock.run`.
     @TaskLocal static var hasLock = false
 
     static func loadConfiguration(
@@ -213,32 +230,10 @@ enum MountLifecycleFiles {
         shared: Bool = false,
         operation: () throws -> T
     ) throws -> T {
-        try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
-        try fileManager.createDirectory(
-            atPath: config.applicationSupportDirectory,
-            withIntermediateDirectories: true
-        )
-        let descriptor = open(config.mountLockPath, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
-        guard descriptor >= 0 else {
-            throw CommandError("cannot open mount lifecycle lock: \(config.mountLockPath)", exitCode: 74)
-        }
-        defer {
-            flock(descriptor, LOCK_UN)
-            close(descriptor)
-        }
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while flock(descriptor, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0 {
-            try PowerWindow.check()
-            guard errno == EWOULDBLOCK, Date() < deadline else {
-                throw CommandError(
-                    "another macos-offload operation is still running, or the disk is still writing (lock: \(config.mountLockPath))",
-                    exitCode: 75
-                )
-            }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        try PowerWindow.check()
-        return try $hasLock.withValue(true, operation: operation)
+        let lock = LifecycleLock(config: config, fileManager: fileManager)
+        try lock.acquire(timeoutSeconds: timeoutSeconds, shared: shared)
+        defer { lock.release() }
+        return try lock.run(operation)
     }
 
     private static let encoder: JSONEncoder = {

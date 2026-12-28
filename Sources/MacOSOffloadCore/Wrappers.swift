@@ -593,7 +593,7 @@ extension MountActions {
     /// volume with the saved UUID. Anything else gets the full check.
     func quickConfig(_ config: StorageConfig) throws -> StorageConfig {
         if let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
-           try isSavedRoot(config, saved) { return config }
+           try isSavedRoot(config, saved) { return withEarlierRoots(config, volumeUUID: saved.volumeUUID) }
         return try resolvedConfig(config)
     }
 }

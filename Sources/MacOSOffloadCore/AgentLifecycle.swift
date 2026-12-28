@@ -17,6 +17,8 @@ final class AgentLifecycle {
     private var wasReady: Bool
     private var lost: String?
     private var refusal: String?
+    private var stuck: String?
+    private let cutOff = CutOffMounts()
     /// This agent had the lock and found the journal of an operation that ended halfway.
     private var interrupted = false
     /// After a start or a wake the disk can still be on its way.
@@ -28,6 +30,8 @@ final class AgentLifecycle {
     init(config: StorageConfig, actions: MountActions, flusher: MountFlusher, grace: TimeInterval = 60,
          lockTimeout: TimeInterval = 180) {
         self.config = config
+        var actions = actions
+        actions.onForcedRelease = { [cutOff] in cutOff.add($0) }
         self.actions = actions
         self.flusher = flusher
         self.grace = grace
@@ -51,6 +55,8 @@ final class AgentLifecycle {
         do {
             try reconcileMounts()
             refusal = nil
+            stuck = nil
+            if let loss = takeLoss() { _ = notify(loss, title: "SSD was disconnected") }
             announceUpdate()
         } catch {
             announceRefusal(error)
@@ -78,7 +84,6 @@ final class AgentLifecycle {
             do { try settings.refresh() }
             catch { logger.error("login environment refresh failed: \(String(describing: error), privacy: .public)") }
             let mounts = try ManagedMounts.installed(config: config)
-            let sets = mounts.filter(\.isDeviceSet)
             let before = try actions.state.mounts()
             do {
                 _ = try actions.reconcileLocked(config: config, dryRun: false, createImages: false, selection: nil)
@@ -95,6 +100,11 @@ final class AgentLifecycle {
                 } else {
                     notifyConflicts(mounts)
                 }
+                // A part that stays broken must not keep the simulators of the others from this.
+                do { try lookAfterSimulators(before: before, saved: saved) } catch let other {
+                    try PowerWindow.check()
+                    logger.error("simulators were not checked: \(self.actions.describe(other), privacy: .public)")
+                }
                 throw error
             }
             wasReady = true
@@ -102,18 +112,25 @@ final class AgentLifecycle {
             warnedSelection = false
             warnedWrongDisk = false
             notified.removeAll()
-            guard !sets.isEmpty else { return }
-            let current = try actions.resolvedConfig(config)
-            let deviceSets = try ManagedMounts.installed(config: current).filter(\.isDeviceSet)
-            let now = try actions.state.mounts()
-            for mount in deviceSets where before.entry(at: mount.mountPoint) != now.entry(at: mount.mountPoint) {
-                // A fresh attach already refreshes CoreSimulator's view.
-                forget(mount.id)
-                stopOutlivedSimulators(mount, profiles: mounts.profileArguments(current))
-            }
-            try checkRuntimes(deviceSets, current: current, saved: saved)
+            try lookAfterSimulators(before: before, saved: saved)
         }
         try actions.requireFolders(config)
+    }
+
+    /// After a mount round. `before` is the mount table from before it.
+    private func lookAfterSimulators(before: [MountEntry], saved: MountConfiguration) throws {
+        let now = try actions.state.mounts()
+        // Without a set there is no reason to look for the disk.
+        guard try ManagedMounts.installed(config: config).contains(where: { $0.isDeviceSet && now.entry(at: $0.mountPoint) != nil }) else { return }
+        let current = try actions.resolvedConfig(config)
+        let installed = try ManagedMounts.installed(config: current)
+        let sets = installed.filter { $0.isDeviceSet && now.entry(at: $0.mountPoint) != nil }
+        for mount in sets where before.entry(at: mount.mountPoint) != now.entry(at: mount.mountPoint) {
+            // A fresh attach already refreshes CoreSimulator's view.
+            forget(mount.id)
+            stopOutlivedSimulators(mount, prep: actions.preparation(current, mounts: installed))
+        }
+        try checkRuntimes(sets, current: current, saved: saved)
     }
 
     /// Local writers and CoreSimulator registrations need not generate a disk
@@ -128,12 +145,14 @@ final class AgentLifecycle {
             if mounts.contains(where: { table.entry(at: $0.mountPoint) == nil }) {
                 deliverDisconnect()
                 notifyConflicts(mounts)
-                return
+            } else {
+                notified.removeAll()
             }
-            notified.removeAll()
-            guard saved.volumeUUID == identity, mounts.contains(where: \.isDeviceSet) else { return }
+            // One part that is away says nothing about the others.
+            let ids = mounts.filter { $0.isDeviceSet && table.entry(at: $0.mountPoint) != nil }.map(\.id)
+            guard saved.volumeUUID == identity, !ids.isEmpty else { return }
             let current = try actions.resolvedConfig(config)
-            let sets = try ManagedMounts.installed(config: current).filter(\.isDeviceSet)
+            let sets = try ManagedMounts.installed(config: current).filter { ids.contains($0.id) }
             _ = try actions.verifiedMountedIDs(mounts: sets)
             try checkRuntimes(sets, current: current, saved: saved)
         }
@@ -156,7 +175,29 @@ final class AgentLifecycle {
             wasReady = false
             lost = check.label.contains("locked") ? check.label : actions.disconnectedMessage(config: config, saved: saved)
         }
+        if let loss = takeLoss() { lost = [lost, loss].compactMap { $0 }.joined(separator: " ") }
         deliverDisconnect()
+    }
+
+    /// A forced release cuts off what the last flush did not save.
+    private func takeLoss() -> String? {
+        let folders = cutOff.take()
+        guard !folders.isEmpty else { return nil }
+        let ids = ManagedMounts.catalogue(config: config).filter { mount in folders.contains { PathMatching.same($0, mount.mountPoint) } }
+        logger.error("cut off dead mounts: \(folders.joined(separator: ", "), privacy: .public)")
+        return "The last changes in \(ids.map(\.id).joined(separator: ", ")) may be lost. Next time eject the SSD first."
+    }
+
+    /// The disk is there, and trying again for a minute did not help.
+    func announceStuck(_ error: Error) {
+        guard (error as? CommandError)?.exitCode != 78, !interrupted else { return }
+        let failures = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.failures ?? [:]
+        let parts = failures.isEmpty ? "its folders" : failures.keys.sorted().joined(separator: ", ")
+        let reason = actions.describe(error).split(separator: "\n").first.map(String.init) ?? ""
+        let message = "The SSD is connected, but \(parts) cannot be mounted. \(reason)\nRun macos-offload mounts status "
+            + "--root \(config.root.shellQuoted) --home \(config.home.shellQuoted)"
+        guard stuck != parts, notify(message) else { return }
+        stuck = parts
     }
 
     private func deliverDisconnect() {
@@ -198,7 +239,7 @@ final class AgentLifecycle {
         if notify(warning.label + ". " + warning.detail) { notified = conflicts }
     }
 
-    private func notify(_ message: String, title: String = "macos-offload needs repair") -> Bool {
+    func notify(_ message: String, title: String = "macos-offload needs repair") -> Bool {
         logger.error("\(message, privacy: .public)")
         // User paths are an argument, never interpolated into AppleScript source.
         let script = """
@@ -247,7 +288,7 @@ final class AgentLifecycle {
                     var issues: [String] = []
                     let attached = try actions.state.attachments()
                     for mount in mounts where !ids.contains(mount.id) {
-                        if !attached.attachments(of: mount.imagePath).isEmpty {
+                        if !attached.attachments(of: mount, probe: actions.probe).isEmpty {
                             report.components[mount.id] = "unmounted, image still attached"
                             issues.append("\(mount.id) still attached")
                         } else {
@@ -276,17 +317,23 @@ final class AgentLifecycle {
                         throw CommandError("sleep flush failed for \(current.root)")
                     }
                     try record()
-                    let prep = EjectPreparation(runner: actions.runner, profiles: mounts.profileArguments(current))
+                    let prep = actions.preparation(current, mounts: mounts)
                     let busy = try prep.busyComponents()
                     let ordered = active.detachOrder
+                    // A fifth of the time belongs to the last flush.
+                    let start = ContinuousClock.now
+                    let time: Duration = start.duration(to: deadline)
+                    let closing: ContinuousClock.Instant = start + time * 4 / 5
                     for (index, mount) in ordered.enumerated() {
-                        // One image in use must leave time for the others and for the last flush.
-                        var actions = actions
-                        if let left = try PowerWindow.limit(nil) {
-                            actions.ejectPatience = min(actions.ejectPatience, left / Double(2 * (ordered.count - index)))
-                        }
+                        try PowerWindow.check()
                         let prefix = mount.readOnlyRuntime ? "read-only" : "flushed"
                         do {
+                            let left: Duration = ContinuousClock.now.duration(to: closing)
+                            guard left > .zero else { throw CommandError("no time left to close it before sleep") }
+                            // Images in use must leave time for all that come after them.
+                            var actions = actions
+                            let share: Duration = left / (2 * (ordered.count - index))
+                            actions.ejectPatience = min(actions.ejectPatience, share / Duration.seconds(1))
                             if mount.isRuntime || mount.id == "xcode-apps" {
                                 guard !active.contains(where: { $0.isDeviceSet && ids.contains($0.id) }) else {
                                     throw CommandError("a dependent simulator store is still busy")
@@ -308,7 +355,7 @@ final class AgentLifecycle {
                                 throw CommandError("nested mounts")
                             }
                             _ = try actions.unmount(managedMount: mount, dryRun: false, unlock: false)
-                            guard try actions.state.attachments().attachments(of: mount.imagePath).isEmpty else {
+                            guard try actions.state.attachments().attachments(of: mount, probe: actions.probe).isEmpty else {
                                 throw CommandError("image still attached")
                             }
                             ids.removeAll { $0 == mount.id }
@@ -356,9 +403,9 @@ final class AgentLifecycle {
 
     /// macOS 26 keeps a simulator running after its disk was pulled. It still writes to the dead disk,
     /// so what its apps save would be lost. Right after an attach, every running one is such a leftover.
-    private func stopOutlivedSimulators(_ mount: ManagedMount, profiles: [String]) {
+    private func stopOutlivedSimulators(_ mount: ManagedMount, prep: EjectPreparation) {
         guard FileManager.default.fileExists(atPath: mount.mountPoint + "/device_set.plist") else { return }
-        do { try EjectPreparation(runner: actions.runner, profiles: profiles).stopSimulators(at: mount.mountPoint) }
+        do { try prep.stopSimulators(at: mount.mountPoint) }
         catch {
             logger.error("cannot stop simulators from before the disconnection: \(self.actions.describe(error), privacy: .public)")
         }
@@ -374,28 +421,28 @@ final class AgentLifecycle {
         let runtimes: [Runtime]
     }
 
-    private func available(at path: String, profiles: [String]) throws -> Set<String> {
+    private func available(at path: String, prep: EjectPreparation) throws -> Set<String> {
+        guard let environment = prep.developer() else { throw LocalXcode.notFound }
         let result = try actions.runner.run("/usr/bin/xcrun",
-            arguments: ["simctl"] + profiles + ["--set", path, "list", "runtimes", "-j"], environment: [:], timeoutSeconds: 10)
+            arguments: ["simctl"] + prep.profiles + ["--set", path, "list", "runtimes", "-j"], environment: environment, timeoutSeconds: 10)
         guard result.succeeded else { throw CommandError(result.stderr) }
         let listing = try JSONDecoder().decode(Listing.self, from: Data(result.stdout.utf8))
         return Set(listing.runtimes.filter(\.isAvailable).map(\.identifier))
     }
 
     private func checkRuntimes(_ sets: [ManagedMount], current: StorageConfig, saved: MountConfiguration) throws {
-        let profiles = try ManagedMounts.installed(config: current).profileArguments(current)
+        let prep = actions.preparation(current, mounts: try ManagedMounts.installed(config: current))
         for mount in sets {
             let id = mount.id
             let path = mount.mountPoint
             guard FileManager.default.fileExists(atPath: path + "/device_set.plist") else { continue }
             // A failed listing is not evidence that a runtime disappeared.
-            guard let live = try? available(at: path, profiles: profiles) else { continue }
+            guard let live = try? available(at: path, prep: prep) else { continue }
             if let prior = runtimes[id] { missing[id, default: []].formUnion(prior.subtracting(live)) }
             runtimes[id] = live
             // Keep a return pending while the set is busy, but recheck that
             // the same runtime is still available before detaching anything.
             guard !missing[id, default: []].isDisjoint(with: live) else { continue }
-            let prep = EjectPreparation(runner: actions.runner, profiles: profiles)
             guard (try? prep.requireShutdown(at: path)) != nil,
                   try actions.state.mounts().nested(under: path).isEmpty else { continue }
             _ = try actions.verifiedMountedIDs(mounts: [mount])
@@ -410,4 +457,17 @@ final class AgentLifecycle {
 
 extension ManagedMount {
     var isDeviceSet: Bool { id == "devices" || id == "test-devices" }
+}
+
+private final class CutOffMounts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var folders: [String] = []
+
+    func add(_ attachment: DiskImageAttachment) { lock.withLock { folders += attachment.mountPoints } }
+    func take() -> [String] {
+        lock.withLock {
+            defer { folders = [] }
+            return folders
+        }
+    }
 }

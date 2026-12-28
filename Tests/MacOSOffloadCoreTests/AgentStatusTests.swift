@@ -102,8 +102,8 @@ extension ComponentWorld {
 
 @Test func aDeletedFolderOnAConnectedDiskIsNotCalledOffline() throws {
     let world = try installedWorld { _, args in
-        args == ["info", "DISK-ID"]
-            ? ProcessResult(exitCode: 0, stdout: "Volume UUID: DISK-ID\nMounted: Yes\nMount Point: /private/tmp\n", stderr: "") : nil
+        args == ["info", "-plist", "DISK-ID"]
+            ? diskInfo(["VolumeUUID": "DISK-ID", "MountPoint": "/private/tmp"]) : nil
     }
     let gone = "mo-no-such-folder-\(UUID().uuidString)"
     let config = StorageConfig(root: "/private/tmp/" + gone, home: world.config.home)
@@ -295,7 +295,7 @@ func theWriteProbeCallsAFullImageFull() throws {
     let checks = world.actions.mountChecks(config: world.config, scope: .user, includeLaunchd: false)
     let points = ManagedMounts.catalogue(config: world.config).map(\.mountPoint)
     #expect(world.attached.isEmpty == false)
-    #expect(!world.runner.commands.dropFirst(before).contains { command in points.contains { command.contains("info \($0)") } })
+    #expect(!world.runner.commands.dropFirst(before).contains { command in points.contains { command.contains("info -plist \($0)") } })
     let answers = checks.filter { $0.label.hasSuffix("filesystem is APFS") || $0.label.hasSuffix("owners are enabled") }
     #expect(answers.count == world.attached.count * 2 && answers.allSatisfy { $0.status == .pass })
 }

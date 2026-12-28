@@ -448,7 +448,8 @@ final class ComponentWorld: @unchecked Sendable {
                 attachHook.value()
                 return nil
             }
-            if arguments.first == "eject", let target = arguments.last, let mount = all.first(where: { $0.mountPoint == target }) {
+            if arguments.first == "eject", let target = arguments.last,
+               let mount = all.first(where: { $0.mountPoint == target }) ?? state.mount(on: target) {
                 if box.value.failEject.contains(mount.id) {
                     return ProcessResult(exitCode: 1, stdout: "", stderr: "\(mount.id) is busy")
                 }
@@ -456,7 +457,7 @@ final class ComponentWorld: @unchecked Sendable {
                 return nil
             }
             if arguments.first == "info", let target = arguments.last, state.isMounted(at: target) {
-                return ProcessResult(exitCode: 0, stdout: "   File System Personality:   APFS\n   Owners:                    Enabled\n", stderr: "")
+                return diskInfo(["FilesystemType": "apfs"])
             }
             return nil
         }
@@ -468,10 +469,15 @@ final class ComponentWorld: @unchecked Sendable {
         set { patience.update { $0 = newValue } }
     }
     private let patience = LockedBox<TimeInterval>(0)
+    var diskSiblings: @Sendable (String, [MountEntry]) -> [MountEntry] = { _, _ in [] }
+    /// So that no test depends on the Xcodes of this Mac.
+    var xcodes: XcodePlaces? = try? placesWithAnXcode()
 
     var actions: MountActions {
         var actions = MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: StaticMountProbe(dead: []))
         actions.ejectPatience = ejectPatience
+        actions.diskSiblings = diskSiblings
+        if let xcodes { actions.xcodes = xcodes }
         return actions
     }
 
@@ -510,6 +516,12 @@ final class LiveState: MountStateReading, @unchecked Sendable {
     private let lock = NSLock()
     private var mounted: [ManagedMount] = []
     private var withoutVolume: Set<String> = []
+    private var others: [DiskImageAttachment] = []
+
+    /// An image of another program.
+    func attachOther(_ image: String, at mountPoint: String) {
+        lock.withLock { others.append(DiskImageAttachment(imagePath: image, devices: ["/dev/disk90"], mountPoints: [mountPoint])) }
+    }
 
     func keepOnlyTheImage(_ mount: ManagedMount) {
         lock.withLock { _ = withoutVolume.insert(mount.id) }
@@ -521,6 +533,11 @@ final class LiveState: MountStateReading, @unchecked Sendable {
 
     func detach(_ mount: ManagedMount) {
         lock.withLock { mounted.removeAll { $0.id == mount.id } }
+    }
+
+    /// The one whose image has this whole disk.
+    func mount(on device: String) -> ManagedMount? {
+        lock.withLock { mounted.indices.first { device == "/dev/disk\(20 + $0)" }.map { mounted[$0] } }
     }
 
     func isMounted(at path: String) -> Bool {
@@ -539,7 +556,7 @@ final class LiveState: MountStateReading, @unchecked Sendable {
         lock.withLock {
             mounted.enumerated().map { index, mount in
                 DiskImageAttachment(imagePath: mount.imagePath, devices: ["/dev/disk\(20 + index)", "/dev/disk\(20 + index)s1"], mountPoints: withoutVolume.contains(mount.id) ? [] : [mount.mountPoint])
-            }
+            } + others
         }
     }
 }
@@ -733,7 +750,7 @@ final class LiveState: MountStateReading, @unchecked Sendable {
     world.detachAll()
     let runner = EngineRunner { executable, args in
         if executable == "/usr/sbin/diskutil", args.first == "info" {
-            return ProcessResult(exitCode: 0, stdout: "   Volume UUID:               OTHER-UUID\n", stderr: "")
+            return diskInfo(["VolumeUUID": "OTHER-UUID"])
         }
         return nil
     }
@@ -1402,7 +1419,7 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     let wrong = LockedBox(false)
     let world = try ComponentWorld { exe, args in
         guard wrong.value, exe == "/usr/sbin/diskutil", args.first == "info" else { return nil }
-        return ProcessResult(exitCode: 0, stdout: "   Volume UUID: 99B67790-5353-455E-9B72-2F6A2B0DC4C8\n", stderr: "")
+        return diskInfo(["VolumeUUID": "99B67790-5353-455E-9B72-2F6A2B0DC4C8"])
     }
     _ = try world.install(ComponentRequest(only: ["archives"]))
     let agent = world.lifecycle()
@@ -1472,9 +1489,9 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     let world = try ComponentWorld { exe, args in
         guard exe == "/usr/sbin/diskutil", args.first == "info" else { return nil }
         if args.last == id && locked.value {
-            return ProcessResult(exitCode: 0, stdout: "   Volume UUID: \(id)\n   Locked: Yes\n   Mounted: No\n", stderr: "")
+            return diskInfo(["VolumeUUID": id, "Locked": true])
         }
-        return ProcessResult(exitCode: 0, stdout: "   Volume UUID: \(id)\n", stderr: "")
+        return diskInfo(["VolumeUUID": id])
     }
     _ = try world.install(ComponentRequest(only: ["archives"]))
     let agent = world.lifecycle()
@@ -1494,7 +1511,7 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     #expect(world.attached.isEmpty)
     #expect(try enginePermissions(path) == 0o555)
     #expect(!world.runner.commands.contains { $0.lowercased().contains("unlockvolume") })
-    #expect(world.runner.commands.contains { $0.hasSuffix("info \(id)") })
+    #expect(world.runner.commands.contains { $0.hasSuffix("info -plist \(id)") })
     locked.update { $0 = false }
     try FileManager.default.moveItem(atPath: offline, toPath: world.config.root)
     try agent.reconcile()

@@ -85,7 +85,7 @@ extension MountActions {
 
     private func requireIdle(_ mounts: [ManagedMount], table: [MountEntry], config: StorageConfig) throws {
         let installed = try ManagedMounts.installed(config: config, fileManager: fileManager)
-        let prep = EjectPreparation(runner: runner, profiles: installed.profileArguments(config))
+        let prep = preparation(config, mounts: installed)
         // Simulators need their runtimes, and Xcode, as much as their own folder.
         let needsSimulatorsOff = mounts.contains { $0.isDeviceSet || $0.isRuntime || $0.id == "xcode-apps" }
         for set in installed where needsSimulatorsOff && set.isDeviceSet { try prep.requireShutdown(at: set.mountPoint) }
@@ -109,7 +109,7 @@ extension MountActions {
         try StorageTransfer.checkAPFS(path)
         let table = try state.mounts()
         let attached = try state.attachments().contains { attachment in
-            if PathMatching.same(attachment.imagePath, path) { return true }
+            if ![attachment].attachments(of: mount, probe: probe).isEmpty { return true }
             var other = stat()
             return stat(attachment.imagePath, &other) == 0
                 && other.st_dev == image.st_dev && other.st_ino == image.st_ino

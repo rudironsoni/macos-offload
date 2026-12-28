@@ -974,7 +974,7 @@ func aMountedToolFolderJustRuns() throws {
     let old = StorageConfig(root: base + "/SSD", home: base + "/home")
     let runner = EngineRunner { executable, arguments in
         executable == "/usr/sbin/diskutil" && arguments.first == "info"
-            ? ProcessResult(exitCode: 0, stdout: "Volume UUID: SSD\nMount Point: \(current.root)\n", stderr: "") : nil
+            ? diskInfo(["VolumeUUID": "SSD", "MountPoint": current.root]) : nil
     }
     try MountLifecycleFiles.write(
         configuration: MountConfiguration(rootPath: old.root, volumeUUID: "SSD", volumeRelativePath: "", components: ["docker"]),

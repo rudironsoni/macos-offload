@@ -190,9 +190,18 @@ public struct SystemCommandRunner: CommandRunning {
         if fcntl(STDIN_FILENO, F_GETFD) != -1 {
             posix_spawn_file_actions_addinherit_np(&fileActions, STDIN_FILENO)
         }
+        // The threads of a dispatch queue block signals, and the agent handles some itself.
+        // A child that inherits that ignores the request to stop at its time limit.
+        var defaults = sigset_t()
+        var unblocked = sigset_t()
+        sigfillset(&defaults)
+        sigemptyset(&unblocked)
         let flags = Int16(POSIX_SPAWN_SETPGROUP) | Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)
-        guard posix_spawnattr_setflags(&attributes, flags) == 0 else {
-            throw CommandError("cannot isolate child file descriptors", exitCode: 71)
+            | Int16(POSIX_SPAWN_SETSIGDEF) | Int16(POSIX_SPAWN_SETSIGMASK)
+        guard posix_spawnattr_setsigdefault(&attributes, &defaults) == 0,
+              posix_spawnattr_setsigmask(&attributes, &unblocked) == 0,
+              posix_spawnattr_setflags(&attributes, flags) == 0 else {
+            throw CommandError("cannot isolate the child process", exitCode: 71)
         }
         posix_spawnattr_setpgroup(&attributes, 0)
 

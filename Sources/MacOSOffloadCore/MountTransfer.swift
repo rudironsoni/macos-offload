@@ -5,7 +5,7 @@ extension MountActions {
     private func requireIdle(_ config: StorageConfig, moving ids: [String]) throws {
         try StorageTransfer.requireIdle(runner)
         try EjectPreparation(runner: runner).requireIdleTools(ids, home: config.home)
-        let prep = EjectPreparation(runner: runner, profiles: try ManagedMounts.installed(config: config).profileArguments(config))
+        let prep = preparation(config, mounts: try ManagedMounts.installed(config: config))
         try requireShutdown(prep, moving: ids, config)
     }
 
@@ -203,7 +203,7 @@ extension MountActions {
         let selected = try ids ?? Components.installedIDs(saved: saved)
         let mounts = Components.mounts(ids: selected, config: verified)
         if mounts.contains(where: \.isRuntime) {
-            let prep = EjectPreparation(runner: runner, profiles: mounts.profileArguments(verified))
+            let prep = preparation(verified, mounts: mounts)
             try requireShutdown(prep, moving: selected, verified)
         }
         var journal = try MountOperation(kind: .uninstall, config: verified, uuid: saved.volumeUUID,
@@ -344,14 +344,14 @@ extension MountActions {
 
     public func recover(config: StorageConfig, dryRun: Bool) throws -> [String] {
         func work() throws -> [String] {
-            let journal = try MountOperation.load(config)
+            let journal = try MountOperation.load(config, relocatedRoot: relocatedRoot)
             var plans = ["Undo interrupted \(journal.kind.rawValue) for \(journal.ids.joined(separator: ", "))"]
             if !journal.completed.isEmpty {
                 plans.append("Recorded completed steps for \(journal.completed.joined(separator: ", "))")
             }
-            let identity = journal.previous ?? MountConfiguration(rootPath: journal.root, volumeUUID: journal.volumeUUID)
-            let found = try relocatedRoot(saved: identity)
-            let target = config.replacingRoot(found ?? journal.root)
+            let found = try relocatedRoot(saved: journal.identity)
+            // An image can be attached under a name that the disk had before.
+            let target = withEarlierRoots(config.replacingRoot(found ?? journal.root), volumeUUID: journal.volumeUUID)
             if found == nil, try StorageTransfer.info(target.root) == nil {
                 // The local folders of an install were only moved aside on this Mac.
                 guard journal.kind == .install else {

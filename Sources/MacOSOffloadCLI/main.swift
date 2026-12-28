@@ -32,6 +32,10 @@ struct CLI {
     let log: OperationLog?
 
     func run(_ rawArguments: [String]) throws {
+        try KeepAwake.during(rawArguments) { try dispatch(rawArguments) }
+    }
+
+    private func dispatch(_ rawArguments: [String]) throws {
         var arguments = Arguments(rawArguments)
         let command = arguments.popCommand() ?? "help"
 

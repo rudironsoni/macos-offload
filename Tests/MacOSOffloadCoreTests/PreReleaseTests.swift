@@ -95,7 +95,6 @@ func preReleaseFormatRequiresExclusiveVerifiedAttachment(_ scenario: String) thr
     #expect(attempted.value == (scenario == "busy" || scenario == "changed"))
     if scenario != "busy" { #expect(!runner.commands.contains { $0.contains(" eject ") }) }
     #expect(FileManager.default.fileExists(atPath: path))
-    #expect(DiskImageTool.firstDevice(in: "/dev/disk\n") == nil)
 }
 
 @Test func preReleaseLifecycleLockRejectsLinkedParent() throws {
@@ -118,7 +117,7 @@ func preReleaseFormatRequiresExclusiveVerifiedAttachment(_ scenario: String) thr
     try operation.save(moved)
     let runner = EngineRunner { _, args in
         if args.first == "info" {
-            return ProcessResult(exitCode: 0, stdout: "Volume UUID: SSD\nMount Point: \(moved.root)\n", stderr: "")
+            return diskInfo(["VolumeUUID": "SSD", "MountPoint": moved.root])
         }
         return nil
     }

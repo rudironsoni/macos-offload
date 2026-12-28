@@ -26,6 +26,8 @@ public struct ManagedMount: Codable, Equatable, Sendable {
     public let requiredOwner: String
     public let requiredMode: String
     public let preparation: MountPreparation
+    /// The image, as macOS may still list it after the disk got another name.
+    var earlierImagePaths: [String]?
 
     public init(
         id: String,

@@ -46,6 +46,7 @@ public struct MountActions {
     let state: MountStateReading
     private let images: DiskImageTool
     private let releaser: ImageReleasing
+    let release: ManagedRelease
     let reserve: SpaceReserve
     let probe: MountProbing
     /// The used bytes of the volume at a mount point. Nil when none is mounted there.
@@ -55,6 +56,12 @@ public struct MountActions {
     var environment = ProcessInfo.processInfo.environment
     /// Seconds to try again when macOS does not let go of an image or of the SSD.
     var ejectPatience: TimeInterval = 10
+    /// Other volumes on the disk of this device. Only tests set it.
+    var diskSiblings: @Sendable (String, [MountEntry]) -> [MountEntry] = { DiskFamily.siblings(of: $0, in: $1) }
+    /// Where this Mac has its Xcodes.
+    var xcodes = XcodePlaces()
+    /// Called for each mount that was cut off by force because its disk is gone.
+    var onForcedRelease: (@Sendable (DiskImageAttachment) -> Void)?
     /// Called before each long copy.
     public var onStep: (@Sendable (String) -> Void)?
 
@@ -65,14 +72,17 @@ public struct MountActions {
         reserve: SpaceReserve = SpaceReserve(),
         probe: MountProbing? = nil
     ) {
-        self.probe = probe ?? MountProbeFactory.matching(runner)
+        let probe = probe ?? MountProbeFactory.matching(runner)
+        self.probe = probe
         self.runner = runner
         self.fileManager = fileManager
         let state = state ?? MountStateFactory.matching(runner)
         self.state = state
         let images = DiskImageTool(runner: runner)
         self.images = images
-        self.releaser = ImageReleaseFactory.matching(runner, state: state, images: images)
+        let releaser = ImageReleaseFactory.matching(runner, state: state, images: images)
+        self.releaser = releaser
+        self.release = ManagedRelease(state: state, releaser: releaser, probe: probe)
         self.reserve = reserve
     }
 
@@ -313,6 +323,10 @@ public struct MountActions {
         }
 
         var rollback: AdditionRollback?
+        var failures: [(mount: ManagedMount, error: Error)] = []
+        var working: [String] = []
+        // An install or repair stops at the first problem. The agent mounts what it can.
+        let mountsWhatItCan = selection == nil && !createImages
         do {
             let isFirstInstall = try selection != nil
                 && MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) == nil
@@ -357,9 +371,18 @@ public struct MountActions {
                     dryRun: false,
                     createImages: createImages,
                     rollback: rollback,
-                    onAttach: { reattached.append($0) }
+                    onAttach: { reattached.append($0) },
+                    onFailure: mountsWhatItCan ? { failures.append(($0, $1)) } : nil
                 )
             )
+            if !failures.isEmpty {
+                let healthy = mounts.filter { mount in !failures.contains { $0.mount.id == mount.id } }
+                for mount in healthy {
+                    do { working += try verifiedMountedIDs(mounts: [mount]) } catch { failures.append((mount, error)) }
+                }
+                try lockEmptyBareMountFolders(config: volume.config)
+                throw combined(failures)
+            }
             let mountedIDs = try verifiedMountedIDs(mounts: mounts)
             var recovery = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.lastSleep
             if var report = recovery, report.recoveredAt == nil, report.volumeUUID == volume.uuid {
@@ -426,16 +449,17 @@ public struct MountActions {
                 state = .failed
             }
             if let hint = privacyHint(error, config: config) { message = hint + "\n" + message }
-            try? writeLifecycleSnapshot(
-                snapshot: MountLifecycleSnapshot(
-                    state: state,
-                    rootPath: config.root,
-                    volumeUUID: nil,
-                    mountedIDs: [],
-                    lastError: message
-                ),
-                config: config
+            var snapshot = MountLifecycleSnapshot(
+                state: state,
+                rootPath: config.root,
+                volumeUUID: nil,
+                mountedIDs: working,
+                lastError: message
             )
+            if !failures.isEmpty {
+                snapshot.failures = Dictionary(failures.map { ($0.mount.id, describe($0.error)) }, uniquingKeysWith: { first, _ in first })
+            }
+            try? writeLifecycleSnapshot(snapshot: snapshot, config: config)
             if rollback != nil {
                 throw CommandError(message, exitCode: (error as? CommandError)?.exitCode ?? 70)
             }
@@ -507,7 +531,17 @@ public struct MountActions {
               fileManager.fileExists(atPath: root) else {
             return config
         }
-        return config.replacingRoot(root)
+        return withEarlierRoots(config.replacingRoot(root), volumeUUID: saved.volumeUUID)
+    }
+
+    /// Only our own record for the same volume counts, and only while nothing else is at the old place.
+    func withEarlierRoots(_ config: StorageConfig, volumeUUID: String) -> StorageConfig {
+        guard let known = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.knownRoots,
+              known.volumeUUID.caseInsensitiveCompare(volumeUUID) == .orderedSame else { return config }
+        let earlier = known.paths.filter { !PathMatching.same($0, config.root) && isGone($0) }
+        var config = config
+        config.earlierRoots = earlier.isEmpty ? nil : earlier
+        return config
     }
 
     /// Like `effectiveConfig`, but with every identity check of a reconcile: the root must be
@@ -608,12 +642,12 @@ public struct MountActions {
         }
         let config: StorageConfig
         if PathMatching.same(saved.rootPath, given.root) {
-            config = dryRun ? given : effectiveConfig(given)
+            config = effectiveConfig(given)
         } else {
             guard let relocated = try relocatedRoot(saved: saved), PathMatching.same(relocated, given.root) else {
                 throw CommandError("configured external root mismatch: expected \(saved.rootPath), found \(given.root)", exitCode: 78)
             }
-            config = given
+            config = withEarlierRoots(given, volumeUUID: saved.volumeUUID)
         }
         if !dryRun, fileManager.fileExists(atPath: config.root) {
             let detected = try detectVolume(of: config.root)
@@ -1032,7 +1066,7 @@ public struct MountActions {
                 unavailable.append(managedMount.id)
                 checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) storage path", detail: describe(error)))
                 // Report a mismatched backend from the inventory without probing the unsafe path.
-                if let attachments, !attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) {
+                if let attachments, !attachments.show(managedMount, probe: probe) {
                     checks.append(DoctorCheck(.fail, "Mount \(managedMount.id) uses configured sparsebundle", detail: managedMount.imagePath))
                 }
                 continue
@@ -1054,7 +1088,7 @@ public struct MountActions {
             checks.append(mountCheck(managedMount, mounts: mountEntries))
             // After a quick replug both tables can agree while the old mount still returns ENXIO.
             if mountEntries.entry(at: managedMount.mountPoint) == nil ||
-                !attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) ||
+                !attachments.show(managedMount, probe: probe) ||
                 isSymlink(managedMount.mountPoint) {
                 unavailable.append(managedMount.id)
             } else if probe.isDead(mountPoint: managedMount.mountPoint) {
@@ -1178,9 +1212,24 @@ public struct MountActions {
         dryRun: Bool,
         createImages: Bool,
         rollback: AdditionRollback? = nil,
-        onAttach: (String) -> Void = { _ in }
+        onAttach: (String) -> Void = { _ in },
+        onFailure: ((ManagedMount, Error) -> Void)? = nil
     ) throws -> [String] {
         var actions: [String] = []
+        if let onFailure {
+            for mount in mounts {
+                do {
+                    try Components.refuseLink(at: mount.mountPoint, below: config.home)
+                    try validateMountPaths(mount)
+                    try requireImage(mount)
+                    actions += try self.mount(managedMount: mount, dryRun: dryRun, rollback: nil, onAttach: onAttach)
+                } catch {
+                    try PowerWindow.check()
+                    onFailure(mount, error)
+                }
+            }
+            return actions
+        }
         for mount in mounts {
             try Components.refuseLink(at: mount.mountPoint, below: config.home)
             try validateMountPaths(mount)
@@ -1188,9 +1237,7 @@ public struct MountActions {
         if createImages {
             actions.append(contentsOf: try createSparsebundles(mounts: mounts, dryRun: dryRun))
         } else {
-            for managedMount in mounts where !fileManager.fileExists(atPath: managedMount.imagePath) {
-                throw CommandError("missing sparsebundle: \(managedMount.imagePath)", exitCode: 78)
-            }
+            for managedMount in mounts { try requireImage(managedMount) }
         }
         for managedMount in mounts {
             try PowerWindow.check()
@@ -1202,6 +1249,20 @@ public struct MountActions {
             )
         }
         return actions
+    }
+
+    private func requireImage(_ mount: ManagedMount) throws {
+        guard fileManager.fileExists(atPath: mount.imagePath) else {
+            throw CommandError("missing sparsebundle: \(mount.imagePath)", exitCode: 78)
+        }
+    }
+
+    /// One failure keeps its words. Only when every one needs the user, trying again is no use.
+    private func combined(_ failures: [(mount: ManagedMount, error: Error)]) -> Error {
+        guard failures.count > 1 else { return failures[0].error }
+        let codes = failures.map { ($0.error as? CommandError)?.exitCode ?? 70 }
+        return CommandError(failures.map { "\($0.mount.id): \(describe($0.error))" }.joined(separator: "\n"),
+                            exitCode: codes.first { $0 != 78 } ?? 78)
     }
 
     private struct ResolvedVolume {
@@ -1262,7 +1323,7 @@ public struct MountActions {
             let notes = PathMatching.same(root, saved.rootPath)
                 ? []
                 : ["volume \(saved.volumeUUID) is mounted somewhere else: using \(root.shellQuoted) for \(saved.rootPath.shellQuoted)"]
-            return ResolvedVolume(uuid: saved.volumeUUID, config: config.replacingRoot(root), notes: notes)
+            return ResolvedVolume(uuid: saved.volumeUUID, config: withEarlierRoots(config.replacingRoot(root), volumeUUID: saved.volumeUUID), notes: notes)
         }
 
         guard fileManager.fileExists(atPath: config.root) else {
@@ -1300,21 +1361,17 @@ public struct MountActions {
               let relative = saved.volumeRelativePath ?? Self.relativePath(belowVolumes: saved.rootPath) else {
             return nil
         }
-        let result = try runner.run(
-            "/usr/sbin/diskutil",
-            arguments: ["info", saved.volumeUUID],
-            environment: [:],
-            timeoutSeconds: 30
-        )
-        guard result.succeeded,
-              TextParsers.volumeUUID(fromDiskutilInfo: result.stdout)?.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame else {
+        // A copy of the disk has the same UUID, and the lookup below can name it instead.
+        if fileManager.fileExists(atPath: saved.rootPath), let here = try? detectVolume(of: saved.rootPath), here.relativePath == relative,
+           here.uuid.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame { return saved.rootPath }
+        guard let volume = try VolumeInfo.read(saved.volumeUUID, runner: runner),
+              volume.VolumeUUID?.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame else {
             return nil
         }
-        if TextParsers.volumeLocked(fromDiskutilInfo: result.stdout) {
+        if volume.Locked == true {
             throw CommandError("\(Self.lockedVolume): unlock the encrypted SSD in Finder or Disk Utility", exitCode: 69)
         }
-        guard let mountPoint = TextParsers.volumeMountPoint(fromDiskutilInfo: result.stdout),
-              mountPoint.hasPrefix("/") else {
+        guard let mountPoint = volume.MountPoint, mountPoint.hasPrefix("/") else {
             return nil
         }
         return relative.isEmpty ? mountPoint : "\(mountPoint)/\(relative)"
@@ -1346,13 +1403,7 @@ public struct MountActions {
             $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
         }
 
-        let result = try runner.run(
-            "/usr/sbin/diskutil",
-            arguments: ["info", device],
-            environment: [:],
-            timeoutSeconds: 30
-        )
-        let detectedUUID = result.succeeded ? TextParsers.volumeUUID(fromDiskutilInfo: result.stdout) : nil
+        let detectedUUID = try VolumeInfo.read(device, runner: runner)?.VolumeUUID
         guard let uuid = detectedUUID ?? (path.hasPrefix("/Volumes/") ? nil : "local:\(path)"), !uuid.isEmpty else {
             throw CommandError("cannot determine external volume UUID for \(path) (device \(device))", exitCode: 69)
         }
@@ -1383,7 +1434,7 @@ public struct MountActions {
             guard mounts.entry(at: managedMount.mountPoint) != nil else {
                 throw CommandError("mount did not appear after reconciliation: \(managedMount.mountPoint)", exitCode: 69)
             }
-            guard attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) else {
+            guard attachments.show(managedMount, probe: probe) else {
                 throw CommandError(
                     "mountpoint is mounted from a different backend: \(managedMount.mountPoint)",
                     exitCode: 78
@@ -1433,13 +1484,15 @@ public struct MountActions {
             snapshot.verifiedEjectionAt = verified
             snapshot.lastSleep = history
         }
+        snapshot.attachedRoots = attachedRoots(for: snapshot, previous: previous?.knownRoots)
         if let previous, previous.lastSleep == snapshot.lastSleep,
-           previous.verifiedEjectionAt == snapshot.verifiedEjectionAt,
+           previous.verifiedEjectionAt == snapshot.verifiedEjectionAt, previous.failures == snapshot.failures,
            previous.state == snapshot.state,
            previous.rootPath == snapshot.rootPath,
            previous.volumeUUID == snapshot.volumeUUID,
            previous.mountedIDs == snapshot.mountedIDs,
-           previous.lastError == snapshot.lastError {
+           previous.lastError == snapshot.lastError,
+           previous.attachedRoots == snapshot.attachedRoots {
             return
         }
         try MountLifecycleFiles.write(
@@ -1447,6 +1500,17 @@ public struct MountActions {
             config: config,
             fileManager: fileManager
         )
+    }
+
+    /// Written before the images are attached, so a later rename cannot come first.
+    private func attachedRoots(for snapshot: MountLifecycleSnapshot, previous: AttachedRoots?) -> AttachedRoots? {
+        guard let uuid = snapshot.volumeUUID, [.reconciling, .ready].contains(snapshot.state) else { return previous }
+        var paths = previous?.volumeUUID == uuid ? previous?.paths ?? [] : []
+        paths.removeAll { PathMatching.same($0, snapshot.rootPath) }
+        if !paths.isEmpty, let attached = try? state.attachments() {
+            paths.removeAll { attached.attachments(under: $0).isEmpty }
+        }
+        return AttachedRoots(volumeUUID: uuid, paths: paths + [snapshot.rootPath])
     }
 
     // Mounts may be reconciled long after installation. Recheck both sides even
@@ -1485,7 +1549,7 @@ public struct MountActions {
             let occupants = attachments.filter { attachment in
                 attachment.mountPoints.contains { PathMatching.same($0, managedMount.mountPoint) }
             }
-            let isConfiguredImage = attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)
+            let isConfiguredImage = attachments.show(managedMount, probe: probe)
             // Force is only for a mount that is proven dead: what a pulled disk leaves behind.
             // A dry run changes nothing, so it does not probe either.
             let isDead = !dryRun
@@ -1571,13 +1635,13 @@ public struct MountActions {
         dryRun: Bool
     ) throws -> [String] {
         var actions: [String] = []
+        let ours = attachments.attachments(of: managedMount, probe: probe)
         let root = root(of: managedMount)
         for attachment in attachments {
-            let isStale = PathMatching.same(attachment.imagePath, managedMount.imagePath)
-                ? !attachment.mountPoints.contains { PathMatching.same($0, managedMount.mountPoint) }
-                : attachment.mountPoints.isEmpty && isGone(attachment.imagePath)
-                    && Self.isImage(attachment.imagePath, of: managedMount, root: root)
-            guard isStale else { continue }
+            let isLeftover = attachment.mountPoints.isEmpty && isGone(attachment.imagePath)
+                && Self.isImage(attachment.imagePath, of: managedMount, root: root)
+            guard isLeftover || ours.contains(attachment),
+                  !attachment.mountPoints.contains(where: { PathMatching.same($0, managedMount.mountPoint) }) else { continue }
             actions.append(contentsOf: try eject(attachment, force: false, dryRun: dryRun))
         }
         return actions
@@ -1597,7 +1661,10 @@ public struct MountActions {
         guard mount.isDeviceSet, try state.mounts().entry(at: mount.mountPoint) != nil,
               try state.attachments().contains(attachment) else { return }
         do {
-            try EjectPreparation(runner: runner, timeout: 5).stopSimulators(at: mount.mountPoint)
+            // The SSD is gone, so only an Xcode of this Mac can help.
+            var prep = preparation(StorageConfig(root: root(of: mount), home: "/"), mounts: [])
+            prep.timeout = 5
+            try prep.stopSimulators(at: mount.mountPoint)
         } catch {
             // CoreSimulator can no longer read the set. Do not trap a dead image
             // indefinitely or try an unscoped shutdown against another set.
@@ -1627,58 +1694,19 @@ public struct MountActions {
                 }
             }
         }
-        return [releaser.plan(attachment, device: device, force: force)]
+        if force, !dryRun { onForcedRelease?(attachment) }
+        return [releaser.plan(attachment, device: device, at: nil, force: force)]
     }
 
     func unmount(managedMount: ManagedMount, dryRun: Bool, unlock: Bool = true) throws -> [String] {
         try rejectSymlink(managedMount.mountPoint)
-        let mounts = try state.mounts()
-        guard mounts.entry(at: managedMount.mountPoint) != nil else {
-            guard try state.attachments().attachments(of: managedMount.imagePath).isEmpty else {
-                throw CommandError("image still attached outside the managed mount. Check Disk Utility: \(managedMount.imagePath)", exitCode: 75)
-            }
+        guard let attachment = try release.attachment(of: managedMount) else {
             return ["not mounted \(managedMount.mountPoint.shellQuoted)"] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
         }
-
-        guard try state.attachments().contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) else {
-            throw CommandError("refusing to detach mountpoint from a different backend: \(managedMount.mountPoint)", exitCode: 78)
-        }
-
         try PowerWindow.check()
-        let command = images.ejectCommand(target: managedMount.mountPoint, force: false)
-        if !dryRun {
-            try ejectWhenIdle(managedMount, command)
-            guard try state.mounts().entry(at: managedMount.mountPoint) == nil else {
-                throw CommandError("still mounted after eject: \(managedMount.mountPoint)", exitCode: 78)
-            }
-            guard try state.attachments().attachments(of: managedMount.imagePath).isEmpty else {
-                throw CommandError("image still attached after eject: \(managedMount.imagePath)", exitCode: 75)
-            }
-        }
-        return [command.map(\.shellQuoted).joined(separator: " ")] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
-    }
-
-    /// macOS itself opens a volume for a moment, for example to index it. One refusal must not
-    /// undo a whole restore. Its messages differ, so only the image that is still there counts.
-    /// Never forced: a program that keeps a file open still stops this.
-    private func ejectWhenIdle(_ managedMount: ManagedMount, _ command: [String]) throws {
-        let deadline = Date() + ejectPatience
-        var step: () throws -> Void = { try runOrThrow(command) }
-        while true {
-            do { return try step() } catch {
-                guard Date() < deadline else { throw CommandError(describe(error), exitCode: 75) }
-            }
-            usleep(500_000)
-            try PowerWindow.check()
-            // The mount can change hands meanwhile. Look again before every try.
-            let attached = try state.attachments().attachments(of: managedMount.imagePath)
-            if try state.mounts().entry(at: managedMount.mountPoint) == nil {
-                // Unmounted, but the image itself was still busy.
-                step = { for attachment in attached { _ = try eject(attachment, force: false, dryRun: false) } }
-            } else if !attached.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) {
-                throw CommandError("refusing to detach mountpoint from a different backend: \(managedMount.mountPoint)", exitCode: 78)
-            }
-        }
+        if !dryRun { try release.release(managedMount, deadline: .now + .seconds(ejectPatience)) }
+        let plan = releaser.plan(attachment, device: attachment.wholeDisk ?? "", at: managedMount.mountPoint, force: false)
+        return [plan] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
     }
 
     /// On a folder that did not exist before the install. The mounted image hides it.
@@ -1892,7 +1920,7 @@ public struct MountActions {
     }
 
     private func backendCheck(_ managedMount: ManagedMount, attachments: [DiskImageAttachment]) -> DoctorCheck {
-        if attachments.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) {
+        if attachments.show(managedMount, probe: probe) {
             return DoctorCheck(.pass, "Mount \(managedMount.id) uses configured sparsebundle", detail: managedMount.imagePath)
         }
         if managedMount.id == "devices", isPhysicalExternalAPFS(managedMount.mountPoint) {
@@ -1906,14 +1934,11 @@ public struct MountActions {
     }
 
     private func isPhysicalExternalAPFS(_ mountPoint: String) -> Bool {
-        guard let result = try? runner.run("/usr/sbin/diskutil", arguments: ["info", mountPoint], environment: [:]),
-              result.succeeded,
-              TextParsers.isAPFS(fromDiskutilInfo: result.stdout) else {
+        guard let volume = try? VolumeInfo.read(mountPoint, runner: runner), volume.isAPFS else {
             return false
         }
 
-        let diskProtocol = TextParsers.diskProtocol(fromDiskutilInfo: result.stdout) ?? ""
-        let deviceLocation = TextParsers.deviceLocation(fromDiskutilInfo: result.stdout) ?? ""
+        let diskProtocol = volume.BusProtocol ?? ""
 
         if diskProtocol.localizedCaseInsensitiveContains("Disk Image") {
             return false
@@ -1924,7 +1949,7 @@ public struct MountActions {
             return true
         }
 
-        return !diskProtocol.isEmpty && deviceLocation.localizedCaseInsensitiveContains("External")
+        return !diskProtocol.isEmpty && volume.Internal == false
     }
 
     private func pathExists(_ path: String, label: String) -> DoctorCheck {

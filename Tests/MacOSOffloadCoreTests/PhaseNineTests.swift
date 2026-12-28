@@ -41,14 +41,13 @@ func phaseNineReplacementRequiresSuccessBeforeRemovingOriginal(_ failure: String
     #expect(!script.contains("--load") && !script.contains("e2e"))
 }
 
-@Test(arguments: ["FileVault: Yes (Locked)", "FileVault: Yes\nLocked: Yes"])
-func phaseNineLockedVolumeWaitsForUnlockAndNeverAttaches(_ state: String) throws {
+@Test func phaseNineLockedVolumeWaitsForUnlockAndNeverAttaches() throws {
     let c = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
     let saved = MountConfiguration(rootPath: c.root, volumeUUID: "LOCKED-ID", volumeRelativePath: "lab", components: ["archives"])
     try MountLifecycleFiles.write(configuration: saved, config: c, fileManager: .default)
     let runner = EngineRunner { _,args in
-        if args == ["info","LOCKED-ID"] {
-            return ProcessResult(exitCode: 0, stdout: "Volume UUID: LOCKED-ID\n\(state)\nMounted: No\n", stderr: "")
+        if args == ["info", "-plist", "LOCKED-ID"] {
+            return diskInfo(["VolumeUUID": "LOCKED-ID", "FileVault": true, "Locked": true, "MountPoint": ""])
         }
         return nil
     }

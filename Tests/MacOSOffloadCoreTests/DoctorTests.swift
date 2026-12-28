@@ -57,15 +57,7 @@ import Testing
             stdout: "image-path      : \(config.cacheImage)\n",
             stderr: ""
         ),
-        "/usr/sbin/diskutil": ProcessResult(
-            exitCode: 0,
-            stdout: """
-            Volume Name:              XcodeSimulatorDevicesAPFS
-            File System Personality:  APFS
-            Owners:                   Enabled
-            """,
-            stderr: ""
-        )
+        "/usr/sbin/diskutil": diskInfo(["VolumeName": "XcodeSimulatorDevicesAPFS", "FilesystemType": "apfs"])
     ])
 
     let report = Doctor(runner: runner).run(

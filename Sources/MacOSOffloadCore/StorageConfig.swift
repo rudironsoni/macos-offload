@@ -24,6 +24,9 @@ public struct StorageConfig: Codable, Equatable, Sendable {
     public let mountSystemHelperPath: String
     public let mountUserLaunchAgentPath: String
     public let mountSystemLaunchDaemonPath: String
+    /// Where the root was while images that are still attached got attached. macOS lists them there,
+    /// even after the disk got another name. See `AttachedRoots`.
+    var earlierRoots: [String]?
 
     public init(
         root: String,
@@ -193,9 +196,7 @@ public enum RootResolver {
 
         if let volumeUUID,
            !volumeUUID.isEmpty,
-           let result = try? runner.run("/usr/sbin/diskutil", arguments: ["info", volumeUUID], environment: [:]),
-           result.succeeded,
-           let mountPoint = TextParsers.volumeMountPoint(fromDiskutilInfo: result.stdout),
+           let mountPoint = (try? VolumeInfo.read(volumeUUID, runner: runner))?.MountPoint,
            !mountPoint.isEmpty {
             return mountPoint
         }

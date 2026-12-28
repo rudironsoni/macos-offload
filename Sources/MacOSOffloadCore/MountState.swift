@@ -83,6 +83,23 @@ public extension Array where Element == DiskImageAttachment {
         }
     }
 
+    /// The attachments of our image. One that macOS lists at an earlier place of the disk counts too,
+    /// if its mount answers: what an unplug left behind looks the same, but is dead.
+    internal func attachments(of mount: ManagedMount, probe: MountProbing) -> [DiskImageAttachment] {
+        filter { attachment in
+            if PathMatching.same(attachment.imagePath, mount.imagePath) { return true }
+            let earlier = mount.earlierImagePaths ?? []
+            return earlier.contains { PathMatching.same(attachment.imagePath, $0) }
+                && !attachment.mountPoints.contains { probe.isDead(mountPoint: $0) }
+        }
+    }
+
+    /// Our image is mounted where it belongs.
+    internal func show(_ mount: ManagedMount, probe: MountProbing) -> Bool {
+        let here = filter { $0.mountPoints.contains { PathMatching.same($0, mount.mountPoint) } }
+        return !here.attachments(of: mount, probe: probe).isEmpty
+    }
+
     func attachments(under directory: String) -> [DiskImageAttachment] {
         filter { PathMatching.isDescendant($0.imagePath, of: directory) }
     }

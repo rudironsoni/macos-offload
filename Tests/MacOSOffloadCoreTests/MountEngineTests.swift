@@ -207,7 +207,7 @@ import Testing
         // Like the real tool: a plain folder is not a disk, a device node or mount point is.
         return target == config.root
             ? ProcessResult(exitCode: 1, stdout: "", stderr: "Could not find disk: \(target)")
-            : ProcessResult(exitCode: 0, stdout: "   Volume UUID:               REAL-UUID\n", stderr: "")
+            : diskInfo(["VolumeUUID": "REAL-UUID"])
     }
 
     #expect(throws: CommandError.self) {   // still fails later: nothing really mounts
@@ -420,7 +420,7 @@ final class LockedBox<Value>: @unchecked Sendable {
     }
     try? engineUnlock(config)
 
-    #expect(error?.exitCode == 78)
+    #expect(error?.exitCode == 69, "the other parts, which this fake never mounts, can work later")
     #expect(error?.message.contains("different backend") == true)
     #expect(error?.message.contains("renamed") == true)
     #expect(!runner.commands.contains { $0.contains("eject") })
