@@ -260,6 +260,12 @@ func phaseSixRealImageDetachesForSleepAndReattachesOnWake() throws {
     for (id,name) in [("docker","com.docker.backend"),("orbstack","OrbStack Helper"),("colima","limactl"),("android-avd","qemu-system-aarch64")] {
         let c = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
         let uuid = "local:" + c.root
+        let settings = ["docker": ("Library/Group Containers/group.com.docker/settings-store.json", "DataFolder"), "orbstack": (".orbstack/vmconfig.json", "data_dir")]
+        if let (file, key) = settings[id] {
+            let path = c.home + "/" + file
+            try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            try Data(#"{"\#(key)":"\#(c.root)/VM"}"#.utf8).write(to: URL(fileURLWithPath: path))
+        }
         try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: c.root, volumeUUID: uuid, components: [id]),
                                       config: c, fileManager: .default)
         let info = try PropertyListSerialization.data(fromPropertyList: ["Internal": false, "VolumeUUID": uuid,

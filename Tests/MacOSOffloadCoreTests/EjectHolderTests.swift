@@ -158,8 +158,23 @@ func aFailedLookupOfOpenFilesNeverBlocksAnEject(_ code: Int32) throws {
 /// no component of this install.
 @Test(arguments: ["docker", "orbstack"], [true, false])
 func aRunningVMWithItsDiskOnTheSSDStopsAnyEject(_ id: String, onDisk: Bool) throws {
+    for components in [["archives"], ["archives", id]] {
+        try checkRunningVM(id, onDisk: onDisk, components: components)
+    }
+}
+
+/// The component alone says nothing: the product moves its disk only when its user tells it to.
+@Test(arguments: ["docker", "orbstack"])
+func aRunningVMThatWasNeverMovedDoesNotStopAnEject(_ id: String) throws {
     let seen = LockedBox(Seen())
-    let world = try ejectWorld(seen)
+    let world = try ejectWorld(seen, components: ["archives", id])
+    seen.update { $0.processes = [(50, id == "docker" ? "/Applications/Docker.app/Contents/MacOS/com.docker.backend" : "/Applications/OrbStack.app/Contents/MacOS/OrbStack Helper")] }
+    _ = try world.eject()
+}
+
+private func checkRunningVM(_ id: String, onDisk: Bool, components: [String]) throws {
+    let seen = LockedBox(Seen())
+    let world = try ejectWorld(seen, components: components)
     let folder = onDisk ? world.config.root + "/VM" : world.config.home + "/VM"
     let (file, json) = id == "docker" ? ("Library/Group Containers/group.com.docker/settings-store.json", #"{"DataFolder":"\#(folder)"}"#)
         : (".orbstack/vmconfig.json", #"{"data_dir":"\#(folder)"}"#)

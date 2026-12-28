@@ -338,7 +338,9 @@ extension MountActions {
             let table = try state.mounts()
             let mounts = installed.filter { table.entry(at: $0.mountPoint) != nil }
             _ = try verifiedMountedIDs(mounts: mounts)
-            let vms = (saved.components ?? []) + ["docker", "orbstack"].filter { id in
+            // These products move their disk themselves, so only their own settings say where it is.
+            let products = ["docker", "orbstack"]
+            let vms = (saved.components ?? []).filter { !products.contains($0) } + products.filter { id in
                 guard let data = VMData.location(id, home: config.home) else { return false }
                 return PathMatching.same(data, volume.MountPoint) || PathMatching.isDescendant(data, of: volume.MountPoint)
             }
