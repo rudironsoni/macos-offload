@@ -377,7 +377,7 @@ private func run(_ executable: String, _ arguments: [String], input: String? = n
 }
 
 /// The products folder holds the test bundle and the executable side by side.
-private func builtTool() -> String? {
+func builtTool() -> String? {
     var folder = URL(fileURLWithPath: Bundle(for: ReviewRecordingRunner.self).bundlePath)
     for _ in 0..<4 {
         folder = folder.deletingLastPathComponent()

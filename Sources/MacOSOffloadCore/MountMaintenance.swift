@@ -22,19 +22,18 @@ extension MountActions {
             let images = try mounts.map { try requireDetached($0, config: config) }
             return try zip(mounts, images).map { mount, original in
                 if dryRun { return "would compact \(mount.imagePath)" }
-                return try compactDetached(mount, original, config: config)
+                return try compactDetached(mount, original, before: DiskUsage.bytes(mount.imagePath), config: config)
             }
         }
         if dryRun { return try work() }
         return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
     }
 
-    private func compactDetached(_ mount: ManagedMount, _ original: stat, config: StorageConfig) throws -> String {
+    private func compactDetached(_ mount: ManagedMount, _ original: stat, before: Int64, config: StorageConfig) throws -> String {
         let current = try requireDetached(mount, config: config)
         guard original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
             throw CommandError("image changed before compaction: \(mount.imagePath)", exitCode: 78)
         }
-        let before = DiskUsage.bytes(mount.imagePath)
         // A large image can take hours. Stopping it halfway frees nothing.
         try runOrThrow(DiskImageTool.compactCommand(imagePath: mount.imagePath), timeoutSeconds: .infinity)
         return "compacted \(mount.imagePath), freed \(DiskUsage.text(before - DiskUsage.bytes(mount.imagePath)))"
@@ -53,6 +52,8 @@ extension MountActions {
         }
         try requireIdle(mounted, table: table, config: config)
 
+        // Before the detach, because that can already give space back.
+        let sizes = mounts.map { DiskUsage.bytes($0.imagePath) }
         var detached: [ManagedMount] = []
         var results: [String] = []
         var failure: Error?
@@ -62,7 +63,9 @@ extension MountActions {
                 _ = try unmount(managedMount: mount, dryRun: false, unlock: false)
             }
             let images = try mounts.map { try requireDetached($0, config: config) }
-            for (mount, original) in zip(mounts, images) { results.append(try compactDetached(mount, original, config: config)) }
+            for (index, mount) in mounts.enumerated() {
+                results.append(try compactDetached(mount, images[index], before: sizes[index], config: config))
+            }
         } catch { failure = error }
         // Whatever happened, nothing may stay detached.
         var problems: [String] = []

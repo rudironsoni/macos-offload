@@ -14,7 +14,8 @@ public enum MountStatusFormatter {
             return report.checks.filter { $0.status != .pass }.map(\.humanLine) + history
         }
         if let lifecycle = report.lifecycle, lifecycle.state != .ready {
-            let detail = lifecycle.lastError.map { ": \($0)" } ?? ""
+            let interrupted = ": still running, or interrupted. If nothing runs, run macos-offload mounts repair"
+            let detail = lifecycle.lastError.map { ": \($0)" } ?? (lifecycle.state == .reconciling ? interrupted : "")
             return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"] + localProblems(report) + history
         }
         let problemChecks = report.checks.filter { $0.status != .pass }

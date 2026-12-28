@@ -1094,12 +1094,24 @@ public struct MountActions {
                     )
                 )
                 if !dryRun {
+                    // A stop halfway leaves an image without a file system. Under its own name
+                    // every later repair would take it for a good one.
+                    let partial = parent + "/" + managedMount.id + ".partial.sparsebundle"
+                    if try StorageTransfer.info(partial) != nil {
+                        for attachment in try state.attachments().attachments(of: partial) {
+                            _ = try eject(attachment, force: false, dryRun: false)
+                        }
+                        try StorageTransfer.removeTree(partial, using: fileManager)
+                    }
                     try images.create(
-                        imagePath: managedMount.imagePath,
+                        imagePath: partial,
                         size: managedMount.defaultSize,
                         volumeName: managedMount.volumeName,
                         fileManager: fileManager
                     )
+                    if fileManager.fileExists(atPath: partial) {
+                        try StorageTransfer.renameExclusive(partial, managedMount.imagePath)
+                    }
                 }
             }
         }

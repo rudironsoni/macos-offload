@@ -321,7 +321,19 @@ extension MountActions {
                 plans.append("Recorded completed steps for \(journal.completed.joined(separator: ", "))")
             }
             let identity = journal.previous ?? MountConfiguration(rootPath: journal.root, volumeUUID: journal.volumeUUID)
-            let target = config.replacingRoot(try relocatedRoot(saved: identity) ?? journal.root)
+            let found = try relocatedRoot(saved: identity)
+            let target = config.replacingRoot(found ?? journal.root)
+            if found == nil, try StorageTransfer.info(target.root) == nil {
+                // The local folders of an install were only moved aside on this Mac.
+                guard journal.kind == .install else {
+                    throw CommandError("The SSD is not connected. Connect the SSD to undo the interrupted \(journal.kind.rawValue).", exitCode: 69)
+                }
+                plans.append("The SSD is not connected. Put the local folders back without the SSD")
+                try requireNothingAttached(journal, target)
+                if dryRun { return plans }
+                try requireIdle(target, moving: journal.ids)
+                return try plans + undo(journal, target, withoutDisk: true)
+            }
             guard try detectVolume(of: target.root).uuid.caseInsensitiveCompare(journal.volumeUUID) == .orderedSame else {
                 throw CommandError("recovery volume UUID mismatch", exitCode: 78)
             }
@@ -332,7 +344,26 @@ extension MountActions {
         return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
     }
 
-    private func undo(_ journal: MountOperation, _ config: StorageConfig) throws -> [String] {
+    private func requireNothingAttached(_ journal: MountOperation, _ config: StorageConfig) throws {
+        let table = try state.mounts()
+        let attached = try state.attachments()
+        for mount in Components.mounts(ids: journal.ids, config: config) {
+            guard table.entry(at: mount.mountPoint) == nil, attached.attachments(of: mount.imagePath).isEmpty else {
+                throw CommandError("\(mount.id) is still attached. Connect the SSD, or restart the Mac, and try again.", exitCode: 75)
+            }
+        }
+    }
+
+    /// Files that somebody wrote to the folder after the original was moved aside. They stay on
+    /// this Mac under a name of their own.
+    private func setAside(_ path: String) throws -> String? {
+        guard try StorageTransfer.info(path) != nil, try !StorageTransfer.entries(path).isEmpty else { return nil }
+        let aside = path + ".new-" + UUID().uuidString
+        try StorageTransfer.renameExclusive(path, aside)
+        return "Your original folder is back at \(path). Files that were added there meanwhile are now in \(aside). Compare the two and delete what you do not need."
+    }
+
+    private func undo(_ journal: MountOperation, _ config: StorageConfig, withoutDisk: Bool = false) throws -> [String] {
         try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
         if let current = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) {
             let expectedRoot = journal.previous?.rootPath ?? journal.root
@@ -358,7 +389,9 @@ extension MountActions {
                         guard try StorageTransfer.info(stage)?.st_ino == original else {
                             throw CommandError("original missing or changed: \(stage)")
                         }
+                        let note = try setAside(path)
                         try StorageTransfer.publish(stage, at: path)
+                        if let note { notes.append(note) }
                     }
                 } else if journal.kind == .restore, let inode = journal.staged[mount.id] {
                     if try state.mounts().entry(at: path) == nil, try StorageTransfer.info(path)?.st_ino == inode {
@@ -379,6 +412,7 @@ extension MountActions {
                 notes.append("The backup of this attempt stays on the SSD: \(copies.joined(separator: ", ")). Delete it yourself after you check that your local folders are complete.")
             }
         }
+        if withoutDisk { notes.append("Backups and new images of this attempt stay on the SSD. A later install uses the images again.") }
         guard failures.isEmpty else { throw CommandError((failures + notes).joined(separator: "\n")) }
         if let previous = journal.previous {
             try MountLifecycleFiles.write(configuration: previous, config: config, fileManager: fileManager)
@@ -418,9 +452,11 @@ extension MountActions {
         if let previous = journal.previous {
             let original = Components.mounts(ids: try Components.installedIDs(saved: previous), config: config)
             let verified = try? verifiedMountedIDs(mounts: original)
-            try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: verified == nil ? .failed : .ready,
+            let failed: MountLifecycleState = withoutDisk ? .waitingForVolume : .failed
+            let advice = withoutDisk ? "\(Self.rootUnavailable): \(config.root)" : "Run mounts repair to reconnect the previous installation."
+            try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: verified == nil ? failed : .ready,
                 rootPath: config.root, volumeUUID: previous.volumeUUID, mountedIDs: verified ?? [],
-                lastError: verified == nil ? "Run mounts repair to reconnect the previous installation." : nil), config: config)
+                lastError: verified == nil ? advice : nil), config: config)
         }
         try journal.finish(config)
         // The agent refuses to work while a journal exists, so start it last.
