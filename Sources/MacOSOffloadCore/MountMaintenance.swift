@@ -7,7 +7,7 @@ extension MountActions {
         func work() throws -> [String] {
             try MountOperation.requireClear(given)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
-                throw CommandError("no managed images installed", exitCode: 78)
+                throw try notInstalled(given)
             }
             let ids = try Components.installedIDs(saved: saved)
             let config = try resolvedConfig(given)

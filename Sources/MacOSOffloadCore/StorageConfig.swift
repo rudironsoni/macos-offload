@@ -181,7 +181,8 @@ public enum RootResolver {
         explicitRoot: String?,
         home: String? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        runner: CommandRunning = SystemCommandRunner()
+        runner: CommandRunning = SystemCommandRunner(),
+        state: MountStateReading? = nil
     ) throws -> String {
         if let explicitRoot, !explicitRoot.isEmpty {
             return explicitRoot
@@ -210,6 +211,9 @@ public enum RootResolver {
             return saved.rootPath
         }
 
+        if let home, let missing = try MissingSavedState.find(home: home, root: nil, state: state ?? MountStateFactory.matching(runner)) {
+            throw missing.error
+        }
         throw CommandError("no disk is set up for \(home ?? "this user"). Run macos-offload setup, or pass --root PATH or set MACOS_OFFLOAD_ROOT.", exitCode: 78)
     }
 }

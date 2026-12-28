@@ -33,7 +33,7 @@ import Testing
         validateSimctl: false
     )
 
-    #expect(report.passed)
+    #expect(report.checks.filter { $0.status == .fail }.map(\.label) == [MissingSavedState.label])
     #expect(report.checks.contains(DoctorCheck(.pass, "CoreSimulator Devices uses managed sparsebundle backend", detail: config.deviceStoreImage)))
 }
 
@@ -99,7 +99,7 @@ import Testing
         validateSimctl: false
     )
 
-    #expect(report.passed)
+    #expect(report.checks.filter { $0.status == .fail }.map(\.label) == [MissingSavedState.label])
     #expect(!report.checks.contains { $0.label.contains("CoreSimulator Caches") })
 }
 
@@ -180,7 +180,7 @@ import Testing
         validateSimctl: true
     )
 
-    #expect(report.passed)
+    #expect(report.checks.filter { $0.status == .fail }.map(\.label) == [MissingSavedState.label])
     #expect(report.checks.contains(DoctorCheck(.warn, "No simulator runtime is installed", detail: "simulators need one: Xcode > Settings > Components")))
 }
 

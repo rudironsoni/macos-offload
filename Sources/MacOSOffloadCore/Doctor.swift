@@ -93,6 +93,8 @@ public struct Doctor {
         } catch {
             return DoctorReport(checks: [DoctorCheck(.fail, "Saved installation", detail: actions.describe(error))])
         }
+        // Images that cannot be listed have a check of their own.
+        if let missing = try? actions.missingSavedState(given) { checks.append(missing.check) }
         let onlyTools = saved?.components?.allSatisfy { Self.isTool($0, config: given) } == true
         if let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(given) { checks.append(warning) }
         let config: StorageConfig

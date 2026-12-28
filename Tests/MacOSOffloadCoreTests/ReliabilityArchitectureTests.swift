@@ -113,7 +113,9 @@ import Testing
 }
 
 @Test func uninstallAllIncludesUserMountDetachment() throws {
-    let config = StorageConfig(root: "/Volumes/ExternalXcode", home: "/Users/rudi")
+    let config = StorageConfig(root: "/Volumes/ExternalXcode", home: try reliabilityTemporaryDirectory())
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: config.root, volumeUUID: "A"),
+                                  config: config, fileManager: .default)
     let runner = ReliabilityHandlerRunner { executable, _, _ in
         switch executable {
         case "/sbin/mount":

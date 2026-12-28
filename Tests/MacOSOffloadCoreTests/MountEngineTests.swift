@@ -542,6 +542,8 @@ final class LockedBox<Value>: @unchecked Sendable {
 
 @Test func uninstallGoesOnAfterOneFailedUnmountAndUnlocksTheRest() throws {
     let (config, _) = try engineFixture()
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: config.root, volumeUUID: "local:" + config.root),
+                                  config: config, fileManager: .default)
     for mount in ManagedMounts.classic(config: config) {
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: mount.mountPoint)
     }

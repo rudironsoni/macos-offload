@@ -258,6 +258,8 @@ public struct MountActions {
     ) throws -> [String] {
         let work = {
             try MountOperation.requireClear(config)
+            // This saves the three of an old version. Never forget anything else that is there.
+            if let missing = try missingSavedState(config), missing.isMoreThanClassic { throw missing.error }
             let actions = try reconcileLocked(config: config, dryRun: dryRun, createImages: createImages, selection: nil)
             if !dryRun { try requireFolders(config) }
             return actions
@@ -667,7 +669,7 @@ public struct MountActions {
         let work: () throws -> [String] = {
             try MountOperation.requireClear(given)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
-                throw CommandError("nothing is installed for \(given.home)", exitCode: 78)
+                throw try notInstalled(given)
             }
             let installed = try Components.installedIDs(saved: saved)
             // Checks the names. The profile is irrelevant here, so every tier may be named.
@@ -759,6 +761,10 @@ public struct MountActions {
             }
         }
         let work = {
+            if scope != .system {
+                try MountOperation.requireClear(config)
+                if let missing = try missingSavedState(config) { throw missing.error }
+            }
             if !dryRun, scope != .system, !unload, try agentIsLoaded(config: config) {
                 throw CommandError("the mount agent is loaded. Run mounts uninstall --scope user --unload", exitCode: 78)
             }
@@ -943,6 +949,11 @@ public struct MountActions {
         do {
             try MountOperation.requireClear(config)
             let statuses = try componentStatuses(config: config)
+            // Images that cannot be listed have a check of their own.
+            if let missing = try? missingSavedState(config) {
+                return MountStatusReport(checks: [missing.check] + localChecks(config: config),
+                                         lifecycle: MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager), components: statuses)
+            }
             var unavailable: [String] = []
             var lifecycle = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
             let current: StorageConfig

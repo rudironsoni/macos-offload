@@ -220,7 +220,7 @@ extension MountActions {
         func work() throws -> [String] {
             try MountOperation.requireClear(given)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
-                throw CommandError("nothing is installed for \(given.home)", exitCode: 78)
+                throw try notInstalled(given)
             }
             let config = try resolvedConfig(given)
             try StorageTransfer.checkAPFS(config.root)
