@@ -71,3 +71,60 @@ func aCopyOfTheDescriptorDoesNotKeepTheLock(_ reason: String) throws {
     try #require(copies.value.count == 1)
     try LifecycleLock(config: config).acquire(timeoutSeconds: 0)
 }
+
+/// Another process: a lock on a descriptor of its own, and what its process writes into the file.
+final class OtherHolder {
+    private let descriptor: Int32
+
+    init(_ config: StorageConfig, shared: Bool = false, note: String = "") throws {
+        try FileManager.default.createDirectory(atPath: config.applicationSupportDirectory, withIntermediateDirectories: true)
+        descriptor = open(config.mountLockPath, O_CREAT | O_RDWR, 0o600)
+        try #require(flock(descriptor, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) == 0)
+        ftruncate(descriptor, 0)
+        pwrite(descriptor, note, note.utf8.count, 0)
+    }
+
+    func release() { flock(descriptor, LOCK_UN) }
+    deinit { close(descriptor) }
+}
+
+@Test func aLongWaitForTheLockSaysOnceWhoHasIt() throws {
+    let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    let said = LockedBox<[String]>([])
+    func wait(_ seconds: TimeInterval) {
+        LifecycleLock.$say.withValue({ line in said.update { $0.append(line) } }) {
+            LifecycleLock.$patience.withValue(0.2) {
+                #expect(throws: CommandError.self) { try LifecycleLock(config: config).acquire(timeoutSeconds: seconds) }
+            }
+        }
+    }
+    let holder = try OtherHolder(config, note: "\(getpid()) macos-offload mounts repair")
+    wait(0.1)
+    #expect(said.value.isEmpty)
+    wait(0.6)
+    #expect(said.value == ["Waiting for macos-offload mounts repair (PID \(getpid())) to finish..."])
+    holder.release()
+
+    // Its process ended without a word, so the note says nothing about who has the lock now.
+    said.update { $0 = [] }
+    let next = try OtherHolder(config, note: "999999 macos-offload mounts repair")
+    wait(0.6)
+    #expect(said.value == ["Waiting for another macos-offload operation to finish..."])
+    next.release()
+}
+
+@Test func theLockNamesItsHolderWithoutArguments() throws {
+    let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    #expect(LifecycleLock.name(["/opt/bin/macos-offload", "mounts", "repair", "--root", "/Volumes/Private"]) == "macos-offload mounts repair")
+    #expect(LifecycleLock.name(["/opt/bin/macos-offload", "eject", "/Volumes/Private"]) == "macos-offload eject")
+    let lock = LifecycleLock(config: config)
+    try lock.acquire()
+    #expect(try String(contentsOfFile: config.mountLockPath, encoding: .utf8).hasPrefix("\(getpid()) "))
+    #expect(LifecycleLock.isHeldHere(config))
+    lock.release()
+    #expect(try String(contentsOfFile: config.mountLockPath, encoding: .utf8).isEmpty)
+    #expect(!LifecycleLock.isHeldHere(config))
+    let other = try OtherHolder(config)
+    #expect(!LifecycleLock.isHeldHere(config))
+    other.release()
+}
