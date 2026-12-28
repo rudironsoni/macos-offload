@@ -308,7 +308,7 @@ public enum Components {
     ]
 
     /// The setting that makes the tool use another folder than `path`, in words. Nil when it uses `path`.
-    static func otherFolder(_ id: String, than path: String, home: String, environment: [String: String]) -> String? {
+    static func otherFolder(_ id: String, than path: String, home: String, environment: [String: String]) -> (reason: String, advice: String)? {
         let files = FileManager.default
         for setting in folderSettings[id] ?? [] {
             let value: String = setting.isFolder ? home + setting.name.dropFirst() : environment[setting.name] ?? ""
@@ -316,7 +316,8 @@ public enum Components {
             if setting.condition == .usualFolderIsMissing, files.fileExists(atPath: path) { continue }
             if setting.isFolder || setting.condition == .folderExists, !files.fileExists(atPath: value) { continue }
             if isSame(value + setting.ending, path) { return nil }
-            return setting.isFolder ? "\(value) exists" : "\(setting.name) is set to \(value)"
+            return setting.isFolder ? ("\(value) exists", "move that folder to \(path) first")
+                : ("\(setting.name) is set to \(value)", "remove that setting")
         }
         return nil
     }
@@ -336,8 +337,8 @@ public enum Components {
         var (target, notes) = plan
         for id in plan.target where !installed.contains(id) {
             guard let path = mounts(ids: [id], config: config).first?.mountPoint,
-                  let reason = otherFolder(id, than: path, home: config.home, environment: settings) else { continue }
-            let what = "\(reason), so \(id) does not use \(path)"
+                  let other = otherFolder(id, than: path, home: config.home, environment: settings) else { continue }
+            let what = "\(other.reason), so \(id) does not use \(path)"
             guard named.contains(id) else {
                 target.removeAll { $0 == id }
                 notes.append("Skip \(id): \(what). It stays as it is.")
@@ -348,7 +349,7 @@ public enum Components {
                 throw CommandError("cannot move \(id): \(what). A new folder there can hide your virtual machines. "
                     + "Leave \(id) out, or move the folder that it uses to \(path) first", exitCode: 78)
             }
-            notes.append("Warning: \(what). Only \(path) goes to the SSD.")
+            notes.append("Warning: \(what). Only \(path) goes to the SSD. To use it, \(other.advice).")
         }
         guard !target.isEmpty else { throw CommandError("no component is left to install", exitCode: 64) }
         return (target, notes)
@@ -361,9 +362,17 @@ public enum Components {
         let folder = (link.path as NSString).deletingLastPathComponent
         let target = link.target.hasPrefix("/") ? link.target : PathMatching.normalized(folder + "/" + link.target)
         let remove = "rm \(link.path.shellQuoted)"
-        let command = FileManager.default.fileExists(atPath: target) ? remove + " && mv \(target.shellQuoted) \(link.path.shellQuoted)" : remove
+        var info = stat(), own = stat()
+        let exists = stat(target, &info) == 0
+        let command = exists ? remove + " && mv \(target.shellQuoted) \(link.path.shellQuoted)" : remove
+        var note = ""
+        if !exists {
+            note = "\(target) is not there now. Connect its disk and try again, or its files stay there. "
+        } else if stat(folder, &own) == 0, own.st_dev != info.st_dev {
+            note = "It is on another disk, and step 2 copies it to this Mac. Check the free space first. "
+        }
         throw CommandError("\(link.path) is a link to \(target). macos-offload mounts nothing through a symlink, because it could not find the mount again. "
-            + "Put the real folder there: 1. Restart the Mac, so that nothing is mounted in it. 2. In Terminal, run: \(command) "
+            + note + "Put the real folder there: 1. Restart the Mac, so that nothing is mounted in it. 2. In Terminal, run: \(command) "
             + "3. Run macos-offload mounts repair --load", exitCode: 78)
     }
 

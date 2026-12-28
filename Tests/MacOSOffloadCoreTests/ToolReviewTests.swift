@@ -69,7 +69,7 @@ func aToolWithAnotherFolderIsNamed(id: String, variable: String, ending: String)
     let path = try #require(Components.mounts(ids: [id], config: world.config).first?.mountPoint)
     // By name it is installed, with one line about it.
     let lines = try install(world, only(id), [variable: "/elsewhere"]).filter { $0.contains("/elsewhere") }
-    #expect(lines.count == 1 && lines.first?.contains(variable) == true && lines.first?.contains(path) == true, "\(lines)")
+    #expect(lines.count == 1 && lines.first?.contains("remove that setting") == true && lines.first?.contains(variable) == true && lines.first?.contains(path) == true, "\(lines)")
     #expect(world.attached == [id])
     // An install that has it keeps it.
     _ = try install(world, .none, [variable: "/elsewhere"])
@@ -163,6 +163,51 @@ func aToolWithAnotherFolderIsNamed(id: String, variable: String, ending: String)
     _ = try world.install()
     #expect(world.attached.sorted() == ["archives", "derived-data", "devices"])
     #expect(try String(contentsOfFile: link + "/Xcode/file", encoding: .utf8) == "kept")
+}
+
+/// The steps copy the files to this Mac when they are on another disk, and that disk can be away.
+@Test func aLinkedFolderOnAnotherDiskIsExplained() throws {
+    func refusal(_ target: String) throws -> String {
+        let home = try engineTemporaryDirectory()
+        try fm.createDirectory(atPath: home + "/Library", withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: home + "/Library/Developer", withDestinationPath: target)
+        let error = #expect(throws: CommandError.self) { try Components.refuseLink(at: home + "/Library/Developer/Xcode/Archives", below: home) }
+        return error?.message ?? ""
+    }
+    // /dev is another file system on every Mac.
+    let other = try refusal("/dev"), away = try refusal("/Volumes/Gone/Developer"), same = try refusal(try engineTemporaryDirectory())
+    #expect(other.contains("free space") && other.contains("&& mv /dev "), "\(other)")
+    #expect(away.contains("Connect its disk") && away.contains("/Volumes/Gone/Developer") && !away.contains("&& mv"), "\(away)")
+    #expect(!same.contains("free space") && !same.contains("Connect its disk"), "\(same)")
+}
+
+/// The files come back to a folder that the install made, and the empty one leaves.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func filesComeBackToAFolderThatTheInstallMade() throws {
+    let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    let actions = MountActions()
+    defer {
+        for mount in ManagedMounts.catalogue(config: config) where (try? actions.state.mounts().entry(at: mount.mountPoint)) != nil {
+            _ = try? actions.unmount(managedMount: mount, dryRun: false)
+        }
+    }
+    let ids = ComponentRequest(profile: .yolo, only: ["nvm", "ollama"])
+    let nvm = config.home + "/.nvm", ollama = config.home + "/.ollama/models"
+    func install() throws {
+        _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false, components: ids)
+        #expect(try StorageTransfer.info(nvm)?.st_dev != StorageTransfer.info(config.home)?.st_dev)
+    }
+    try install()
+    try write("mine", to: nvm + "/file")
+    _ = try actions.uninstall(config: config, scope: .user, unload: false, dryRun: false)
+    #expect(!fm.fileExists(atPath: nvm) && !fm.fileExists(atPath: ollama))
+    try install()
+    #expect(try String(contentsOfFile: nvm + "/file", encoding: .utf8) == "mine")
+    _ = try actions.restore(config: config, dryRun: false)
+    #expect(try String(contentsOfFile: nvm + "/file", encoding: .utf8) == "mine")
+    #expect(try StorageTransfer.info(nvm)?.st_dev == StorageTransfer.info(config.home)?.st_dev)
+    // The restored folder is the user's.
+    #expect(getxattr(nvm, "io.github.rudironsoni.macos-offload.made-here", nil, 0, 0, XATTR_NOFOLLOW) < 0)
 }
 
 // MARK: - launchers
