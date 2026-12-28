@@ -117,8 +117,7 @@ public struct StorageActions {
     private func write(_ template: ShimTemplate, at path: String, config: StorageConfig, toolPath: String) throws {
         let stage = config.shimDirectory + "/.offload-" + UUID().uuidString
         defer { unlink(stage) }
-        if toolPath.hasPrefix("/"), (toolPath as NSString).lastPathComponent == "macos-offload",
-           let home = WrapperCall(path: path)?.home, PathMatching.same(home, config.home) {
+        if Self.canLink(path, config: config, toolPath: toolPath) {
             try fileManager.createSymbolicLink(atPath: stage, withDestinationPath: toolPath)
         } else {
             try template.body.write(toFile: stage, atomically: true, encoding: .utf8)
@@ -127,6 +126,24 @@ public struct StorageActions {
         guard try Self.isOurs(template.name, config: config) != false, rename(stage, path) == 0 else {
             throw CommandError("cannot update \(path)", exitCode: 78)
         }
+    }
+
+    private static func canLink(_ path: String, config: StorageConfig, toolPath: String) -> Bool {
+        guard toolPath.hasPrefix("/"), (toolPath as NSString).lastPathComponent == "macos-offload",
+              let home = WrapperCall(path: path)?.home else { return false }
+        return PathMatching.same(home, config.home)
+    }
+
+    /// What to say after `install-shims` when nothing is installed. A link reads the disk from
+    /// the saved configuration, so until there is one it uses no disk.
+    public func shimNotice(config: StorageConfig, toolPath: String) throws -> [String] {
+        guard Self.canLink(config.xcodebuildShim, config: config, toolPath: toolPath),
+              try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) == nil else { return [] }
+        return ["Nothing is installed yet, so the wrappers run the real tools without the disk. They do not use --root. To use the disk run: macos-offload setup"]
+    }
+
+    static func hasShims(config: StorageConfig) -> Bool {
+        ["xcrun", "simctl", "xcodebuild"].contains { (try? isOurs($0, config: config)) == true }
     }
 
     /// Nil when there is nothing at the path.

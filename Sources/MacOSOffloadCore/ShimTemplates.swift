@@ -41,7 +41,10 @@ public enum ShimTemplates {
         guard let root = argument(in: body, after: " --root ", before: " --home \(config.home.shellQuoted) \"$@\"") else { return false }
         let config = config.replacingRoot(root)
         if let original = self.toolPath(inShim: body) {
-            return renderAll(config: config, toolPath: original).contains { $0.name == name && $0.body == body }
+            // Without the loop check it is from a build before 1.0.
+            return renderAll(config: config, toolPath: original).contains {
+                $0.name == name && ($0.body == body || $0.body.replacingOccurrences(of: loopCheck, with: "") == body)
+            }
         }
         // 0.3.3 lacked the marker. Accept only the exact old script, wherever that version was.
         guard let original = argument(in: body, after: "exec ", before: " wrap-") else { return false }
@@ -74,6 +77,17 @@ public enum ShimTemplates {
         """
     }
 
+    /// The same check as in the tool: see `WrapperRunner.simctlVariable`.
+    static let loopCheck = """
+      if [ "${\(WrapperRunner.simctlVariable):-}" = "$$" ]; then
+        echo 'xcrun: error: unable to find utility "simctl", not a developer tool or in PATH' >&2
+        echo 'Select an Xcode: sudo xcode-select -s /Applications/Xcode.app' >&2
+        exit 72
+      fi
+      export \(WrapperRunner.simctlVariable)=$$
+
+    """
+
     public static func simctl(toolPath: String, config: StorageConfig) -> String {
         """
         #!/bin/zsh
@@ -82,7 +96,7 @@ public enum ShimTemplates {
 
         # The tool is gone (uninstalled or moved): never break the real command over it.
         if [ ! -x \(toolPath.shellQuoted) ]; then
-          exec /usr/bin/xcrun simctl "$@"
+        \(loopCheck)  exec /usr/bin/xcrun simctl "$@"
         fi
 
         exec \(toolPath.shellQuoted) wrap-simctl --root \(config.root.shellQuoted) --home \(config.home.shellQuoted) "$@"
