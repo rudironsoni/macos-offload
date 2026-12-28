@@ -45,7 +45,7 @@ final class LifecycleLock: @unchecked Sendable {
             }
             try PowerWindow.check()
         } catch {
-            close(opened)
+            Self.free(opened)
             throw error
         }
         state.withLock { descriptor = opened }
@@ -56,8 +56,14 @@ final class LifecycleLock: @unchecked Sendable {
             defer { descriptor = nil }
             return descriptor
         }
-        // Closing the only descriptor frees the lock.
-        if let held { close(held) }
+        if let held { Self.free(held) }
+    }
+
+    /// A child process that another thread starts has a copy of the descriptor until its exec, and a
+    /// close alone would leave the lock with that copy.
+    private static func free(_ descriptor: Int32) {
+        flock(descriptor, LOCK_UN)
+        close(descriptor)
     }
 
     /// Work that knows that the lock is held. The caller holds it.

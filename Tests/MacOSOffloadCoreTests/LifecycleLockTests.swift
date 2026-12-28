@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import MacOSOffloadCore
@@ -35,4 +36,37 @@ import Testing
     let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
     try { try LifecycleLock(config: config).acquire(timeoutSeconds: 0) }()
     try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 0) {}
+}
+
+/// A child process that another thread starts has a copy of the descriptor until its exec. A copy
+/// in this process does the same. Closing ours is then not enough.
+@Test(arguments: ["released", "refused in sleep"])
+func aCopyOfTheDescriptorDoesNotKeepTheLock(_ reason: String) throws {
+    let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    let copies = LockedBox<[Int32]>([])
+    defer { copies.value.forEach { close($0) } }
+    let copy: @Sendable () -> Void = {
+        var lockFile = stat()
+        guard lstat(config.mountLockPath, &lockFile) == 0 else { return }
+        for descriptor in Int32(0)..<getdtablesize() {
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, info.st_ino == lockFile.st_ino, info.st_dev == lockFile.st_dev else { continue }
+            copies.update { $0.append(dup(descriptor)) }
+            return
+        }
+    }
+    let lock = LifecycleLock(config: config)
+    if reason == "released" {
+        try lock.acquire(timeoutSeconds: 0)
+        copy()
+        lock.release()
+    } else {
+        // The lock is taken, and then the Mac goes to sleep.
+        let window = PowerWindow(deadline: nil) { copy(); return false }
+        PowerWindow.$current.withValue(window) {
+            #expect(throws: CommandError.self) { try lock.acquire(timeoutSeconds: 0) }
+        }
+    }
+    try #require(copies.value.count == 1)
+    try LifecycleLock(config: config).acquire(timeoutSeconds: 0)
 }
