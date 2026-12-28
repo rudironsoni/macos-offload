@@ -65,7 +65,8 @@ step "Set up a throwaway folder on $volume"
 off mounts install --only archives >/dev/null
 echo kept >"$folder/before"
 off mounts flush >/dev/null
-off mounts agent >"$work/agent.log" 2>&1 &
+# Not through off: then $! is the shell around the function, and the agent outlives it.
+"$bin" mounts agent --root "$root" --home "$home" >"$work/agent.log" 2>&1 &
 agent=$!
 sleep 2
 kill -0 "$agent" || fail "the agent ended"
@@ -109,6 +110,7 @@ fi
 
 step "Clean up"
 stop "$agent"; agent=
+! pgrep -f "$bin mounts agent" >/dev/null || fail "the test agent still runs"
 off mounts uninstall --scope user >/dev/null
 unmounted || fail "still mounted"
 [ "$(basename "$root")" = "$name" ] && rm -rf "${volume:?}/${name:?}" "${work:?}"
