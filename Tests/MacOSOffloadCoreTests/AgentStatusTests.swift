@@ -232,6 +232,8 @@ func theWriteProbeWorksOnARealImageAndLeavesNothing() throws {
 @Test func ejectOfAnAbsentDiskSaysThatItIsNotConnected() throws {
     let world = try installedWorld()
     try world.unplug()
-    let error = #expect(throws: CommandError.self) { try world.actions.eject(config: world.config, dryRun: false) }
-    #expect(error?.exitCode == 69 && error?.message == "The SSD is not connected. There is nothing to eject.")
+    for dryRun in [true, false] {
+        let error = #expect(throws: CommandError.self) { try world.actions.eject(config: world.config, dryRun: dryRun) }
+        #expect(error?.exitCode == 69 && error?.message == "The SSD is not connected. There is nothing to eject.")
+    }
 }

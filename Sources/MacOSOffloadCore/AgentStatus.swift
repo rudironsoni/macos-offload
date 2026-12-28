@@ -148,8 +148,13 @@ extension MountActions {
     /// Everything on this Mac that can be wrong with or without the SSD.
     func localChecks(config: StorageConfig) -> [DoctorCheck] {
         let file = config.mountUserLaunchAgentPath
-        var checks = [fileManager.fileExists(atPath: file) ? DoctorCheck(.pass, "Mount user LaunchAgent exists", detail: file)
-            : DoctorCheck(.fail, "Mount user LaunchAgent is missing", detail: "run macos-offload mounts repair --load to write \(file)")]
+        var checks: [DoctorCheck] = []
+        if fileManager.fileExists(atPath: file) {
+            checks.append(DoctorCheck(.pass, "Mount user LaunchAgent exists", detail: file))
+        } else {
+            let detail = "run macos-offload mounts repair --load to write \(file)"
+            checks.append(DoctorCheck(.fail, "Mount user LaunchAgent is missing", detail: detail))
+        }
         checks += agentChecks(config) + LegacyInstall(config: config).checks()
         guard let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) else { return checks }
         let given = config.replacingRoot(saved.rootPath)
