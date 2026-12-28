@@ -5,13 +5,26 @@ public struct SimulatorActions {
     private var simctl = ["simctl"]
     /// Throws when the simulators are on a disk that is not ready. simctl would print an empty list.
     private var requireDevices: () throws -> Void = {}
+    /// Names the Xcode that has the simctl. Asked for every command, because the disk can go.
+    private var developer: () throws -> [String: String] = { [:] }
 
     public static func installed(home: String, runner: CommandRunning = SystemCommandRunner()) throws -> SimulatorActions {
+        try installed(home: home, runner: runner, environment: ProcessInfo.processInfo.environment, places: XcodePlaces())
+    }
+
+    static func installed(home: String, runner: CommandRunning, environment: [String: String], places: XcodePlaces) throws -> SimulatorActions {
         var actions = SimulatorActions(runner: runner)
         let lookup = StorageConfig(root: "/", home: home)
-        guard let saved = try MountLifecycleFiles.loadConfiguration(config: lookup, fileManager: .default) else { return actions }
+        let saved = try MountLifecycleFiles.loadConfiguration(config: lookup, fileManager: .default)
+        let config = saved.map { lookup.replacingRoot($0.rootPath) } ?? lookup
+        actions.developer = {
+            guard let folder = LocalXcode.developerFolder(config: config, runner: runner, environment: environment, places: places) else {
+                throw LocalXcode.notFound
+            }
+            return ["DEVELOPER_DIR": folder]
+        }
+        guard let saved else { return actions }
         let ids = try Components.installedIDs(saved: saved)
-        let config = StorageConfig(root: saved.rootPath, home: home)
         let mounts = MountActions(runner: runner)
         if ids.contains("devices") {
             actions.requireDevices = { try mounts.requireSimulators(config) }
@@ -136,12 +149,7 @@ public struct SimulatorActions {
     ) throws -> [String] {
         var actions: [String] = []
 
-        let spawnResult = try runner.run(
-            "/usr/bin/xcrun",
-            arguments: simctl + ["spawn", udid, "/bin/echo", "responsive"],
-            environment: [:],
-            timeoutSeconds: TimeInterval(timeoutSeconds)
-        )
+        let spawnResult = try xcrun(["spawn", udid, "/bin/echo", "responsive"], timeout: TimeInterval(timeoutSeconds))
         guard spawnResult.succeeded else {
             throw CommandError(nonEmptyOutput(from: spawnResult), exitCode: spawnResult.exitCode)
         }
@@ -152,12 +160,7 @@ public struct SimulatorActions {
         actions.append("xcrun simctl spawn \(udid.shellQuoted) /bin/echo responsive")
 
         let screenshot = screenshotPath ?? "\(NSTemporaryDirectory())macos-offload-\(udid)-screenshot.png"
-        let screenshotResult = try runner.run(
-            "/usr/bin/xcrun",
-            arguments: simctl + ["io", udid, "screenshot", screenshot],
-            environment: [:],
-            timeoutSeconds: TimeInterval(timeoutSeconds)
-        )
+        let screenshotResult = try xcrun(["io", udid, "screenshot", screenshot], timeout: TimeInterval(timeoutSeconds))
         guard screenshotResult.succeeded else {
             throw CommandError(nonEmptyOutput(from: screenshotResult), exitCode: screenshotResult.exitCode)
         }
@@ -189,12 +192,8 @@ public struct SimulatorActions {
         }
 
         if isKnownBooted {
-            let bootStatus = try runner.run(
-                "/usr/bin/xcrun",
-                arguments: simctl + ["bootstatus", device.udid, "-b"],
-                environment: ["SIMCTL_CHILD_BOOTSTATUS_TIMEOUT": "\(bootTimeoutSeconds)"],
-                timeoutSeconds: TimeInterval(bootTimeoutSeconds)
-            )
+            let bootStatus = try xcrun(["bootstatus", device.udid, "-b"], environment: ["SIMCTL_CHILD_BOOTSTATUS_TIMEOUT": "\(bootTimeoutSeconds)"],
+                                       timeout: TimeInterval(bootTimeoutSeconds))
             guard bootStatus.succeeded else {
                 throw CommandError(nonEmptyOutput(from: bootStatus), exitCode: bootStatus.exitCode)
             }
@@ -228,23 +227,14 @@ public struct SimulatorActions {
 
     private func bootAndWait(udid: String, bootTimeoutSeconds: Int) throws -> [String] {
         var actions: [String] = []
-        let bootResult = try runner.run(
-            "/usr/bin/xcrun",
-            arguments: simctl + ["boot", udid],
-            environment: [:],
-            timeoutSeconds: TimeInterval(bootTimeoutSeconds)
-        )
+        let bootResult = try xcrun(["boot", udid], timeout: TimeInterval(bootTimeoutSeconds))
         if !bootResult.succeeded && !isAlreadyBooted(bootResult) {
             throw CommandError(nonEmptyOutput(from: bootResult), exitCode: bootResult.exitCode)
         }
         actions.append("xcrun simctl boot \(udid.shellQuoted)")
 
-        let bootStatus = try runner.run(
-            "/usr/bin/xcrun",
-            arguments: simctl + ["bootstatus", udid, "-b"],
-            environment: ["SIMCTL_CHILD_BOOTSTATUS_TIMEOUT": "\(bootTimeoutSeconds)"],
-            timeoutSeconds: TimeInterval(bootTimeoutSeconds)
-        )
+        let bootStatus = try xcrun(["bootstatus", udid, "-b"], environment: ["SIMCTL_CHILD_BOOTSTATUS_TIMEOUT": "\(bootTimeoutSeconds)"],
+                                   timeout: TimeInterval(bootTimeoutSeconds))
         guard bootStatus.succeeded else {
             throw CommandError(nonEmptyOutput(from: bootStatus), exitCode: bootStatus.exitCode)
         }
@@ -252,13 +242,13 @@ public struct SimulatorActions {
         return actions
     }
 
+    private func xcrun(_ arguments: [String], environment: [String: String] = [:], timeout: TimeInterval) throws -> ProcessResult {
+        let environment = try environment.merging(developer()) { $1 }
+        return try runner.run("/usr/bin/xcrun", arguments: simctl + arguments, environment: environment, timeoutSeconds: timeout)
+    }
+
     private func runSimctl(_ arguments: [String], timeout: TimeInterval = 30) throws -> String {
-        let result = try runner.run(
-            "/usr/bin/xcrun",
-            arguments: simctl + arguments,
-            environment: [:],
-            timeoutSeconds: timeout
-        )
+        let result = try xcrun(arguments, timeout: timeout)
         guard result.succeeded else {
             throw CommandError(nonEmptyOutput(from: result), exitCode: result.exitCode)
         }

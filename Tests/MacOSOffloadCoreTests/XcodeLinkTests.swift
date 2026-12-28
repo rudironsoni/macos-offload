@@ -258,10 +258,10 @@ func scriptWrappersStopAtOnceToo(_ hasTool: Bool) throws {
 
 @Test func theSelectedXcodeComesFromTheVariableOrTheLink() throws {
     let link = try engineTemporaryDirectory() + "/link"
-    #expect(WrapperRunner.selectedXcode(environment: [:], link: link) == nil)
+    #expect(WrapperRunner.selectedXcode(environment: [:], links: [link]) == nil)
     try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "/A.app/Contents/Developer")
-    #expect(WrapperRunner.selectedXcode(environment: ["DEVELOPER_DIR": ""], link: link) == "/A.app/Contents/Developer")
-    #expect(WrapperRunner.selectedXcode(environment: ["DEVELOPER_DIR": "/B.app"], link: link) == "/B.app")
+    #expect(WrapperRunner.selectedXcode(environment: ["DEVELOPER_DIR": ""], links: [link]) == "/A.app/Contents/Developer")
+    #expect(WrapperRunner.selectedXcode(environment: ["DEVELOPER_DIR": "/B.app"], links: [link]) == "/B.app")
 }
 
 // MARK: - install-shims without an install

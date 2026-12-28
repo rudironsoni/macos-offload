@@ -244,15 +244,17 @@ func theWayBackToRuntimesTakesTheOtherSourceOutFirst(_ installed: [String]) thro
         world.state.attach(try #require(Components.mounts(ids: ["runtime-image"], config: world.config).first))
         let notes = world.actions.pinnedNotes(["runtimes"], config: world.config, saved: record).flatMap { $0.split(separator: "\n").map(String.init) }
         let line = try #require(notes.first { $0.contains("To move runtimes") || $0.contains("To use them again") }, "\(notes)")
-        let command = try #require(commands([line], after: "To ").first)
+        let command = String(line[try #require(line.range(of: "macos-offload mounts install --profile")).lowerBound...].prefix { $0 != "," })
         #expect(throws: CommandError.self) { try world.runInstall(command) }
+        // --only does not remove the only component, so a folder without an image goes in first.
+        #expect(line.contains("macos-offload mounts install --only runtime-installers") == (installed.count == 1), "\(line)")
         if installed.count == 1 {
-            #expect(line.contains("macos-offload mounts uninstall --unload") && command.contains("--root"), "\(line)")
-            _ = try world.actions.uninstall(config: world.config, scope: .user, unload: true, dryRun: false)
-        } else {
-            #expect(line.contains("macos-offload mounts uninstall --only runtime-image"), "\(line)")
-            _ = try world.remove(["runtime-image"])
+            #expect(commands([line], after: "To ").first?.contains("--only runtime-installers") == true)
+            // The mount in memory is not read-only either, so the record stands in for that install.
+            try MountLifecycleFiles.write(configuration: record.with(components: table + ["runtime-installers"], profile: nil), config: world.config, fileManager: .default)
         }
+        #expect(line.contains("macos-offload mounts uninstall --only runtime-image"), "\(line)")
+        _ = try world.remove(["runtime-image"])
         try world.runInstall(command)
         #expect(world.attached.contains("runtimes") && world.saved()?.components?.contains("runtimes") == true)
         try FileManager.default.createDirectory(atPath: image, withIntermediateDirectories: true)

@@ -228,7 +228,8 @@ func failedAdoptionAndImportRemoveOrNameTheirCopy(_ keeps: Bool) throws {
 }
 
 /// Without aria2, xcodes downloads through the temporary folder of the system on the internal
-/// disk, whatever TMPDIR says, and an interrupted run leaves the file there.
+/// disk, whatever TMPDIR says, and an interrupted run leaves the file there. With aria2 Xcode can
+/// still install the runtime on this Mac.
 @Test(arguments: [false, true])
 func downloadsWithoutAria2MindTheInternalDisk(_ hasAria2: Bool) throws {
     let config = try temporaryConfig()
@@ -241,12 +242,9 @@ func downloadsWithoutAria2MindTheInternalDisk(_ hasAria2: Bool) throws {
         try tool.download("iOS 17.5", config: config, runtime: true, dryRun: true, cache: cache) { $0 == cache ? free : .max }
     }
     #expect(try plan(free: .max).contains { $0.contains("aria2") && $0.contains(cache) } == !hasAria2)
-    if hasAria2 {
-        #expect(throws: Never.self) { try plan(free: 1) }
-        return
-    }
     let full = #expect(throws: CommandError.self) { try plan(free: 1) }
-    #expect(full?.exitCode == 73 && full?.message.contains("brew install aria2") == true)
+    #expect(full?.exitCode == 73 && full?.message.contains("brew install aria2") == !hasAria2)
+    if hasAria2 { return }
     let stopped = #expect(throws: CommandError.self) {
         try tool.download("iOS 17.5", config: config, runtime: true, dryRun: false, cache: cache) { _ in .max }
     }

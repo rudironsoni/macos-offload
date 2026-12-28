@@ -47,10 +47,12 @@ import Testing
         }
     }
 
-    let report = XcodesCompatibilityActions(
+    var tool = XcodesCompatibilityActions(
         runner: runner,
         environment: ["XCODES_DIRECTORY": config.xcodeRoot, "PATH": "/usr/bin:/bin"]
-    ).doctor(config: config, requireXcodes: false, strict: false)
+    )
+    tool.places = try placesWithAnXcode()
+    let report = tool.doctor(config: config, requireXcodes: false, strict: false)
 
     #expect(report.passed)
     #expect(report.warningCount == 4)
@@ -71,15 +73,13 @@ import Testing
 }
 
 @Test func xcodesEnvironmentInstallDryRunUsesExplicitDirectoryWithoutRoot() throws {
+    let folder = try temporaryDirectory()
     let actions = try XcodesCompatibilityActions(
         runner: XcodesCompatibilityRunner { _, _, _ in ProcessResult(exitCode: 0, stdout: "", stderr: "") },
         environment: [:]
-    ).installEnvironment(directory: "/Applications/Xcodes", dryRun: true)
+    ).installEnvironment(directory: folder, dryRun: true)
 
-    #expect(actions == [
-        "/bin/launchctl setenv XCODES_DIRECTORY /Applications/Xcodes",
-        "export XCODES_DIRECTORY=/Applications/Xcodes"
-    ])
+    #expect(actions == ["/bin/launchctl setenv XCODES_DIRECTORY \(folder)", "export XCODES_DIRECTORY=\(folder)"])
 }
 
 private final class XcodesCompatibilityRunner: CommandRunning, @unchecked Sendable {

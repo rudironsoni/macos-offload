@@ -97,20 +97,26 @@ extension XcodesCompatibilityActions {
             try StorageTransfer.checkSpace(needed: required, available: freeBytes(directory), path: directory)
         }
         let apple = runtime ? Self.appleRuntime(version) : nil
+        // Found before the plan is shown, so that a dry run stops where the real run stops.
+        let developer = apple == nil ? nil : developerFolder(config)
+        if apple != nil, developer == nil { throw LocalXcode.notFound }
         let target = parent + "/" + UUID().uuidString
         let xcodebuild = apple.map { ["-downloadPlatform", $0.platform, "-exportPath", target, "-buildVersion", $0.number] } ?? []
         var warning: String?
         if apple == nil, findExecutable("aria2c") == nil {
-            let advice = "Without aria2, xcodes keeps the running download on the internal disk in \(cache). To download straight to the SSD: brew install aria2"
+            warning = "Without aria2, xcodes keeps the running download on the internal disk in \(cache). To download straight to the SSD: brew install aria2"
+        }
+        var notes: [String] = warning.map { [$0] } ?? []
+        if runtime { notes.append("Xcode may also install the runtime on this Mac, which needs space on the internal disk.") }
+        if !notes.isEmpty {
             let (free, needed) = (try freeBytes(cache), Int64(16) * 1024 * 1024 * 1024)
             guard free >= needed else {
-                throw CommandError("insufficient free space on the internal disk: need \(needed) bytes, have \(free). \(advice)", exitCode: 73)
+                throw CommandError("insufficient free space on the internal disk: need \(needed) bytes, have \(free). \(notes.joined(separator: " "))", exitCode: 73)
             }
-            warning = advice
         }
         let tool = apple == nil ? "Stage xcodes HOME at \(staging) and TMPDIR at \(config.tmp)"
-            : "Run /usr/bin/xcodebuild \(xcodebuild.map(\.shellQuoted).joined(separator: " ")) with TMPDIR at \(config.tmp)"
-        let plan = (warning.map { [$0] } ?? []) + [tool,
+            : "Run /usr/bin/xcodebuild \(xcodebuild.map(\.shellQuoted).joined(separator: " ")) with TMPDIR at \(config.tmp) and the Xcode at \(developer ?? "")"
+        let plan = notes + [tool,
                     "Download \(version) to \(parent)"] + (runtime ? [] : ["Install from the downloaded archive into \(directory)"])
         guard !dryRun else { return plan }
         guard let cli = apple == nil ? findExecutable("xcodes") : "/usr/bin/xcodebuild" else {
@@ -124,9 +130,10 @@ extension XcodesCompatibilityActions {
             return Set(((try? fileManager.contentsOfDirectory(atPath: cache)) ?? []).filter { $0.hasPrefix("CFNetworkDownload_") })
         }
         // Say it before a download that can take an hour, not after.
-        if let warning { FileHandle.standardError.write(Data((warning + "\n").utf8)) }
+        notes.forEach { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         // Apple's tool keeps the real home, where its sign-in is.
-        let env = apple == nil ? ["HOME": staging, "TMPDIR": config.tmp + "/", "XCODES_DIRECTORY": directory] : ["TMPDIR": config.tmp + "/"]
+        let env = apple == nil ? ["HOME": staging, "TMPDIR": config.tmp + "/", "XCODES_DIRECTORY": directory]
+            : ["TMPDIR": config.tmp + "/", "DEVELOPER_DIR": developer ?? ""]
         func start(_ arguments: [String]) throws {
             let before = running()
             do { try interactive(cli, arguments, env: env) }
@@ -142,10 +149,7 @@ extension XcodesCompatibilityActions {
         }
         try start(apple == nil ? (runtime ? ["runtimes"] : []) + ["download", version, "--directory", target] : xcodebuild)
         if runtime {
-            let images = ((try? fileManager.contentsOfDirectory(atPath: target)) ?? []).filter { $0.lowercased().hasSuffix(".dmg") }
-            return ["Runtime installer downloaded to \(target)"]
-                + images.map { "To install it on the internal disk: xcodebuild -importPlatform \((target + "/" + $0).shellQuoted)" }
-                + Self.internalRuntimes
+            return try runtimeResult(target, version, config) + notes.suffix(1)
         }
         guard try storage(given, apps: true) == config else { throw CommandError("storage changed during download") }
         let archives = try StorageTransfer.entries(target).filter { ["xip","aea"].contains(($0 as NSString).pathExtension.lowercased()) }
@@ -159,6 +163,32 @@ extension XcodesCompatibilityActions {
         return plan + lastSteps(new, config)
     }
 
+    /// The next steps for a downloaded runtime. Without an installer that this tool knows there are none.
+    private func runtimeResult(_ target: String, _ version: String, _ config: StorageConfig) throws -> [String] {
+        let files = try StorageTransfer.entries(target).sorted()
+        let images = files.filter { name in
+            guard name.lowercased().hasSuffix(".dmg"), let node = (try? StorageTransfer.info(target + "/" + name)).flatMap({ $0 }) else { return false }
+            return node.st_mode & S_IFMT == S_IFREG
+        }
+        let others = files.filter { !images.contains($0) }
+        guard !images.isEmpty else {
+            var found = "The folder is empty and was removed."
+            if files.isEmpty { rmdir(target) } else {
+                found = "It wrote \(files.joined(separator: ", ")), which this tool cannot import. Delete the folder if you do not need it."
+            }
+            throw CommandError("the download of \(version) ended, but there is no installer (.dmg) in \(target). \(found) "
+                + "Look in Xcode > Settings > Components: the runtime can be installed on this Mac already, or you can install it there.", exitCode: 65)
+        }
+        let prefix = LocalXcode.commandPrefix(config: config, runner: runner, environment: environment, places: places)
+        var lines: [String] = ["Runtime installer downloaded to \(target)"]
+        for name in images {
+            let path = (target + "/" + name).shellQuoted
+            lines.append("To install it on the internal disk: \(prefix)xcodebuild -importPlatform \(path)")
+        }
+        if !others.isEmpty { lines.append("Also written there, and not an installer that this tool can import: " + others.joined(separator: ", ")) }
+        return lines + internalRuntimes(config)
+    }
+
     /// Printed, never run: the first launch can ask for an administrator, and a delete is final.
     private func lastSteps(_ apps: [String], _ config: StorageConfig) -> [String] {
         var lines: [String] = []
@@ -167,13 +197,18 @@ extension XcodesCompatibilityActions {
             lines.append("Last steps, with the SSD connected. The first can ask for your password, the second shows the simulator runtimes:")
             lines += [run + "xcodebuild -runFirstLaunch", run + "xcrun simctl runtime list"]
         }
-        lines += Self.internalRuntimes
+        lines += internalRuntimes(config)
         if let notice = selectionNotice(config) { lines.append(notice) }
         return lines
     }
 
-    private static let internalRuntimes = ["Simulator runtimes that macOS installed use space on this Mac. To free it, find the ID with xcrun simctl runtime list, "
-        + "then run xcrun simctl runtime delete ID. An installer on the SSD can put it back: xcodebuild -importPlatform FILE.dmg"]
+    private func internalRuntimes(_ config: StorageConfig) -> [String] {
+        let prefix = LocalXcode.commandPrefix(config: config, runner: runner, environment: environment, places: places)
+        let delete = prefix + "xcrun simctl runtime delete ID"
+        return ["Simulator runtimes that macOS installed use space on this Mac. To free it, find the ID, check what a delete would remove, and then delete it for good:",
+                "  \(prefix)xcrun simctl runtime list", "  \(delete) --dry-run", "  \(delete)",
+                "An installer on the SSD can put it back: \(prefix)xcodebuild -importPlatform FILE.dmg"]
+    }
 
     private func verifyXcode(_ path: String) throws -> [String] {
         let plist = path + "/Contents/Info.plist"
@@ -277,7 +312,7 @@ extension XcodesCompatibilityActions {
             let isInstalled = try saved.map { try Components.installedIDs(saved: $0).contains("runtime-image") } ?? false
             let swap = try isInstalled ? MountActions.RuntimeSwap() : actions.runtimeSwap(config)
             let install = "macos-offload mounts install --profile yolo --only runtime-image" + swap.options + (saved == nil ? " --load" : "")
-            let use = (swap.first + [install] + swap.last).joined(separator: ", then ") + (swap.note.isEmpty ? "" : "\n" + swap.note)
+            let use = (swap.first + [install] + swap.last).joined(separator: ", then ")
             if image, let stored = try StorageTransfer.info(dest) {
                 guard stored.st_dev != node.st_dev || stored.st_ino != node.st_ino else {
                     throw CommandError("this runtime image is already in place at \(dest). There is nothing to import."
@@ -307,7 +342,7 @@ extension XcodesCompatibilityActions {
                 }
                 guard try storage(given, apps: false) == config else { throw CommandError("storage changed during import") }
             }
-            return plan + Self.internalRuntimes
+            return plan + internalRuntimes(config)
         }
         if dryRun { return try work() }
         return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
@@ -321,7 +356,6 @@ extension XcodesCompatibilityActions {
                                   "macos-offload mounts install --profile yolo --only runtime-image\(swap.options)"] + swap.last
         return "a runtime image is already at \(dest). To replace it, run these one after the other:\n"
             + steps.map { "  " + $0 }.joined(separator: "\n")
-            + (swap.note.isEmpty ? "" : "\n" + swap.note)
     }
 
     public func run(_ app: String, command: [String], config given: StorageConfig) throws {

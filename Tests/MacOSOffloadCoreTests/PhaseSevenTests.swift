@@ -30,7 +30,7 @@ private func sevenConfig() throws -> StorageConfig {
     let c = try sevenConfig()
     for (id,kind,args) in [("xcode-apps",WrapperKind.xcodebuild,["build"]),("runtimes",.simctl,["boot","A"]),("runtime-image",.simctl,["boot","A"])] {
         let mounts = Components.mounts(ids: [id], config: c)
-        let plan = WrapperRunner.plan(kind, arguments: args, config: c, environment: [:], mounts: mounts) {
+        let plan = WrapperRunner.plan(kind, arguments: args, config: c, environment: [:], mounts: mounts, applications: "/nowhere") {
             throw CommandError(MountActions.rootUnavailable)
         }
         guard case .refuse = plan else { Issue.record("unexpected fallback for \(id)"); continue }
