@@ -84,7 +84,6 @@ final class AgentLifecycle {
             do { try settings.refresh() }
             catch { logger.error("login environment refresh failed: \(String(describing: error), privacy: .public)") }
             let mounts = try ManagedMounts.installed(config: config)
-            let sets = mounts.filter(\.isDeviceSet)
             let before = try actions.state.mounts()
             do {
                 _ = try actions.reconcileLocked(config: config, dryRun: false, createImages: false, selection: nil)
@@ -101,6 +100,11 @@ final class AgentLifecycle {
                 } else {
                     notifyConflicts(mounts)
                 }
+                // A part that stays broken must not keep the simulators of the others from this.
+                do { try lookAfterSimulators(before: before, saved: saved) } catch let other {
+                    try PowerWindow.check()
+                    logger.error("simulators were not checked: \(self.actions.describe(other), privacy: .public)")
+                }
                 throw error
             }
             wasReady = true
@@ -108,18 +112,25 @@ final class AgentLifecycle {
             warnedSelection = false
             warnedWrongDisk = false
             notified.removeAll()
-            guard !sets.isEmpty else { return }
-            let current = try actions.resolvedConfig(config)
-            let deviceSets = try ManagedMounts.installed(config: current).filter(\.isDeviceSet)
-            let now = try actions.state.mounts()
-            for mount in deviceSets where before.entry(at: mount.mountPoint) != now.entry(at: mount.mountPoint) {
-                // A fresh attach already refreshes CoreSimulator's view.
-                forget(mount.id)
-                stopOutlivedSimulators(mount, profiles: mounts.profileArguments(current))
-            }
-            try checkRuntimes(deviceSets, current: current, saved: saved)
+            try lookAfterSimulators(before: before, saved: saved)
         }
         try actions.requireFolders(config)
+    }
+
+    /// After a mount round. `before` is the mount table from before it.
+    private func lookAfterSimulators(before: [MountEntry], saved: MountConfiguration) throws {
+        let now = try actions.state.mounts()
+        // Without a set there is no reason to look for the disk.
+        guard try ManagedMounts.installed(config: config).contains(where: { $0.isDeviceSet && now.entry(at: $0.mountPoint) != nil }) else { return }
+        let current = try actions.resolvedConfig(config)
+        let installed = try ManagedMounts.installed(config: current)
+        let sets = installed.filter { $0.isDeviceSet && now.entry(at: $0.mountPoint) != nil }
+        for mount in sets where before.entry(at: mount.mountPoint) != now.entry(at: mount.mountPoint) {
+            // A fresh attach already refreshes CoreSimulator's view.
+            forget(mount.id)
+            stopOutlivedSimulators(mount, profiles: installed.profileArguments(current))
+        }
+        try checkRuntimes(sets, current: current, saved: saved)
     }
 
     /// Local writers and CoreSimulator registrations need not generate a disk
@@ -134,12 +145,14 @@ final class AgentLifecycle {
             if mounts.contains(where: { table.entry(at: $0.mountPoint) == nil }) {
                 deliverDisconnect()
                 notifyConflicts(mounts)
-                return
+            } else {
+                notified.removeAll()
             }
-            notified.removeAll()
-            guard saved.volumeUUID == identity, mounts.contains(where: \.isDeviceSet) else { return }
+            // One part that is away says nothing about the others.
+            let ids = mounts.filter { $0.isDeviceSet && table.entry(at: $0.mountPoint) != nil }.map(\.id)
+            guard saved.volumeUUID == identity, !ids.isEmpty else { return }
             let current = try actions.resolvedConfig(config)
-            let sets = try ManagedMounts.installed(config: current).filter(\.isDeviceSet)
+            let sets = try ManagedMounts.installed(config: current).filter { ids.contains($0.id) }
             _ = try actions.verifiedMountedIDs(mounts: sets)
             try checkRuntimes(sets, current: current, saved: saved)
         }
