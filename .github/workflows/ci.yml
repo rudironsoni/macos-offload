@@ -11,8 +11,13 @@ permissions:
 
 jobs:
   build-test:
-    name: Build and Test
-    runs-on: macos-15
+    name: Build and Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS 15 makes disk images with hdiutil, macOS 26 with diskutil. Both must work.
+        os: [macos-15, macos-26]
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.0
@@ -48,6 +53,10 @@ jobs:
         timeout-minutes: 5
         run: bash scripts/verify-agent.sh --load
 
+      - name: Unplug a disk during writes and count what is lost
+        timeout-minutes: 5
+        run: bash scripts/verify-unplug.sh
+
       - name: Guard against machine-specific defaults
         run: make check-no-machine-defaults
 
@@ -64,8 +73,12 @@ jobs:
         run: make check-release-artifact
 
   simulator:
-    name: Real simulators on an external disk
-    runs-on: macos-15
+    name: Real simulators on an external disk on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
     timeout-minutes: 45
     steps:
       - name: Checkout
