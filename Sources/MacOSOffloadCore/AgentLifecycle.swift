@@ -281,17 +281,18 @@ final class AgentLifecycle {
                     let ordered = active.detachOrder
                     // A fifth of the time belongs to the last flush.
                     let start = ContinuousClock.now
-                    let closing = start + start.duration(to: deadline) * 4 / 5
+                    let time: Duration = start.duration(to: deadline)
+                    let closing: ContinuousClock.Instant = start + time * 4 / 5
                     for (index, mount) in ordered.enumerated() {
                         try PowerWindow.check()
                         let prefix = mount.readOnlyRuntime ? "read-only" : "flushed"
                         do {
-                            let left = ContinuousClock.now.duration(to: closing)
+                            let left: Duration = ContinuousClock.now.duration(to: closing)
                             guard left > .zero else { throw CommandError("no time left to close it before sleep") }
                             // Images in use must leave time for all that come after them.
                             var actions = actions
-                            let share = left / (2 * (ordered.count - index)) / Duration.seconds(1)
-                            actions.ejectPatience = min(actions.ejectPatience, share)
+                            let share: Duration = left / (2 * (ordered.count - index))
+                            actions.ejectPatience = min(actions.ejectPatience, share / Duration.seconds(1))
                             if mount.isRuntime || mount.id == "xcode-apps" {
                                 guard !active.contains(where: { $0.isDeviceSet && ids.contains($0.id) }) else {
                                     throw CommandError("a dependent simulator store is still busy")
