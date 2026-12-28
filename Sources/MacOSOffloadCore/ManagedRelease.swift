@@ -21,9 +21,11 @@ struct ManagedRelease: Sendable {
 
     /// Closes everything that can be closed. An image that fails does not stop the others, except
     /// that simulators keep the runtimes and the Xcode that they use. `progress` gets each result
-    /// at once, one at a time, on another thread.
+    /// at once, one at a time, on another thread. With `patience`, a busy image gives its place to
+    /// the next one after that time. Without a deadline, only the patience counts.
     func release(
-        _ mounts: [ManagedMount], deadline: ContinuousClock.Instant, progress: (@Sendable (Outcome) -> Void)? = nil
+        _ mounts: [ManagedMount], deadline: ContinuousClock.Instant? = nil, patience: Duration? = nil,
+        progress: (@Sendable (Outcome) -> Void)? = nil
     ) -> [Outcome] {
         let results = Results(progress)
         guard !DiskApproval.isCurrentQueue else {
@@ -47,7 +49,7 @@ struct ManagedRelease: Sendable {
                         let isNeeded = isProvider && mounts.contains { $0.isDeviceSet && results[$0]?.error != nil }
                         results.add(mount, isNeeded
                             ? CommandError("a simulator folder that needs \(mount.id) is still mounted", exitCode: 75)
-                            : failure { try start(mount, deadline: deadline) })
+                            : failure { try start(mount, deadline: deadline, patience: patience) })
                     }
                 }
             }
@@ -63,11 +65,13 @@ struct ManagedRelease: Sendable {
 
     private static let onApprovalQueue = CommandError("images cannot be closed on the approval queue", exitCode: 70)
 
-    private func start(_ mount: ManagedMount, deadline: ContinuousClock.Instant) throws {
-        guard ContinuousClock.now < deadline else {
-            throw CommandError("out of time before \(mount.id) was closed", exitCode: 75)
+    private func start(_ mount: ManagedMount, deadline: ContinuousClock.Instant?, patience: Duration?) throws {
+        let now = ContinuousClock.now
+        if let deadline, now >= deadline {
+            throw CommandError("out of time: no time left to close \(mount.id)", exitCode: 75)
         }
-        try release(mount, deadline: deadline)
+        let limits: [ContinuousClock.Instant] = [deadline, patience.map { now + $0 }].compactMap { $0 }
+        try release(mount, deadline: limits.min() ?? now)
     }
 
     private func failure(_ work: () throws -> Void) -> CommandError? {

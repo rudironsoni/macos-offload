@@ -319,54 +319,50 @@ final class AgentLifecycle {
                     try record()
                     let prep = actions.preparation(current, mounts: mounts)
                     let busy = try prep.busyComponents()
-                    let ordered = active.detachOrder
                     // A fifth of the time belongs to the last flush.
                     let start = ContinuousClock.now
                     let time: Duration = start.duration(to: deadline)
                     let closing: ContinuousClock.Instant = start + time * 4 / 5
-                    for (index, mount) in ordered.enumerated() {
-                        try PowerWindow.check()
-                        let prefix = mount.readOnlyRuntime ? "read-only" : "flushed"
-                        do {
-                            let left: Duration = ContinuousClock.now.duration(to: closing)
-                            guard left > .zero else { throw CommandError("no time left to close it before sleep") }
-                            // Images in use must leave time for all that come after them.
-                            var actions = actions
-                            let share: Duration = left / (2 * (ordered.count - index))
-                            actions.ejectPatience = min(actions.ejectPatience, share / Duration.seconds(1))
-                            if mount.isRuntime || mount.id == "xcode-apps" {
-                                guard !active.contains(where: { $0.isDeviceSet && ids.contains($0.id) }) else {
-                                    throw CommandError("a dependent simulator store is still busy")
-                                }
-                                for set in Components.mounts(ids: ["devices","test-devices"], config: current)
-                                    where !active.contains(set) {
-                                    try StorageTransfer.checkPath(set.mountPoint, below: current.home)
-                                    try prep.requireShutdown(at: set.mountPoint)
-                                }
+                    var failures: [String: String] = [:]
+                    func close(_ group: [ManagedMount]) throws {
+                        var broken: Error?
+                        func finish(_ mount: ManagedMount, _ error: Error?) {
+                            let prefix = mount.readOnlyRuntime ? "read-only" : "flushed"
+                            if let error {
+                                let issue = actions.describe(error)
+                                report.components[mount.id] = prefix + ", detach unconfirmed (\(issue))"
+                                failures[mount.id] = issue
+                            } else {
+                                ids.removeAll { $0 == mount.id }
+                                report.components[mount.id] = prefix + " and detached"
                             }
-                            if mount.id == "xcode-apps", let tool = try prep.processes().first(where: {
-                                PathMatching.isDescendant($0.path, of: mount.mountPoint)
-                            }) { throw CommandError("running from Xcode image: \(tool.path)") }
-                            if let tool = busy[mount.id] {
-                                throw CommandError("active session \(tool)")
-                            }
-                            if mount.isDeviceSet { try prep.requireShutdown(at: mount.mountPoint) }
-                            guard try actions.state.mounts().nested(under: mount.mountPoint).isEmpty else {
-                                throw CommandError("nested mounts")
-                            }
-                            _ = try actions.unmount(managedMount: mount, dryRun: false, unlock: false)
-                            guard try actions.state.attachments().attachments(of: mount, probe: actions.probe).isEmpty else {
-                                throw CommandError("image still attached")
-                            }
-                            ids.removeAll { $0 == mount.id }
-                            report.components[mount.id] = prefix + " and detached"
-                        } catch {
-                            let issue = actions.describe(error)
-                            report.components[mount.id] = prefix + ", detach unconfirmed (\(issue))"
-                            issues.append("\(mount.id) \(issue)")
+                            do { try record() } catch { broken = broken ?? error }
                         }
-                        try record()
+                        var ready: [ManagedMount] = []
+                        for mount in group {
+                            try PowerWindow.check()
+                            do {
+                                guard ContinuousClock.now < closing else { throw CommandError("no time left to close it before sleep") }
+                                try requireClosable(mount, active: active, ids: ids, busy: busy, prep: prep, current: current)
+                                ready.append(mount)
+                            } catch { finish(mount, error) }
+                        }
+                        // Images in use must leave time for all that come after them.
+                        let turns = (ready.count + actions.release.width - 1) / actions.release.width
+                        let left: Duration = ContinuousClock.now.duration(to: closing)
+                        let share: Duration = left / (2 * max(1, turns))
+                        let callback = WhileWaiting { outcome in
+                            if let mount = ready.first(where: { $0.id == outcome.id }) { finish(mount, outcome.error) }
+                        }
+                        _ = actions.release.release(ready, deadline: closing, patience: min(.seconds(actions.ejectPatience), share)) { callback.call($0) }
+                        if let broken { throw broken }
+                        try PowerWindow.check()
                     }
+                    // Simulators first, then the runtimes, then the Xcode that they use.
+                    try close(active.filter { !$0.isRuntime && $0.id != "xcode-apps" })
+                    try close(active.filter(\.isRuntime))
+                    try close(active.filter { $0.id == "xcode-apps" })
+                    issues += active.detachOrder.compactMap { mount in failures[mount.id].map { "\(mount.id) \($0)" } }
                     // Detaching can write more sparsebundle metadata to the SSD.
                     try PowerWindow.check()
                     guard try actions.resolvedConfig(config).root == current.root else {
@@ -393,6 +389,27 @@ final class AgentLifecycle {
                 }
             }
         }
+    }
+
+    /// Why this image has to stay attached over a sleep.
+    private func requireClosable(_ mount: ManagedMount, active: [ManagedMount], ids: [String], busy: [String: String],
+                                 prep: EjectPreparation, current: StorageConfig) throws {
+        try actions.rejectSymlink(mount.mountPoint)
+        if mount.isRuntime || mount.id == "xcode-apps" {
+            guard !active.contains(where: { $0.isDeviceSet && ids.contains($0.id) }) else {
+                throw CommandError("a dependent simulator store is still busy")
+            }
+            for set in Components.mounts(ids: ["devices", "test-devices"], config: current) where !active.contains(set) {
+                try StorageTransfer.checkPath(set.mountPoint, below: current.home)
+                try prep.requireShutdown(at: set.mountPoint)
+            }
+        }
+        if mount.id == "xcode-apps", let tool = try prep.processes().first(where: {
+            PathMatching.isDescendant($0.path, of: mount.mountPoint)
+        }) { throw CommandError("running from Xcode image: \(tool.path)") }
+        if let tool = busy[mount.id] { throw CommandError("active session \(tool)") }
+        if mount.isDeviceSet { try prep.requireShutdown(at: mount.mountPoint) }
+        guard try actions.state.mounts().nested(under: mount.mountPoint).isEmpty else { throw CommandError("nested mounts") }
     }
 
     func wake() throws {

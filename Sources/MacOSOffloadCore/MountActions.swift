@@ -692,21 +692,16 @@ public struct MountActions {
             let config = try uninstallConfig(given, dryRun: dryRun)
             if !dryRun, named.contains("xcode-apps") { try XcodesSettings(config: config, runner: runner).requireRemovable() }
             var journal = try beginRemoval(config: config, ids: named, dryRun: dryRun)
-            var actions: [String] = []
-            var removed: [String] = []
-            var firstFailure: Error?
-            let order = Components.mounts(ids: named, config: config).detachOrder.map(\.id)
-            for id in order + named.filter({ !order.contains($0) }) {
-                if firstFailure != nil && ["xcode-apps","runtimes","runtime-image"].contains(id) { continue }
+            let mounts = Components.mounts(ids: named, config: config).detachOrder
+            let result = unmount(mounts, dryRun: dryRun) { try journal?.record($0, config: config) }
+            var actions = result.actions
+            var firstFailure = result.first
+            var removed = mounts.map(\.id).filter { result.failures[$0] == nil }
+            for id in named where !mounts.contains(where: { $0.id == id }) {
                 do {
-                    for managedMount in Components.mounts(ids: [id], config: config) {
-                        actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
-                    }
-                    removed.append(id)
                     try journal?.record(id, config: config)
-                } catch {
-                    firstFailure = firstFailure ?? error
-                }
+                    removed.append(id)
+                } catch { firstFailure = firstFailure ?? error }
             }
             let left = leftBehind(removed, config, saved)
             if !dryRun, !removed.isEmpty {
@@ -871,7 +866,7 @@ public struct MountActions {
 
     func uninstallLocked(
         config given: StorageConfig, scope: LaunchdScope, unload: Bool, dryRun: Bool,
-        alreadyDetached: Bool = false, didDetach: (String) throws -> Void = { _ in }
+        alreadyDetached: Bool = false, didDetach: @escaping (String) throws -> Void = { _ in }
     ) throws -> [String] {
         let config = try scope == .system ? given : uninstallConfig(given, dryRun: dryRun)
         var actions: [String] = []
@@ -881,19 +876,12 @@ public struct MountActions {
             if loaded && !unload {
                 throw CommandError("the mount agent is loaded. Run mounts uninstall --scope user --unload", exitCode: 78)
             }
-            // Attempt every mount, but keep the agent and records if any eject fails.
-            var firstFailure: Error?
-            for managedMount in try ManagedMounts.installed(config: config, fileManager: fileManager).detachOrder where !alreadyDetached {
-                if firstFailure != nil && (managedMount.isRuntime || managedMount.id == "xcode-apps") { continue }
-                do {
-                    actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
-                    try didDetach(managedMount.id)
-                } catch {
-                    firstFailure = firstFailure ?? error
-                }
-            }
-            if let firstFailure {
-                throw firstFailure
+            if !alreadyDetached {
+                // Attempts every mount, but keeps the agent and records if any stays.
+                let mounts = try ManagedMounts.installed(config: config, fileManager: fileManager)
+                let result = unmount(mounts, dryRun: dryRun, closed: didDetach)
+                if let failure = result.first { throw failure }
+                actions += result.actions
             }
             if unload {
                 actions.append("launchctl bootout \(agentTarget(config))")
@@ -1713,6 +1701,36 @@ public struct MountActions {
         return [plan] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
     }
 
+    /// Closes a group with the engine and attempts every image. `closed` gets the id of each one that
+    /// is gone, at once, while this call waits. Returns the first failure.
+    func unmount(
+        _ mounts: [ManagedMount], dryRun: Bool, unlock: Bool = true, closed: @escaping (String) throws -> Void = { _ in }
+    ) -> (actions: [String], failures: [String: Error], first: Error?) {
+        let mounts = mounts.detachOrder
+        let group = GroupClose()
+        // Says what will happen, and refuses what is not ours, before anything is closed.
+        for mount in mounts {
+            group.run(mount.id) { try unmount(managedMount: mount, dryRun: true, unlock: false) }
+        }
+        let ready = mounts.filter { group.failures[$0.id] == nil }
+        if dryRun {
+            for mount in ready where unlock { group.run(mount.id) { try unlockMountpoint(mount, dryRun: true) } }
+        } else {
+            let finish: (ManagedRelease.Outcome) -> Void = { outcome in
+                group.run(outcome.id) {
+                    if let error = outcome.error { throw error }
+                    let mount = ready.first { $0.id == outcome.id }
+                    let lines = try mount.map { unlock ? try unlockMountpoint($0, dryRun: false) : [] } ?? []
+                    try closed(outcome.id)
+                    return lines
+                }
+            }
+            let callback = WhileWaiting(call: finish)
+            _ = release.release(ready, patience: .seconds(ejectPatience)) { callback.call($0) }
+        }
+        return (mounts.flatMap { group.lines[$0.id] ?? [] }, group.failures, mounts.compactMap { group.failures[$0.id] }.first)
+    }
+
     /// On a folder that did not exist before the install. The mounted image hides it.
     private static let madeHere = "io.github.rudironsoni.macos-offload.made-here"
 
@@ -1968,7 +1986,7 @@ public struct MountActions {
             : DoctorCheck(.fail, label, detail: path)
     }
 
-    private func rejectSymlink(_ path: String) throws {
+    func rejectSymlink(_ path: String) throws {
         if let marker = path.range(of: "/Library/Developer/", options: .backwards) ?? path.range(of: "/Library/Caches/", options: .backwards) {
             let home = String(path[..<marker.lowerBound])
             try Components.refuseLink(at: (path as NSString).deletingLastPathComponent, below: home)
@@ -2014,4 +2032,19 @@ public struct MountActions {
     func describe(_ error: Error) -> String {
         (error as? CommandError)?.message ?? error.localizedDescription
     }
+}
+
+private final class GroupClose {
+    private(set) var lines: [String: [String]] = [:]
+    private(set) var failures: [String: Error] = [:]
+
+    func run(_ id: String, _ work: () throws -> [String]) {
+        do { lines[id, default: []] += try work() } catch { failures[id] = failures[id] ?? error }
+    }
+}
+
+/// The engine calls one at a time, and its caller waits until the last call is over. So what this
+/// captures never runs twice at once.
+struct WhileWaiting: @unchecked Sendable {
+    let call: (ManagedRelease.Outcome) -> Void
 }

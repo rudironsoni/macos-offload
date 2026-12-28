@@ -58,10 +58,8 @@ extension MountActions {
         var results: [String] = []
         var failure: Error?
         do {
-            for mount in mounted.detachOrder {
-                detached.append(mount)
-                _ = try unmount(managedMount: mount, dryRun: false, unlock: false)
-            }
+            detached = mounted
+            if let failure = unmount(mounted, dryRun: false, unlock: false).first { throw failure }
             let images = try mounts.map { try requireDetached($0, config: config) }
             for (index, mount) in mounts.enumerated() {
                 results.append(try compactDetached(mount, images[index], before: sizes[index], config: config))
