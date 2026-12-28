@@ -31,6 +31,7 @@ public struct DoctorCheck: Codable, Equatable, Sendable {
 
 public struct DoctorReport: Codable, Equatable, Sendable {
     public let checks: [DoctorCheck]
+    public internal(set) var space: StorageSpace?
 
     public var failureCount: Int {
         checks.filter { $0.status == .fail }.count
@@ -75,6 +76,7 @@ public struct Doctor {
         strict: Bool = false
     ) -> DoctorReport {
         var checks: [DoctorCheck] = []
+        var unavailable: [String] = []
 
         let saved: MountConfiguration?
         do {
@@ -111,7 +113,8 @@ public struct Doctor {
             checks.append(DoctorCheck(.pass, "CoreSimulator Devices is not managed by this install"))
         }
         if saved != nil || strict {
-            checks += actions.mountChecks(config: config, scope: strict ? .all : .user, includeLaunchd: strict || saved != nil)
+            checks += actions.mountChecks(config: config, scope: strict ? .all : .user, includeLaunchd: strict || saved != nil,
+                                          unavailable: &unavailable)
         }
         if saved != nil { checks += actions.writeChecks(config: config) }
 
@@ -130,11 +133,14 @@ public struct Doctor {
             checks.append(simctlCheck(profiles: profiles, arguments: ["list", "devices", "available"], label: "simctl devices responds"))
         }
 
-        let report = DoctorReport(checks: checks)
+        var report = DoctorReport(checks: checks)
+        report.space = actions.space(config: config, unavailable: unavailable)
         guard saved != nil, report.passed else { return report }
         // This run is the check that the macOS update asked for.
         try? DoctorRecord.write(given)
-        return DoctorReport(checks: checks.filter { $0.label != MountActions.macOSUpdated })
+        var current = DoctorReport(checks: checks.filter { $0.label != MountActions.macOSUpdated })
+        current.space = report.space
+        return current
     }
 
     /// A shim whose tool is gone runs the real command with no check at all. That keeps

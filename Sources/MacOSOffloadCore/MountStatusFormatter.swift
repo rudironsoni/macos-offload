@@ -18,9 +18,10 @@ public enum MountStatusFormatter {
             let detail = lifecycle.lastError.map { ": \($0)" } ?? (lifecycle.state == .reconciling ? interrupted : "")
             return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"] + localProblems(report) + history
         }
+        let space = report.space?.lines ?? []
         let problemChecks = report.checks.filter { $0.status != .pass }
         if !problemChecks.isEmpty {
-            return problemChecks.map(\.humanLine) + history
+            return problemChecks.map(\.humanLine) + space + history
         }
 
         var messages: [String] = []
@@ -36,7 +37,7 @@ public enum MountStatusFormatter {
         if messages.isEmpty, report.passed {
             messages = ["OK all configured mount checks passed"]
         }
-        return messages + history + availableMessages(for: report)
+        return messages + space + history + availableMessages(for: report)
     }
 
     /// The mounts explain themselves in the lifecycle line. These do not.
@@ -54,7 +55,7 @@ public enum MountStatusFormatter {
         }
         func line(_ tier: ComponentTier, _ label: String, _ extra: String) -> String? {
             let hasRuntime = components.contains { $0.installed && $0.id == "runtime-image" }
-            let ids = components.filter { !$0.installed && $0.supported && $0.tier == tier && $0.id != "runtime-image" && !(hasRuntime && $0.id == "runtimes") }.map(\.id)
+            let ids = components.filter { !$0.installed && !$0.pinned && $0.supported && $0.tier == tier && $0.id != "runtime-image" && !(hasRuntime && $0.id == "runtimes") }.map(\.id)
             return ids.isEmpty ? nil
                 : "\(label): \(ids.joined(separator: ", ")). To add: macos-offload mounts install\(extra) --only \(ids.joined(separator: ","))"
         }

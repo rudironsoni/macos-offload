@@ -26,11 +26,7 @@ struct CLI {
         var arguments = Arguments(rawArguments)
         let command = arguments.popCommand() ?? "help"
 
-        // What follows "--" belongs to another program.
-        if ["setup", "doctor", "repair", "eject", "components", "tools"].contains(command),
-           arguments.remaining.prefix(while: { $0 != "--" }).contains(where: { ["-h", "--help"].contains($0) }) {
-            return printHelp()
-        }
+        if let topic = HelpTopic.requested(by: rawArguments) { return printHelp(topic) }
         switch command {
         case "help", "-h", "--help":
             printHelp()
@@ -86,7 +82,9 @@ struct CLI {
         options.dryRun = arguments.popFlag("--dry-run")
         options.yes = arguments.popFlag("--yes")
         options.load = !arguments.popFlag("--no-load")
-        options.add = try ComponentRequest.parse(profile: nil, only: arguments.popOption("--add"), except: nil).only
+        let choice = try ComponentRequest.parse(profile: nil, only: arguments.popOption("--add"), except: arguments.popOption("--except"))
+        options.add = choice.only
+        options.except = choice.except
         if arguments.popFlag("--clean-caches") { options.cleanCaches = true }
         if arguments.popFlag("--keep-caches") { options.cleanCaches = false }
         if arguments.popFlag("--shell") { options.shell = true }
@@ -98,11 +96,12 @@ struct CLI {
         guard terminal || options.yes || options.dryRun else {
             throw CommandError("setup asks questions. Run it in a terminal, or add --yes, or preview with --dry-run.", exitCode: 64)
         }
-        let setup = Setup(ask: { question in
+        var setup = Setup(ask: { question in
             print(question, terminator: "")
             fflush(stdout)
             return readLine()
         }, say: { print($0) })
+        setup.reporter = reporter()
         let config = StorageConfig(root: try setup.chooseRoot(home: home, explicit: root, interactive: terminal && !options.yes), home: home)
         try setup.run(config: config, options: options)
     }
@@ -125,6 +124,7 @@ struct CLI {
             for check in report.checks {
                 print(check.humanLine)
             }
+            report.space?.lines.forEach { print($0) }
 
             if report.passed {
                 print("OK xcode external storage doctor passed")
@@ -153,16 +153,19 @@ struct CLI {
 
         // A conflict must show before the copy, not after it.
         if installShims { _ = try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: true) }
-        let plan = try MountActions().install(
-            config: config,
-            toolPath: toolPath,
-            scope: scope,
-            load: load,
-            dryRun: dryRun,
-            components: request, localData: policy
-        ) {
-            guard installShims else { return [] }
-            return try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: dryRun)
+        let first = MountActions().installPlan(config: config, request: request, policy: policy)
+        let plan = try transfer(first, home: config.home, dryRun: dryRun) { actions in
+            try actions.install(
+                config: config,
+                toolPath: toolPath,
+                scope: scope,
+                load: load,
+                dryRun: dryRun,
+                components: request, localData: policy
+            ) {
+                guard installShims else { return [] }
+                return try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: dryRun)
+            }
         }
 
         printActions(plan, verbose: verbose)
@@ -325,6 +328,7 @@ struct CLI {
         let verbose = arguments.popFlag("--verbose")
         let sleep = name == "eject" && arguments.popFlag("--sleep")
         let unload = name == "restore" && arguments.popFlag("--unload")
+        let leave = name == "restore" && arguments.popFlag("--leave-on-ssd")
         let only = name == "restore" ? arguments.popOption("--only") : nil
         let request = try ComponentRequest.parse(profile: nil, only: only, except: nil)
         let config = try makeConfig(arguments: &arguments)
@@ -332,7 +336,11 @@ struct CLI {
         let actions = MountActions()
         let plan: [String]
         switch name {
-        case "restore": plan = try actions.restore(config: config, only: request.only, unload: unload, dryRun: dryRun)
+        case "restore":
+            let first = actions.restorePlan(config: config, only: request.only, dryRun: dryRun)
+            plan = try transfer(first, home: config.home, dryRun: dryRun, away: false) {
+                try $0.restore(config: config, only: request.only, unload: unload, leaveOnSSD: leave, dryRun: dryRun)
+            }
         case "recover": plan = try actions.recover(config: config, dryRun: dryRun)
         default: plan = try actions.eject(config: config, dryRun: dryRun, sleep: sleep)
         }
@@ -350,9 +358,12 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
-        let actions = try MountActions().install(
-            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
-        )
+        let first = MountActions().installPlan(config: config, request: request, policy: policy)
+        let actions = try transfer(first, home: config.home, dryRun: dryRun) {
+            try $0.install(
+                config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
+            )
+        }
         printActions(actions, verbose: verbose)
     }
 
@@ -367,9 +378,12 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
-        let actions = try MountActions().repair(
-            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
-        )
+        let first = MountActions().installPlan(config: config, request: request, policy: policy)
+        let actions = try transfer(first, home: config.home, dryRun: dryRun) {
+            try $0.repair(
+                config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
+            )
+        }
         printActions(actions, verbose: verbose)
     }
 
@@ -881,6 +895,30 @@ struct CLI {
         }
     }
 
+    private func reporter() -> StepReporter {
+        StepReporter { line in
+            print(line)
+            fflush(stdout)
+        }
+    }
+
+    /// Shows the plan, then does the work and shows each copy, then the measured free space.
+    private func transfer(_ plan: TransferPlan, home: String, dryRun: Bool, away: Bool = true,
+                          _ work: (MountActions) throws -> [String]) throws -> [String] {
+        plan.lines.forEach { print($0) }
+        fflush(stdout)
+        let reporter = reporter()
+        defer { reporter.finish() }
+        var actions = MountActions()
+        actions.onStep = { reporter.step($0) }
+        let before = StorageSpace.macFree(home: home)
+        let result = try work(actions)
+        reporter.finish()
+        let after = StorageSpace.macFree(home: home)
+        if !dryRun, plan.bytes > 0, let line = StorageSpace.change(before: before, after: after, moved: away ? plan.bytes : 0) { print(line) }
+        return result
+    }
+
     private func printActions(_ actions: [String], verbose: Bool) {
         let messages = ActionLogFormatter.messages(for: actions)
         if messages.isEmpty {
@@ -951,13 +989,24 @@ struct CLI {
         }
     }
 
+    private func printHelp(_ topic: HelpTopic) {
+        switch topic {
+        case .general: printHelp()
+        case .mounts: printMountsHelp()
+        case .sim: printSimHelp()
+        case .xcodes: printXcodesHelp()
+        case .daemon: printDaemonHelp()
+        case .launchd: printLaunchdHelp()
+        }
+    }
+
     private func printHelp() {
         print(
             """
             macos-offload manages external Xcode and CoreSimulator storage.
 
             Usage:
-              macos-offload setup [--root PATH] [--home PATH] [--add rustup,jetbrains,npm] [--clean-caches|--keep-caches] [--shell|--no-shell] [--no-load] [--yes] [--dry-run]
+              macos-offload setup [--root PATH] [--home PATH] [--add LIST] [--except LIST] [--clean-caches|--keep-caches] [--shell|--no-shell] [--no-load] [--yes] [--dry-run]
               macos-offload doctor [--root PATH] [--home PATH] [--require-shims] [--skip-simctl] [--strict] [--json]
               macos-offload repair [--root PATH] [--home PATH] [--shim-dir PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--install-shims] [--load] [--dry-run] [--verbose]
               macos-offload init [--root PATH] [--dry-run] [--no-create-images] [--verbose]
@@ -969,7 +1018,7 @@ struct CLI {
               macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
               macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
               macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
-              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
+              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--leave-on-ssd] [--dry-run] [--verbose]
               macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
@@ -1035,7 +1084,7 @@ struct CLI {
               macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
               macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
               macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
-              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
+              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--leave-on-ssd] [--dry-run] [--verbose]
               macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
@@ -1051,7 +1100,8 @@ struct CLI {
 
             Existing local data requires --migrate (verify a copy inside an empty image)
             or --backup-only (keep the verified backup without importing it).
-            Restore copies mounted data back to empty internal folders. Recover reverses
+            Restore copies mounted data back to empty internal folders. Files of optional tools
+            that it cannot bring back stop it, unless you add --leave-on-ssd. Recover reverses
             an interrupted operation. Eject stops tools and ejects the external disk.
             Add --sleep to request sleep only after confirming ejection. Active builds
             block this request. The agent checks the SSD again on wake. If local files block
@@ -1064,6 +1114,8 @@ struct CLI {
             what is installed and add what --profile or --only names. LIST is separated by commas.
             On an existing install, --except alone adds nothing. Uninstall --only LIST removes
             the named components. Uninstall --except LIST keeps those and removes the rest.
+            Components named with --except on install, repair or setup, and components that you
+            remove or restore one by one, stay on this Mac until you name them with --only or --add.
             To remove the entire user install, run macos-offload mounts uninstall --scope user --unload.
             Run macos-offload components for macOS requirements. Only user-owned paths are mounted.
             CoreSimulator system paths remain on the internal volume.

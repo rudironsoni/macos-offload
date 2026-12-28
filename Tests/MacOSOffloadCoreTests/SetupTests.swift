@@ -15,7 +15,7 @@ private func diskInfo(_ changes: [String: Any] = [:]) throws -> Data {
 }
 
 /// Real commands, except that no program of this Mac is seen.
-private struct QuietRunner: CommandRunning {
+struct QuietRunner: CommandRunning {
     func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
         if executable == "/bin/ps" { return ProcessResult(exitCode: 0, stdout: "0 1 /sbin/launchd\n", stderr: "") }
         return try SystemCommandRunner().run(executable, arguments: arguments, environment: environment)
@@ -161,7 +161,7 @@ private struct QuietRunner: CommandRunning {
     let before = try [config.root, config.home].map { try FileManager.default.subpathsOfDirectory(atPath: $0).sorted() }
     var options = Setup.Options(toolPath: "/tmp/macos-offload")
     let said = LockedBox([String]())
-    let setup = Setup(runner: QuietRunner(), ask: { $0.hasPrefix("Start?") ? "n" : "y" }, say: { line in said.update { $0.append(line) } })
+    let setup = Setup(runner: QuietRunner(), ask: { $0.hasPrefix("Start?") ? "n" : $0.hasPrefix("Keep any") ? "" : "y" }, say: { line in said.update { $0.append(line) } })
     #expect(throws: CommandError.self) { try setup.run(config: config, options: options) }
     options.dryRun = true
     options.cleanCaches = true
@@ -196,8 +196,14 @@ func setupMovesAndRestoresRealFolders() throws {
     options.add = ["rustup", "jetbrains"]
     options.cleanCaches = true
     options.shell = true
-    let setup = Setup(runner: QuietRunner(), ask: { _ in Issue.record("asked a question"); return nil }, say: { _ in })
+    let said = LockedBox([String]())
+    var setup = Setup(runner: QuietRunner(), ask: { _ in Issue.record("asked a question"); return nil }, say: { line in said.update { $0.append(line) } })
+    setup.reporter = StepReporter { line in said.update { $0.append(line) } }
     try setup.run(config: config, options: options)
+    let copy = try #require(said.value.firstIndex { $0.hasPrefix("Copy Rust toolchains to the SSD (") }, "\(said.value)")
+    let done = try #require(said.value.firstIndex { $0.hasPrefix("==> ") })
+    let free = try #require(said.value.firstIndex { $0.hasPrefix("This Mac now has ") })
+    #expect(copy < done && done < free && said.value.last?.hasPrefix("Ready.") == true)
 
     for path in [rust, editor, build] { #expect(try String(contentsOfFile: path, encoding: .utf8) == "keep " + path) }
     for id in ["rustup", "jetbrains", "derived-data"] {

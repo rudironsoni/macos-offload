@@ -94,6 +94,7 @@ extension MountActions {
                 journal.staged[mount.id] = inode
                 try journal.save(config)
                 try fileManager.createDirectory(atPath: backup, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                report("Copy", mount, "to the SSD", of: sources)
                 try StorageTransfer.copy(path, to: backup)
                 try "id=\(mount.id)\nmountPoint=\(path)\nbackup=\(backup)\n".write(toFile: backup + ".manifest", atomically: true, encoding: .utf8)
                 try requireIdle(config, moving: [mount.id])
@@ -112,6 +113,7 @@ extension MountActions {
                         if try clearOldCopy(in: mount, backup: backup) {
                             cleared.append("Replaced the copy that was already in the \(mount.id) image. The new copy has all of its files")
                         }
+                        report("Fill the image of", mount, "from that copy", of: sources)
                         try StorageTransfer.copy(backup, to: mount.mountPoint, intoImage: true)
                         try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
                         _ = try verifiedMountedIDs(mounts: [mount])
@@ -201,7 +203,7 @@ extension MountActions {
     }
 
     public func restore(
-        config given: StorageConfig, only: [String]? = nil, unload: Bool = false, dryRun: Bool,
+        config given: StorageConfig, only: [String]? = nil, unload: Bool = false, leaveOnSSD: Bool = false, dryRun: Bool,
         freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes
     ) throws -> [String] {
         func work() throws -> [String] {
@@ -232,9 +234,7 @@ extension MountActions {
             let table = try state.mounts()
             _ = try verifiedMountedIDs(mounts: mounts)
             try requireRestorable()
-            var plans = ToolStorage.all.filter { ids.contains($0.id) }.map {
-                "Stop redirecting " + $0.id + " and leave its files on the SSD. Use tools export first to copy them back."
-            }
+            var plans = try staysOnSSD(ids, config: config, saved: saved, whole: remaining.isEmpty, accepted: leaveOnSSD, dryRun: dryRun)
             var required: Int64 = 64 * 1024 * 1024
             for mount in mounts {
                 try StorageTransfer.checkPath(mount.mountPoint, below: config.home)
@@ -257,6 +257,7 @@ extension MountActions {
                     try fileManager.createDirectory(atPath: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                     journal.staged[mount.id] = try StorageTransfer.info(stage)?.st_ino
                     try journal.save(config)
+                    report("Copy", mount, "to this Mac", of: mounts.filter { !$0.readOnlyRuntime })
                     try StorageTransfer.copy(mount.mountPoint, to: stage, fromImage: true)
                 }
                 try requireRestorable()
@@ -269,6 +270,7 @@ extension MountActions {
                     }
                     let path = mount.mountPoint
                     let stage = journal.stage(mount)
+                    report("Compare", mount, "with its copy", of: mounts.filter { !$0.readOnlyRuntime })
                     try StorageTransfer.verify(path, stage, fromImage: true)
                     plans += try unmount(managedMount: mount, dryRun: false)
                     try StorageTransfer.publish(stage, at: path)
@@ -284,7 +286,7 @@ extension MountActions {
                     if ids.contains("xcode-apps") {
                         plans += try XcodesSettings(config: config, runner: runner).remove(dryRun: false)
                     }
-                    try MountLifecycleFiles.write(configuration: saved.with(components: remaining, profile: nil), config: config, fileManager: fileManager)
+                    try MountLifecycleFiles.write(configuration: saved.with(components: remaining, profile: nil).with(pinned: (saved.pinned ?? []) + ids), config: config, fileManager: fileManager)
                     let verified = try verifiedMountedIDs(mounts: Components.mounts(ids: remaining, config: config))
                     try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: .ready, rootPath: config.root,
                         volumeUUID: saved.volumeUUID, mountedIDs: verified), config: config)

@@ -27,6 +27,8 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
     public let profile: String?
     /// Non-default tool directories, relative to the verified root.
     var toolDirectories: [String: String]?
+    /// Components that the user keeps on this Mac. Older versions ignore this list.
+    public var pinned: [String]?
 
     public static let supportedSchemaVersions = 1...2
 
@@ -52,7 +54,7 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
         MountConfiguration(
             rootPath: rootPath, volumeUUID: volumeUUID, volumeRelativePath: volumeRelativePath,
             components: components, profile: profile, toolDirectories: toolDirectories
-        )
+        ).with(pinned: pinned ?? [])
     }
 
     func with(components: [String], profile: String?) -> MountConfiguration {
@@ -60,7 +62,15 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
             rootPath: rootPath, volumeUUID: volumeUUID, volumeRelativePath: volumeRelativePath,
             components: components, profile: profile ?? self.profile,
             toolDirectories: toolDirectories?.filter { components.contains($0.key) }
-        )
+        ).with(pinned: pinned ?? [])
+    }
+
+    /// What is installed is not pinned, whatever was asked for before.
+    func with(pinned ids: [String]) -> MountConfiguration {
+        var copy = self
+        let kept = Set(ids).subtracting(components ?? [])
+        copy.pinned = kept.isEmpty ? nil : kept.sorted()
+        return copy
     }
 }
 

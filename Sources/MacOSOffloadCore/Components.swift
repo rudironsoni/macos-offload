@@ -380,4 +380,6 @@ public struct ComponentStatus: Codable, Equatable, Sendable {
     public var supported: Bool = true
     public var data: ComponentData = .yours
     public var testedMacOS: [Int] = []
+    /// The user keeps it on this Mac.
+    public var pinned: Bool = false
 }

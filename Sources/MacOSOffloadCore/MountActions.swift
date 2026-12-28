@@ -7,6 +7,7 @@ public struct MountStatusReport: Codable, Equatable, Sendable {
     public let lifecycle: MountLifecycleSnapshot?
     /// Every component of this version, with whether this install has it.
     public let components: [ComponentStatus]?
+    public internal(set) var space: StorageSpace?
 
     public var isOffline: Bool {
         checks.contains { $0.status == .offline }
@@ -45,6 +46,10 @@ public struct MountActions {
     private let releaser: ImageReleasing
     private let reserve: SpaceReserve
     private let probe: MountProbing
+    /// The used bytes of the volume at a mount point. Nil when none is mounted there.
+    var volumeUse: @Sendable (String) -> Int64? = VolumeUse.used
+    /// Called before each long copy.
+    public var onStep: (@Sendable (String) -> Void)?
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),
@@ -93,7 +98,7 @@ public struct MountActions {
             let installed = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)?.components ?? []
             let plan = try Components.leaveOutLinks(componentPlan(request, config: config), named: request.named, installed: installed, config: config)
             try Components.requireSupported(plan.target)
-            let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
+            let selection = Selection(ids: plan.target, profile: request.profile?.rawValue, pinned: request.except)
             let scripted = try scriptConfig(config)
             let agent = MountLaunchdTemplates(config: scripted, toolPath: toolPath).userAgentPlist
             let launchers = ToolLaunchers(config: scripted, ids: plan.target,
@@ -198,22 +203,30 @@ public struct MountActions {
         if current.contains("runtime-image"), request.only == nil {
             requested.removeAll { $0 == "runtimes" }
         }
+        let onDisk = request.except.filter(current.contains)
+        let moveBack = onDisk.isEmpty ? [] : [
+            "\(onDisk.joined(separator: ", ")) is already on the SSD. To move it back: macos-offload mounts restore --only \(onDisk.joined(separator: ","))"
+        ]
         if request.profile == nil, request.only == nil {
-            return (current, ["--except alone leaves an existing install unchanged. Use --profile default to add components."])
+            return (current, ["--except alone leaves an existing install unchanged. Use --profile default to add components."] + moveBack)
         }
+        // A profile is not a request for something that the user keeps on this Mac.
+        let pinned = request.only == nil ? requested.filter { saved.pinned?.contains($0) == true && !current.contains($0) } : []
+        requested.removeAll(where: pinned.contains)
         let target = Components.all.map(\.id).filter { current.contains($0) || requested.contains($0) }
         try Components.validateVariants(target)
         let kept = current.filter { !requested.contains($0) }
         let notes = kept.isEmpty ? [] : [
             "\(kept.joined(separator: ", ")) stays installed. To remove it: macos-offload mounts uninstall --only \(kept.joined(separator: ","))"
         ]
-        return (target, notes)
+        return (target, notes + moveBack + (pinned.isEmpty ? [] : ["Kept on this Mac, as you chose: " + Components.toAdd(pinned)]))
     }
 
     /// The components of one reconcile, and the profile name to save with them.
     struct Selection {
         let ids: [String]
         let profile: String?
+        var pinned: [String] = []
     }
 
     public func reconcile(
@@ -299,7 +312,7 @@ public struct MountActions {
             if let selection, let saved {
                 let current = try Components.installedIDs(saved: saved)
                 let additions = Set(ids).subtracting(current)
-                let updated = saved.with(components: ids, profile: selection.profile)
+                let updated = saved.with(components: ids, profile: selection.profile).with(pinned: (saved.pinned ?? []) + selection.pinned)
                 if updated != saved {
                     // Record the full set before changing any folder. Even an interrupted
                     // rollback must leave the agent able to find a busy image.
@@ -649,7 +662,7 @@ public struct MountActions {
             if !dryRun, !removed.isEmpty {
                 let remaining = installed.filter { !removed.contains($0) }
                 try MountLifecycleFiles.write(
-                    configuration: saved.with(components: remaining, profile: nil),
+                    configuration: saved.with(components: remaining, profile: nil).with(pinned: (saved.pinned ?? []) + removed),
                     config: given,
                     fileManager: fileManager
                 )
@@ -899,7 +912,9 @@ public struct MountActions {
                     lastError: "Check the disk and run mounts repair for " + unavailable.joined(separator: ", "))
                 lifecycle?.lastSleep = saved.lastSleep
             }
-            return MountStatusReport(checks: checks, lifecycle: lifecycle, components: statuses)
+            var report = MountStatusReport(checks: checks, lifecycle: lifecycle, components: statuses)
+            report.space = space(config: current, unavailable: unavailable)
+            return report
         } catch {
             return MountStatusReport(checks: [DoctorCheck(.fail, "Saved configuration is usable", detail: describe(error))])
         }
@@ -921,7 +936,8 @@ public struct MountActions {
                 minimumMacOS: component.minimumMacOS,
                 supported: component.minimumMacOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
                 data: component.data,
-                testedMacOS: component.testedMacOS
+                testedMacOS: component.testedMacOS,
+                pinned: saved?.pinned?.contains(component.id) == true
             )
         }
     }
@@ -931,7 +947,7 @@ public struct MountActions {
         return mountChecks(config: config, scope: scope, includeLaunchd: includeLaunchd, unavailable: &unavailable)
     }
 
-    private func mountChecks(
+    func mountChecks(
         config: StorageConfig, scope: LaunchdScope, includeLaunchd: Bool, unavailable: inout [String]
     ) -> [DoctorCheck] {
         var checks: [DoctorCheck] = []
@@ -979,9 +995,10 @@ public struct MountActions {
         for managedMount in mounts {
             checks.append(symlinkCheck(managedMount))
             for (path, backup) in leftovers(of: managedMount, config: config) {
+                let size = "(\(DiskUsage.text(DiskUsage.bytes(path))))"
                 checks.append(DoctorCheck(.warn, "Old local copy of \(managedMount.id) still uses space on this Mac", detail: backup == nil
-                    ? "\(path) has no backup on the SSD. Inspect it, then delete it yourself."
-                    : "\(path). Run mounts repair to remove it."))
+                    ? "\(path) \(size) has no backup on the SSD. Inspect it, then delete it yourself."
+                    : "\(path) \(size). Run mounts repair to remove it."))
             }
             do {
                 try validateMountPaths(managedMount)
@@ -1187,7 +1204,7 @@ public struct MountActions {
                     volumeRelativePath: detected.relativePath,
                     components: initialSelection?.ids,
                     profile: initialSelection?.profile
-                ),
+                ).with(pinned: initialSelection?.pinned ?? []),
                 config: config,
                 fileManager: fileManager
             )
