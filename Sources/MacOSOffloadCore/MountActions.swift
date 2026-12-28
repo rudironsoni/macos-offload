@@ -8,14 +8,22 @@ public struct MountStatusReport: Codable, Equatable, Sendable {
     /// Every component of this version, with whether this install has it.
     public let components: [ComponentStatus]?
 
+    public var isOffline: Bool {
+        checks.contains { $0.status == .offline }
+    }
+
+    public var exitCode: Int32 {
+        isOffline ? 69 : passed ? 0 : 1
+    }
+
     public var passed: Bool {
-        checks.allSatisfy { $0.status != .fail }
+        checks.allSatisfy { $0.status != .fail && $0.status != .offline }
             && lifecycle.map { $0.state == .ready } != false
     }
 
     public var failureCount: Int {
         checks.filter { $0.status == .fail }.count
-            + (lifecycle.map { $0.state == .ready ? 0 : 1 } ?? 0)
+            + (lifecycle.map { $0.state == .ready || isOffline ? 0 : 1 } ?? 0)
     }
 
     public init(checks: [DoctorCheck], lifecycle: MountLifecycleSnapshot? = nil, components: [ComponentStatus]? = nil) {
@@ -154,7 +162,8 @@ public struct MountActions {
             }
         }
         // Plan and publish under the same lock as agent reconciliation and removal.
-        return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
+        let retiring = { try retiringLegacyAgents(config, dryRun: dryRun, work) }
+        return try dryRun ? retiring() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: retiring)
     }
 
     public func repair(
@@ -391,6 +400,7 @@ public struct MountActions {
             } else {
                 state = .failed
             }
+            if let hint = privacyHint(error, config: config) { message = hint + "\n" + message }
             try? writeLifecycleSnapshot(
                 snapshot: MountLifecycleSnapshot(
                     state: state,
@@ -443,7 +453,7 @@ public struct MountActions {
         return (actions + problems.map { "Warning: " + $0 + ". Run mounts repair." }, problems)
     }
 
-    private static let lockedVolume = rootUnavailable + " (encrypted SSD locked)"
+    static let lockedVolume = rootUnavailable + " (encrypted SSD locked)"
     static let rootUnavailable = "configured external root is not available"
 
     /// The configuration with the root where the volume is mounted right now. The volume is
@@ -693,9 +703,12 @@ public struct MountActions {
             if !dryRun, scope != .system { try XcodesSettings(config: config, runner: runner).requireRemovable() }
             var journal = try scope == .system ? nil : beginRemoval(config: config, ids: nil, unload: unload, dryRun: dryRun)
             do {
-                var actions = try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun) { id in
-                    try journal?.record(id, config: config)
+                let uninstallAll = {
+                    try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun) { id in
+                        try journal?.record(id, config: config)
+                    }
                 }
+                var actions = try scope == .system ? uninstallAll() : retiringLegacyAgents(config, dryRun: dryRun, uninstallAll)
                 try journal?.finish(config)
                 if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() + ShellSettings.remove(config: config, runner: runner) }
                 return actions
@@ -711,18 +724,24 @@ public struct MountActions {
     /// The label is the same for every home. An agent that launchd loaded from the file of
     /// another home is not this one. Without a clear path it counts as this one.
     func agentIsLoaded(config: StorageConfig) throws -> Bool {
+        try agentPrint(config: config) != nil
+    }
+
+    /// What launchd says about the agent of this home. Nil when it has not loaded it.
+    func agentPrint(config: StorageConfig) throws -> String? {
         let target = agentTarget(config)
         let result = try runner.run("/bin/launchctl", arguments: ["print", target], environment: [:])
         if result.succeeded {
             let prefix = "path = "
             guard let loaded = result.stdout.split(separator: "\n").map({ $0.trimmingCharacters(in: .whitespaces) })
-                .first(where: { $0.hasPrefix(prefix) })?.dropFirst(prefix.count), loaded.hasPrefix("/") else { return true }
+                .first(where: { $0.hasPrefix(prefix) })?.dropFirst(prefix.count), loaded.hasPrefix("/") else { return result.stdout }
             let (file, own) = (String(loaded) as NSString, config.mountUserLaunchAgentPath as NSString)
             // Compare the folders, because the file itself may be gone by now.
-            return file.lastPathComponent == own.lastPathComponent
+            let isOwn = file.lastPathComponent == own.lastPathComponent
                 && PathMatching.same(file.deletingLastPathComponent, own.deletingLastPathComponent)
+            return isOwn ? result.stdout : nil
         }
-        if result.exitCode == 113 { return false } // launchd could not find this service
+        if result.exitCode == 113 { return nil } // launchd could not find this service
         throw CommandError("cannot determine whether \(target) is loaded: \(result.stderr)", exitCode: 69)
     }
 
@@ -745,7 +764,12 @@ public struct MountActions {
 
     private func startAgent(config: StorageConfig) throws {
         try stopAgent(config: config)
-        try runOrThrow(["/bin/launchctl", "bootstrap", "gui/\(getuid())", config.mountUserLaunchAgentPath])
+        do {
+            try runOrThrow(["/bin/launchctl", "bootstrap", "gui/\(getuid())", config.mountUserLaunchAgentPath])
+        } catch {
+            guard agentIsTurnedOff(config) else { throw error }
+            throw CommandError("The mount agent is turned off. \(Self.turnedOff)\n\(describe(error))", exitCode: 78)
+        }
     }
 
     private func agentTarget(_ config: StorageConfig) -> String {
@@ -837,7 +861,7 @@ public struct MountActions {
         if scope == .user || scope == .all {
             // Nothing is installed any more. Without this a later install would be treated
             // as a change of the old one, and status would keep reporting an old state.
-            for path in [config.mountStatePath, config.mountConfigurationPath] where fileManager.fileExists(atPath: path) {
+            for path in [config.mountStatePath, config.mountConfigurationPath, AgentRecord.path(config), DoctorRecord.path(config)] + LegacyInstall.records(config) where fileManager.fileExists(atPath: path) {
                 actions.append("rm -f \(path.shellQuoted)")
                 if !dryRun {
                     try unlinkRecord(path)
@@ -863,7 +887,8 @@ public struct MountActions {
                 var waiting = MountLifecycleSnapshot(state: state, rootPath: config.root,
                     volumeUUID: lifecycle?.volumeUUID, mountedIDs: [], lastError: error.message)
                 waiting.lastSleep = lifecycle?.lastSleep
-                return MountStatusReport(checks: [DoctorCheck(.fail, "External SSD identity", detail: error.message)],
+                let identity = offlineCheck(error, config: config) ?? DoctorCheck(.fail, "External SSD identity", detail: error.message)
+                return MountStatusReport(checks: [identity] + localChecks(config: config),
                                          lifecycle: waiting, components: statuses)
             }
             let checks = mountChecks(config: current, scope: scope, includeLaunchd: true, unavailable: &unavailable)
@@ -1005,8 +1030,7 @@ public struct MountActions {
 
         if includeLaunchd {
             if scope == .user || scope == .all {
-                checks.append(pathExists(config.mountUserLaunchAgentPath, label: "Mount user LaunchAgent exists"))
-                checks.append(agentCheck(config))
+                checks += localChecks(config: config)
             }
             if scope == .system || scope == .all {
                 checks.append(contentsOf: legacySystemChecks(config: config, attachments: attachments ?? []))
@@ -1014,15 +1038,6 @@ public struct MountActions {
         }
 
         return checks
-    }
-
-    /// A warning only: an install without --load leaves the agent off until the next login.
-    private func agentCheck(_ config: StorageConfig) -> DoctorCheck {
-        let label = "Mount agent is running"
-        do {
-            return try agentIsLoaded(config: config) ? DoctorCheck(.pass, label)
-                : DoctorCheck(.warn, label, detail: "no, it starts at the next login. To start it now, run mounts repair --load")
-        } catch { return DoctorCheck(.warn, label, detail: describe(error)) }
     }
 
     private func legacySystemChecks(config: StorageConfig, attachments: [DiskImageAttachment]) -> [DoctorCheck] {
@@ -1086,12 +1101,24 @@ public struct MountActions {
                     )
                 )
                 if !dryRun {
+                    // A stop halfway leaves an image without a file system. Under its own name
+                    // every later repair would take it for a good one.
+                    let partial = parent + "/" + managedMount.id + ".partial.sparsebundle"
+                    if try StorageTransfer.info(partial) != nil {
+                        for attachment in try state.attachments().attachments(of: partial) {
+                            _ = try eject(attachment, force: false, dryRun: false)
+                        }
+                        try StorageTransfer.removeTree(partial, using: fileManager)
+                    }
                     try images.create(
-                        imagePath: managedMount.imagePath,
+                        imagePath: partial,
                         size: managedMount.defaultSize,
                         volumeName: managedMount.volumeName,
                         fileManager: fileManager
                     )
+                    if fileManager.fileExists(atPath: partial) {
+                        try StorageTransfer.renameExclusive(partial, managedMount.imagePath)
+                    }
                     if Components.component(managedMount.id)?.data == .rebuildable {
                         do { try StorageTransfer.excludeFromBackup(managedMount.imagePath) }
                         catch { actions.append("Warning: could not leave \(managedMount.imagePath) out of backups") }
@@ -1581,6 +1608,12 @@ public struct MountActions {
         return [command.map(\.shellQuoted).joined(separator: " ")] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
     }
 
+    static func isBusy(_ message: String) -> Bool {
+        let text = message.lowercased()
+        return ["resource busy", "it is busy", "be unmounted", "failed to unmount", "couldn't unmount", "dissented"]
+            .contains { (part: String) in text.contains(part) }
+    }
+
     /// macOS itself opens a volume for a moment, for example to index it. One refusal must not
     /// undo a whole restore. Never forced: a program that keeps a file open still stops this.
     private func ejectWhenIdle(_ managedMount: ManagedMount, _ command: [String]) throws {
@@ -1588,9 +1621,7 @@ public struct MountActions {
         var step: () throws -> Void = { try runOrThrow(command) }
         while true {
             do { return try step() } catch {
-                let text = describe(error).lowercased()
-                guard ["resource busy", "it is busy", "be unmounted", "failed to unmount", "couldn't unmount", "dissented"].contains(where: { (part: String) in text.contains(part) }),
-                      Date() < deadline else { throw error }
+                guard Self.isBusy(describe(error)), Date() < deadline else { throw error }
             }
             usleep(500_000)
             // The mount can change hands meanwhile. Look again before every try.

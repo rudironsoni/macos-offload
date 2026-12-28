@@ -128,13 +128,13 @@ struct CLI {
 
             if report.passed {
                 print("OK xcode external storage doctor passed")
-            } else {
+            } else if !report.isOffline {
                 FileHandle.standardError.write(Data("FAIL xcode external storage doctor found \(report.failureCount) issue(s)\n".utf8))
             }
         }
 
         if !report.passed {
-            throw ExitRequested(code: 1)
+            throw ExitRequested(code: report.exitCode)
         }
     }
 
@@ -298,9 +298,10 @@ struct CLI {
         case "compact":
             let only = try ComponentRequest.parse(profile: nil, only: arguments.popOption("--only"), except: nil).only
             let dryRun = arguments.popFlag("--dry-run")
+            let detach = arguments.popFlag("--detach")
             let config = try makeConfig(arguments: &arguments)
             try arguments.rejectUnknown()
-            for line in try MountActions().compact(config: config, only: only, dryRun: dryRun) { print(line) }
+            for line in try MountActions().compact(config: config, only: only, dryRun: dryRun, detach: detach) { print(line) }
         case "flush":
             try mountsFlush(arguments: &arguments)
         case "reserve":
@@ -523,13 +524,13 @@ struct CLI {
             }
             if report.passed {
                 print("OK macos-offload mounts status passed")
-            } else {
+            } else if !report.isOffline {
                 FileHandle.standardError.write(Data("FAIL macos-offload mounts status found \(report.failureCount) issue(s)\n".utf8))
             }
         }
 
         if !report.passed {
-            throw ExitRequested(code: 1)
+            throw ExitRequested(code: report.exitCode)
         }
     }
 
@@ -974,7 +975,7 @@ struct CLI {
               macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-sim-delete]
-              macos-offload mounts compact [--only ID,...] [--root PATH] [--home PATH] [--dry-run]
+              macos-offload mounts compact [--only ID,...] [--detach] [--root PATH] [--home PATH] [--dry-run]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
               macos-offload components [--home PATH] [--json]
@@ -1039,7 +1040,7 @@ struct CLI {
               macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
               macos-offload mounts verify --scratch-root PATH [--mode user|e2e] [--home PATH] [--runtime ID] [--device-type ID] [--keep-artifacts] [--allow-sim-delete]
-              macos-offload mounts compact [--only ID,...] [--root PATH] [--home PATH] [--dry-run]
+              macos-offload mounts compact [--only ID,...] [--detach] [--root PATH] [--home PATH] [--dry-run]
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
 

@@ -13,16 +13,46 @@ final class AgentLifecycle {
     private var runtimes: [String: Set<String>] = [:]
     private var missing: [String: Set<String>] = [:]
     private var identity: String?
+    /// The disk was ready, and nobody has been told yet that it is gone.
+    private var wasReady: Bool
+    private var lost: String?
+    private var refusal: String?
+    /// After a start or a wake the disk can still be on its way.
+    private let grace: TimeInterval
+    private var quietUntil: Date
     private(set) var sleeping = false
 
-    init(config: StorageConfig, actions: MountActions, flusher: MountFlusher) {
+    init(config: StorageConfig, actions: MountActions, flusher: MountFlusher, grace: TimeInterval = 60) {
         self.config = config
         self.actions = actions
         self.flusher = flusher
+        self.grace = grace
+        quietUntil = Date() + grace
+        let state = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.state
+        wasReady = state == .ready || state == .sleeping
+    }
+
+    /// What status needs to know about this process, and the macOS build to compare with later.
+    static func recordStart(_ config: StorageConfig) {
+        guard let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default),
+              !saved.rootPath.isEmpty else { return }
+        try? AgentRecord.write(config)
+        if DoctorRecord.load(config) == nil { try? DoctorRecord.write(config) }
     }
 
     func reconcile() throws {
         guard !sleeping else { return }
+        do {
+            try reconcileMounts()
+            refusal = nil
+            announceUpdate()
+        } catch {
+            announceRefusal(error)
+            throw error
+        }
+    }
+
+    private func reconcileMounts() throws {
         try MountLifecycleFiles.withLock(config: config, fileManager: .default) {
             try MountOperation.requireClear(config)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) else {
@@ -34,6 +64,7 @@ final class AgentLifecycle {
                 notified.removeAll()
                 identity = saved.volumeUUID
             }
+            forgetEjectedDisk()
             let settings = XcodesSettings(config: actions.effectiveConfig(config), runner: actions.runner)
             do { try settings.refresh() }
             catch { logger.error("login environment refresh failed: \(String(describing: error), privacy: .public)") }
@@ -44,6 +75,7 @@ final class AgentLifecycle {
                 _ = try actions.reconcileLocked(config: config, dryRun: false, createImages: false, selection: nil)
             } catch {
                 try PowerWindow.check()
+                announceDisconnect(error, saved: saved)
                 if !warnedSelection, let warning = XcodesCompatibilityActions(runner: actions.runner).selectionWarning(config) {
                     warnedSelection = notify(warning.humanLine)
                 }
@@ -56,6 +88,8 @@ final class AgentLifecycle {
                 }
                 throw error
             }
+            wasReady = true
+            lost = nil
             warnedSelection = false
             warnedWrongDisk = false
             notified.removeAll()
@@ -83,6 +117,7 @@ final class AgentLifecycle {
             let mounts = try ManagedMounts.installed(config: config)
             let table = try actions.state.mounts()
             if mounts.contains(where: { table.entry(at: $0.mountPoint) == nil }) {
+                deliverDisconnect()
                 notifyConflicts(mounts)
                 return
             }
@@ -99,31 +134,71 @@ final class AgentLifecycle {
         "macos-offload mounts repair --root \(config.root.shellQuoted) --home \(config.home.shellQuoted) --scope user --backup-only"
     }
 
-    private func notifyConflicts(_ mounts: [ManagedMount]) {
-        guard let table = try? actions.state.mounts() else { return }
-        let conflicts = Set(mounts.compactMap { mount -> String? in
-            let path = mount.mountPoint
-            guard table.entry(at: path) == nil, table.nested(under: path).isEmpty,
-                  (try? StorageTransfer.checkPath(path, below: config.home)) != nil,
-                  let entries = try? StorageTransfer.entries(path), !entries.isEmpty else { return nil }
-            return mount.id
-        })
-        notified.formIntersection(conflicts)
-        guard !conflicts.isSubset(of: notified) else { return }
-        let message = "Local files in \(conflicts.sorted().joined(separator: ", ")). Reconnect and keep local files in a separate backup.\n" + Self.repairCommand(config)
-        if notify(message) { notified = conflicts }
+    /// An eject of this tool leaves a waiting state without an error. That one is no surprise.
+    private func forgetEjectedDisk() {
+        guard let snapshot = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default),
+              snapshot.state == .waitingForVolume, snapshot.lastError == nil else { return }
+        wasReady = false
+        lost = nil
     }
 
-    private func notify(_ message: String) -> Bool {
+    private func announceDisconnect(_ error: Error, saved: MountConfiguration) {
+        if wasReady, let check = actions.offlineCheck(error, config: config) {
+            wasReady = false
+            lost = check.label.contains("locked") ? check.label : actions.disconnectedMessage(config: config, saved: saved)
+        }
+        deliverDisconnect()
+    }
+
+    private func deliverDisconnect() {
+        guard let message = lost, Date() >= quietUntil else { return }
+        if notify(message, title: message.contains("locked") ? "SSD locked" : "SSD disconnected") { lost = nil }
+    }
+
+    /// Something that the user has to end first. The folders stay locked until then.
+    private func announceRefusal(_ error: Error) {
+        guard (try? PowerWindow.check()) != nil else { return }
+        let place = "--root \(config.root.shellQuoted) --home \(config.home.shellQuoted)"
+        let message: String
+        if (try? StorageTransfer.info(MountOperation.path(config))) != nil {
+            message = "An operation was interrupted, and its folders stay locked. Run macos-offload mounts recover " + place
+        } else if let hint = actions.privacyHint(error, config: config) {
+            message = hint
+        } else if (error as? CommandError)?.exitCode == 78, notified.isEmpty, !warnedWrongDisk {
+            let reason = actions.describe(error).split(separator: "\n").first.map(String.init) ?? "The folders stay locked."
+            message = reason + "\nRun macos-offload mounts status " + place
+        } else { return }
+        guard refusal != message else { return }
+        if notify(message) { refusal = message }
+    }
+
+    private func announceUpdate() {
+        guard DoctorRecord.isOutdated(config), var record = DoctorRecord.load(config),
+              record.announced != DoctorRecord.currentBuild,
+              notify("macOS was updated. Run macos-offload doctor to check the SSD.", title: "macos-offload") else { return }
+        record.announced = DoctorRecord.currentBuild
+        try? DoctorRecord.write(config, build: record.build, announced: record.announced)
+    }
+
+    private func notifyConflicts(_ mounts: [ManagedMount]) {
+        guard let ids = actions.localFiles(mounts, config: config) else { return }
+        let conflicts = Set(ids)
+        notified.formIntersection(conflicts)
+        guard !conflicts.isSubset(of: notified) else { return }
+        let warning = MountActions.localFilesWarning(ids, config: config)
+        if notify(warning.label + ". " + warning.detail) { notified = conflicts }
+    }
+
+    private func notify(_ message: String, title: String = "macos-offload needs repair") -> Bool {
         logger.error("\(message, privacy: .public)")
         // User paths are an argument, never interpolated into AppleScript source.
         let script = """
         on run argv
-            display notification (item 1 of argv) with title "macos-offload needs repair"
+            display notification (item 1 of argv) with title (item 2 of argv)
         end run
         """
         do {
-            let result = try actions.runner.run("/usr/bin/osascript", arguments: ["-e", script, "--", message],
+            let result = try actions.runner.run("/usr/bin/osascript", arguments: ["-e", script, "--", message, title],
                                                 environment: [:], timeoutSeconds: 5)
             guard result.succeeded else { throw CommandError(result.stderr) }
             return true
@@ -136,6 +211,7 @@ final class AgentLifecycle {
     func sleep(deadline: ContinuousClock.Instant = .now + .seconds(10),
                valid: @escaping @Sendable () -> Bool = { true }) throws {
         sleeping = true
+        forgetEjectedDisk()
         guard .now < deadline else { return }
         let window = PowerWindow(deadline: deadline, valid: valid)
         try PowerWindow.$current.withValue(window) {
@@ -260,6 +336,7 @@ final class AgentLifecycle {
 
     func wake() throws {
         sleeping = false
+        quietUntil = Date() + grace
         try reconcile()
     }
 

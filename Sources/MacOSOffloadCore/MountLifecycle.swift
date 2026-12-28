@@ -109,7 +109,14 @@ enum MountLifecycleFiles {
         fileManager: FileManager
     ) throws -> MountConfiguration? {
         try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
-        let path = config.mountConfigurationPath
+        if let saved = try load(config.mountConfigurationPath) { return saved }
+        // Saved by 0.3.2, under the old name. The next install or repair writes the new file.
+        let old = LegacyInstall.configurationPath(config)
+        try StorageTransfer.checkPath((old as NSString).deletingLastPathComponent, below: config.home)
+        return try load(old)
+    }
+
+    private static func load(_ path: String) throws -> MountConfiguration? {
         var info = stat()
         guard lstat(path, &info) == 0 else {
             if errno == ENOENT { return nil }

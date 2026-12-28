@@ -10,6 +10,13 @@ struct EjectPreparation {
         let uid: uid_t
         let pid: pid_t
         let path: String
+
+        /// The name of the program. A login shell has a dash in front.
+        var name: String {
+            let last = (path as NSString).lastPathComponent
+            return last.hasPrefix("-") ? String(last.dropFirst()) : last
+        }
+        var label: String { "\(name) (PID \(pid))" }
     }
 
     private func checked(_ executable: String, _ arguments: [String]) throws -> String {
@@ -110,17 +117,26 @@ struct EjectPreparation {
         }
     }
 
-    func stopTools(in root: String) throws {
+    /// Asks tools that run from these folders to end, and returns the ones that did.
+    @discardableResult
+    func stopTools(in root: String) throws -> [Tool] {
         func tools() throws -> [Tool] {
             try processes().filter {
                 $0.uid == getuid() && $0.pid > 1 && $0.pid != getpid() && PathMatching.isDescendant($0.path, of: root)
             }
         }
-        for tool in try tools() {
+        let stopping = try tools()
+        for tool in stopping {
             guard try tools().contains(tool) else { continue }
             _ = try checked("/bin/kill", ["-TERM", String(tool.pid)])
         }
-        try waitUntil("tools on \(root) are still running") { try tools().isEmpty }
+        do {
+            try waitUntil("tools on \(root) are still running") { try tools().isEmpty }
+        } catch let error as CommandError where error.exitCode == 75 {
+            let names = try tools().map(\.label).joined(separator: ", ")
+            throw CommandError("\(error.message). Quit them and try again: \(names)", exitCode: 75)
+        }
+        return stopping
     }
 
     private struct Listing: Decodable {
@@ -156,6 +172,77 @@ struct EjectPreparation {
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw CommandError(message, exitCode: 75) }
             Thread.sleep(forTimeInterval: 0.25)
         }
+    }
+}
+
+extension EjectPreparation {
+    struct Holder: Equatable {
+        let pid: pid_t
+        let name: String
+        /// Its working folder is on the disk.
+        let isInFolder: Bool
+        let path: String
+    }
+
+    /// Programs of this user that keep the disk in use, from `lsof`. Only a help for the message:
+    /// without an answer the list is empty, and the eject itself still refuses a busy disk.
+    func holders(on paths: [String], ignoring toolFolders: [String]) -> [Holder] {
+        // lsof exits with 1 when one of the paths has no user, so its output is what counts.
+        guard let result = try? runner.run("/usr/sbin/lsof", arguments: ["-w", "+fg", "-F", "pufGn"] + paths,
+                                           environment: [:], timeoutSeconds: 10),
+              result.exitCode != 124, let running = try? processes() else { return [] }
+        var used: [pid_t: Bool] = [:] // Whether the working folder is there.
+        var pid: pid_t = 0
+        var file = ""
+        for line in result.stdout.split(separator: "\n") {
+            let value = line.dropFirst()
+            switch line.first {
+            case "p": pid = pid_t(value) ?? 0
+            case "f":
+                file = String(value)
+                if Int(file) == nil { used[pid] = used[pid] == true || file == "cwd" }
+            case "G":
+                // Files opened only to be told about changes do not keep a disk busy.
+                let flags = value.split(separator: ";").first.flatMap { Int($0.dropFirst(2), radix: 16) } ?? 0
+                if Int(file) != nil, flags & Int(O_EVTONLY) == 0 { used[pid] = used[pid] ?? false }
+            default: break
+            }
+        }
+        return running.filter { tool in
+            used[tool.pid] != nil && tool.uid == getuid() && tool.pid != getpid() && !Self.leavesByItself(tool)
+                && !toolFolders.contains { PathMatching.isDescendant(tool.path, of: $0) }
+        }.map { Holder(pid: $0.pid, name: $0.name, isInFolder: used[$0.pid] == true, path: $0.path) }
+    }
+
+    /// Parts of macOS, simulators and this tool. They let go when asked.
+    private static func leavesByItself(_ tool: Tool) -> Bool {
+        let system = ["/System/Library/", "/usr/libexec/", "/usr/sbin/", "/Library/Apple/"]
+        let simulator = ["/CoreSimulator", ".simruntime/", "/Simulator.app/"]
+        return tool.name == "macos-offload" || tool.name.hasPrefix("launchd_sim")
+            || system.contains { (part: String) in tool.path.hasPrefix(part) }
+            || simulator.contains { (part: String) in tool.path.contains(part) }
+    }
+
+    /// One line per program with what to do about it. Never shows arguments: they can hold passwords.
+    func advice(_ holders: [Holder]) -> String {
+        let shells: Set<String> = ["zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "nu"]
+        var seen: Set<String> = []
+        var lines: [String] = []
+        for holder in holders {
+            var (name, step) = (holder.name, "quit it")
+            if let app = holder.path.components(separatedBy: "/").first(where: { $0.hasSuffix(".app") }) {
+                // The helpers of an app end with the app.
+                name = String(app.dropLast(4))
+                guard seen.insert(name).inserted else { continue }
+            } else if holder.isInFolder, shells.contains(name) {
+                step = "cd out of it or close it"
+            } else if name == "java", let arguments = try? checked("/bin/ps", ["-ww", "-o", "args=", "-p", String(holder.pid)]),
+                      arguments.contains("GradleDaemon") {
+                (name, step) = ("Gradle daemon", "run gradle --stop")
+            }
+            lines.append("  \(step): \(name) (PID \(holder.pid))")
+        }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -213,6 +300,29 @@ extension MountActions {
         }
     }
 
+    /// macOS keeps a disk open for a moment after the images are gone. See `ejectWhenIdle` for images.
+    private func ejectWhenIdle(_ volume: ExternalVolume, uuid: String, prep: EjectPreparation) throws {
+        let deadline = Date() + 10
+        while true {
+            do { return try runOrThrow(["/usr/sbin/diskutil", "eject", volume.DeviceNode]) } catch {
+                let isBusy = Self.isBusy(describe(error))
+                guard isBusy, Date() < deadline else {
+                    let inUse = isBusy ? prep.advice(prep.holders(on: [volume.MountPoint], ignoring: [])) : ""
+                    guard !inUse.isEmpty else { throw error }
+                    throw CommandError("The SSD is in use. To continue:\n\(inUse)\n\(describe(error))", exitCode: 75)
+                }
+            }
+            usleep(500_000)
+            // Another disk can get the number meanwhile.
+            let info = try runner.run("/usr/sbin/diskutil", arguments: ["info", "-plist", uuid], environment: [:])
+            let now = try? PropertyListDecoder().decode(ExternalVolume.self, from: Data(info.stdout.utf8))
+            guard info.succeeded, let now, now.DeviceNode == volume.DeviceNode, !now.Internal,
+                  now.VolumeUUID.caseInsensitiveCompare(uuid) == .orderedSame else {
+                throw CommandError("the SSD changed while it was busy. Check Disk Utility before you unplug it.", exitCode: 75)
+            }
+        }
+    }
+
     public func eject(config given: StorageConfig, dryRun: Bool, sleep: Bool = false) throws -> [String] {
         func work() throws -> [String] {
             try MountOperation.requireClear(given)
@@ -220,23 +330,46 @@ extension MountActions {
                 throw CommandError("nothing is installed", exitCode: 78)
             }
             let config = effectiveConfig(given)
+            if !fileManager.fileExists(atPath: config.root), try relocatedRoot(saved: saved) == nil {
+                throw CommandError("The SSD is not connected. There is nothing to eject.", exitCode: 69)
+            }
             let volume = try ejectTarget(config, saved: saved)
             let installed = try ManagedMounts.installed(config: config)
             let table = try state.mounts()
             let mounts = installed.filter { table.entry(at: $0.mountPoint) != nil }
             _ = try verifiedMountedIDs(mounts: mounts)
+            let vms = (saved.components ?? []) + ["docker", "orbstack"].filter { id in
+                guard let data = VMData.location(id, home: config.home) else { return false }
+                return PathMatching.same(data, volume.MountPoint) || PathMatching.isDescendant(data, of: volume.MountPoint)
+            }
+            let prep = EjectPreparation(runner: runner, profiles: installed.profileArguments(config))
+            // Folders whose programs are stopped below. Everything else has to leave by itself.
+            let toolFolders = mounts.filter { $0.id == "xcode-apps" || $0.imagePath.hasPrefix(config.root + "/Tools/") }.map(\.mountPoint)
+                + [volume.MountPoint]
+            // lsof knows a volume only by the exact name in the mount table.
+            let places = [volume.MountPoint] + mounts.compactMap { table.entry(at: $0.mountPoint)?.mountPoint }
             let sets = mounts.filter { ["devices", "test-devices"].contains($0.id) }
             var plans = sets.map { "Shut down simulators in \($0.mountPoint) and wait for shutdown" }
-            plans += ["Stop tools running from \(volume.MountPoint)", "Flush and detach managed images", "Eject \(volume.DeviceNode)"]
+            let steps = ["Flush and detach managed images", "Eject \(volume.DeviceNode)"]
             if sleep {
                 _ = try volume.devicesToConfirm()
                 plans.insert("Check for active Xcode sessions, builds and tests", at: 0)
-                plans.append("Confirm ejection and request system sleep")
             }
-            if dryRun { return plans }
-            let prep = EjectPreparation(runner: runner, profiles: installed.profileArguments(config))
-            try prep.requireStoppedVMs(saved.components ?? [])
+            let ending = steps + (sleep ? ["Confirm ejection and request system sleep"] : [])
+            if dryRun {
+                let running = try prep.processes().filter { tool in
+                    tool.uid == getuid() && toolFolders.contains { PathMatching.isDescendant(tool.path, of: $0) }
+                }
+                let inUse = prep.advice(prep.holders(on: places, ignoring: toolFolders))
+                return (inUse.isEmpty ? [] : ["In use now, so eject would stop first. To continue:\n" + inUse])
+                    + plans + running.map { "Stop " + $0.label } + ending
+            }
+            try prep.requireStoppedVMs(vms)
             if sleep { try prep.requireIdleSessions() }
+            let inUse = prep.advice(prep.holders(on: places, ignoring: toolFolders))
+            guard inUse.isEmpty else {
+                throw CommandError("The SSD is in use. Nothing was stopped. To continue:\n" + inUse, exitCode: 75)
+            }
             for mount in sets where fileManager.fileExists(atPath: mount.mountPoint + "/device_set.plist") {
                 try prep.stopSimulators(at: mount.mountPoint)
             }
@@ -247,11 +380,11 @@ extension MountActions {
                     try prep.requireShutdown(at: set.mountPoint)
                 }
             }
-            for app in mounts where app.id == "xcode-apps" { try prep.stopTools(in: app.mountPoint) }
-            try prep.stopTools(in: volume.MountPoint)
+            for folder in toolFolders { plans += try prep.stopTools(in: folder).map { "Stopped " + $0.label } }
             let current = try state.mounts()
-            guard mounts.allSatisfy({ current.nested(under: $0.mountPoint).isEmpty }) else {
-                throw CommandError("nested mounts are still active", exitCode: 75)
+            let nested = mounts.flatMap { current.nested(under: $0.mountPoint) }.map(\.mountPoint)
+            guard nested.isEmpty else {
+                throw CommandError("eject these volumes first: " + nested.joined(separator: ", "), exitCode: 75)
             }
             _ = try verifiedMountedIDs(mounts: mounts)
             for mount in mounts.detachOrder {
@@ -267,14 +400,14 @@ extension MountActions {
             }
             try SystemVolumeSyncer().sync(mountPoint: config.root)
             if sleep { try prep.requireIdleSessions() }
-            try prep.requireStoppedVMs(saved.components ?? [])
-            try runOrThrow(["/usr/sbin/diskutil", "eject", volume.DeviceNode])
+            try prep.requireStoppedVMs(vms)
+            try ejectWhenIdle(volume, uuid: saved.volumeUUID, prep: prep)
             if sleep { try confirmEjection(volume) }
             var waiting = MountLifecycleSnapshot(state: .waitingForVolume,
                 rootPath: config.root, volumeUUID: saved.volumeUUID, mountedIDs: [])
             if sleep { waiting.verifiedEjectionAt = Date() }
             try writeLifecycleSnapshot(snapshot: waiting, config: config)
-            return plans
+            return plans + ending
         }
         if dryRun { return try work() }
         let plan = try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
