@@ -486,6 +486,51 @@ final class LockedBox<Value>: @unchecked Sendable {
     #expect(eject < attach)
 }
 
+/// Seen on macOS 15: the disk came back at another place before the image of the last place was
+/// released. macOS then found "no mountable file systems" in the same image, again and again.
+@Test func aLeftoverFromAnEarlierPlaceOfTheDiskIsReleasedBeforeTheAttach() throws {
+    let (config, _) = try engineFixture()
+    let gone = "/Volumes/macos-offload-test-old-\(UUID().uuidString)"
+    let alive = try engineTemporaryDirectory() + "/Xcode/CoreSimulator/DeviceSet.sparsebundle"
+    try FileManager.default.createDirectory(atPath: alive, withIntermediateDirectories: true)
+    let state = FakeMountState(attachments: [
+        DiskImageAttachment(imagePath: gone + "/Xcode/CoreSimulator/DeviceSet.sparsebundle", devices: ["/dev/disk20", "/dev/disk21s1"], mountPoints: []),
+        // Not ours to touch: another image, an image that still exists, and one that is mounted.
+        DiskImageAttachment(imagePath: gone + "/Photos.sparsebundle", devices: ["/dev/disk30"], mountPoints: []),
+        DiskImageAttachment(imagePath: alive, devices: ["/dev/disk40"], mountPoints: []),
+        DiskImageAttachment(imagePath: gone + "/copy/Xcode/CoreSimulator/DeviceSet.sparsebundle", devices: ["/dev/disk50"], mountPoints: ["/Volumes/SomewhereElse"])
+    ])
+    let runner = EngineRunner()
+
+    _ = try? MountActions(runner: runner, state: state, probe: StaticMountProbe()).reconcile(config: config, dryRun: false)
+    try? engineUnlock(config)
+
+    let eject = try #require(runner.commands.firstIndex(of: "/usr/sbin/diskutil eject /dev/disk20"))
+    let attach = try #require(runner.commands.firstIndex { $0.contains("image attach") && $0.contains(config.deviceStoreImage) })
+    #expect(eject < attach)
+    #expect(!runner.commands.contains { $0.contains("eject force") })
+    for device in ["/dev/disk30", "/dev/disk40", "/dev/disk50"] {
+        #expect(!runner.commands.contains { $0.contains(device) }, "\(device)")
+    }
+}
+
+/// The message names the image that is in the way, not what macOS says about the new one.
+@Test func aLeftoverThatStaysIsNamed() throws {
+    let (config, _) = try engineFixture()
+    let old = "/Volumes/macos-offload-test-old-\(UUID().uuidString)/Xcode/CoreSimulator/DeviceSet.sparsebundle"
+    let state = FakeMountState(attachments: [DiskImageAttachment(imagePath: old, devices: ["/dev/disk20"], mountPoints: [])])
+    let runner = EngineRunner { _, arguments in
+        arguments.first == "eject" ? ProcessResult(exitCode: 1, stdout: "", stderr: "in use") : nil
+    }
+
+    let error = #expect(throws: CommandError.self) {
+        _ = try MountActions(runner: runner, state: state, probe: StaticMountProbe()).reconcile(config: config, dryRun: false)
+    }
+    try? engineUnlock(config)
+    #expect(error?.message.contains("cannot release \(old)") == true, "\(error?.message ?? "")")
+    #expect(!runner.commands.contains { $0.contains("image attach") && $0.contains(config.deviceStoreImage) })
+}
+
 @Test func aDryRunNeverProbesOrEjects() throws {
     let (config, _) = try engineFixture()
     let gone = "/Volumes/macos-offload-test-old-\(UUID().uuidString)/Xcode/CoreSimulator/DeviceSet.sparsebundle"

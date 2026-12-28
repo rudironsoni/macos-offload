@@ -1563,14 +1563,21 @@ public struct MountActions {
     /// It is ejected without force: a leftover of an unplug goes away like that (seen on a
     /// disposable image), and an image that someone is repairing or has open somewhere else
     /// makes this fail instead of being cut off.
+    /// A disk that returned at another place can leave the image of the last place behind. Its
+    /// file is gone, but macOS still knows the image and mounts nothing from a second one.
     private func releaseStaleAttachments(
         for managedMount: ManagedMount,
         attachments: [DiskImageAttachment],
         dryRun: Bool
     ) throws -> [String] {
         var actions: [String] = []
-        for attachment in attachments.attachments(of: managedMount.imagePath)
-        where !attachment.mountPoints.contains(where: { PathMatching.same($0, managedMount.mountPoint) }) {
+        let root = root(of: managedMount)
+        for attachment in attachments {
+            let isStale = PathMatching.same(attachment.imagePath, managedMount.imagePath)
+                ? !attachment.mountPoints.contains { PathMatching.same($0, managedMount.mountPoint) }
+                : attachment.mountPoints.isEmpty && isGone(attachment.imagePath)
+                    && Self.isImage(attachment.imagePath, of: managedMount, root: root)
+            guard isStale else { continue }
             actions.append(contentsOf: try eject(attachment, force: false, dryRun: dryRun))
         }
         return actions
