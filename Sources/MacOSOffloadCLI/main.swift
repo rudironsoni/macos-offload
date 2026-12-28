@@ -128,13 +128,13 @@ struct CLI {
 
             if report.passed {
                 print("OK xcode external storage doctor passed")
-            } else {
+            } else if !report.isOffline {
                 FileHandle.standardError.write(Data("FAIL xcode external storage doctor found \(report.failureCount) issue(s)\n".utf8))
             }
         }
 
         if !report.passed {
-            throw ExitRequested(code: 1)
+            throw ExitRequested(code: report.exitCode)
         }
     }
 
@@ -520,13 +520,13 @@ struct CLI {
             }
             if report.passed {
                 print("OK macos-offload mounts status passed")
-            } else {
+            } else if !report.isOffline {
                 FileHandle.standardError.write(Data("FAIL macos-offload mounts status found \(report.failureCount) issue(s)\n".utf8))
             }
         }
 
         if !report.passed {
-            throw ExitRequested(code: 1)
+            throw ExitRequested(code: report.exitCode)
         }
     }
 

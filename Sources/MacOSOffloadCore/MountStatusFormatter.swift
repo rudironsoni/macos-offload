@@ -10,9 +10,12 @@ public enum MountStatusFormatter {
             }
             if let wake = sleep.wake { history.append("Last wake - \(wake)") }
         }
+        if report.isOffline {
+            return report.checks.filter { $0.status != .pass }.map(\.humanLine) + history
+        }
         if let lifecycle = report.lifecycle, lifecycle.state != .ready {
             let detail = lifecycle.lastError.map { ": \($0)" } ?? ""
-            return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"] + history
+            return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"] + localProblems(report) + history
         }
         let problemChecks = report.checks.filter { $0.status != .pass }
         if !problemChecks.isEmpty {
@@ -33,6 +36,14 @@ public enum MountStatusFormatter {
             messages = ["OK all configured mount checks passed"]
         }
         return messages + history + availableMessages(for: report)
+    }
+
+    /// The mounts explain themselves in the lifecycle line. These do not.
+    private static func localProblems(_ report: MountStatusReport) -> [String] {
+        let prefixes = ["Mount agent", "Mount user LaunchAgent", "Local files in", "Old agent", "macOS was updated"]
+        return report.checks.filter { check in
+            check.status != .pass && prefixes.contains { (prefix: String) in check.label.hasPrefix(prefix) }
+        }.map(\.humanLine)
     }
 
     /// One line about what this version could also move, when the install is healthy.

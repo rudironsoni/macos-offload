@@ -98,18 +98,12 @@ final class AgentLifecycle {
     }
 
     private func notifyConflicts(_ mounts: [ManagedMount]) {
-        guard let table = try? actions.state.mounts() else { return }
-        let conflicts = Set(mounts.compactMap { mount -> String? in
-            let path = mount.mountPoint
-            guard table.entry(at: path) == nil, table.nested(under: path).isEmpty,
-                  (try? StorageTransfer.checkPath(path, below: config.home)) != nil,
-                  let entries = try? StorageTransfer.entries(path), !entries.isEmpty else { return nil }
-            return mount.id
-        })
+        guard let ids = actions.localFiles(mounts, config: config) else { return }
+        let conflicts = Set(ids)
         notified.formIntersection(conflicts)
         guard !conflicts.isSubset(of: notified) else { return }
-        let message = "Local files in \(conflicts.sorted().joined(separator: ", ")). Reconnect and keep local files in a separate backup.\n" + Self.repairCommand(config)
-        if notify(message) { notified = conflicts }
+        let warning = MountActions.localFilesWarning(ids, config: config)
+        if notify(warning.label + ". " + warning.detail) { notified = conflicts }
     }
 
     private func notify(_ message: String) -> Bool {

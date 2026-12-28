@@ -1,0 +1,206 @@
+import Darwin
+import Foundation
+
+/// The version of the agent that runs. `brew upgrade` replaces the file, not the process.
+struct AgentRecord: Codable {
+    let version: String
+
+    static func path(_ config: StorageConfig) -> String { config.applicationSupportDirectory + "/agent.json" }
+
+    static func write(_ config: StorageConfig) throws {
+        try RecordFile.write(AgentRecord(version: Version.current.version), to: path(config), config: config)
+    }
+
+    static func version(_ config: StorageConfig) -> String? {
+        (RecordFile.read(path(config)) as AgentRecord?)?.version
+    }
+}
+
+/// The macOS build of the last doctor run that passed.
+struct DoctorRecord: Codable {
+    let build: String
+    /// The build that a notification already named.
+    var announced: String?
+
+    static let currentBuild: String = {
+        var size = 0
+        guard sysctlbyname("kern.osversion", nil, &size, nil, 0) == 0, size > 1 else { return "" }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname("kern.osversion", &bytes, &size, nil, 0) == 0 else { return "" }
+        return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+    }()
+
+    static func path(_ config: StorageConfig) -> String { config.applicationSupportDirectory + "/doctor.json" }
+
+    static func build(_ config: StorageConfig) -> String? { load(config)?.build }
+
+    static func load(_ config: StorageConfig) -> DoctorRecord? { RecordFile.read(path(config)) }
+
+    static func write(_ config: StorageConfig, build: String = currentBuild, announced: String? = nil) throws {
+        try RecordFile.write(DoctorRecord(build: build, announced: announced), to: path(config), config: config)
+    }
+
+    static func isOutdated(_ config: StorageConfig) -> Bool {
+        guard let build = build(config), !currentBuild.isEmpty else { return false }
+        return build != currentBuild
+    }
+}
+
+private enum RecordFile {
+    static func read<T: Decodable>(_ path: String) -> T? {
+        guard let node = try? StorageTransfer.info(path), node.st_mode & S_IFMT == S_IFREG,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    static func write<T: Encodable>(_ value: T, to path: String, config: StorageConfig) throws {
+        try StorageTransfer.checkPath(config.applicationSupportDirectory, below: config.home)
+        try JSONEncoder().encode(value).write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+}
+
+/// Writes, reads and deletes a small file on a mounted image.
+enum WriteProbe {
+    static func run(_ entry: MountEntry) throws {
+        let path = entry.mountPoint
+        func failure(_ step: String) -> CommandError {
+            CommandError("cannot \(step) on \(path): \(String(cString: strerror(errno)))", exitCode: 74)
+        }
+        let folder = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard folder >= 0 else { throw failure("open the folder") }
+        defer { close(folder) }
+        // The descriptor is what counts. The path can lose its mount at any moment, and then the
+        // file would land in the folder below it, on this Mac.
+        var info = statfs()
+        guard fstatfs(folder, &info) == 0 else { throw failure("check the volume") }
+        let device = withUnsafePointer(to: &info.f_mntfromname) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+        }
+        guard device == entry.device else {
+            throw CommandError("\(path) is no longer the mounted image", exitCode: 75)
+        }
+        let name = ".macos-offload-probe-" + UUID().uuidString
+        let file = openat(folder, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard file >= 0 else { throw failure("create a file") }
+        defer { close(file) }
+        var removed = false
+        defer { if !removed { unlinkat(folder, name, 0) } }
+        let data = Array(name.utf8)
+        guard write(file, data, data.count) == data.count, fsync(file) == 0 else { throw failure("write") }
+        var back = [UInt8](repeating: 0, count: data.count)
+        guard pread(file, &back, back.count, 0) == back.count, back == data else { throw failure("read back") }
+        guard unlinkat(folder, name, 0) == 0 else { throw failure("delete a file") }
+        removed = true
+    }
+}
+
+extension MountActions {
+    static let macOSUpdated = "macOS was updated since the last check"
+    static let turnedOff = "macOS does not start it. Open System Settings > General > Login Items & Extensions, "
+        + "allow macos-offload in the background, then run macos-offload mounts repair --load"
+
+    /// The SSD is absent or locked. Anything else that stops the identity check is a fault.
+    func offlineCheck(_ error: Error, config: StorageConfig) -> DoctorCheck? {
+        let detail = describe(error)
+        guard detail.hasPrefix(Self.rootUnavailable) else { return nil }
+        if detail.hasPrefix(Self.lockedVolume) {
+            return DoctorCheck(.offline, "The SSD is locked. Unlock it in Finder or Disk Utility to continue.", detail: detail)
+        }
+        // The disk is there and the folder is not.
+        if let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
+           let root = try? relocatedRoot(saved: saved), !root.isEmpty { return nil }
+        return DoctorCheck(.offline, "The SSD is not connected. Connect it to continue.", detail: detail)
+    }
+
+    /// Everything on this Mac that can be wrong with or without the SSD.
+    func localChecks(config: StorageConfig) -> [DoctorCheck] {
+        var checks = [pathExists(config.mountUserLaunchAgentPath, label: "Mount user LaunchAgent exists")]
+        checks += agentChecks(config)
+        guard let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) else { return checks }
+        let given = config.replacingRoot(saved.rootPath)
+        if let mounts = try? ManagedMounts.installed(config: given, fileManager: fileManager),
+           let ids = localFiles(mounts, config: given), !ids.isEmpty {
+            let warning = Self.localFilesWarning(ids, config: given)
+            checks.append(DoctorCheck(.warn, warning.label, detail: warning.detail))
+        }
+        if DoctorRecord.isOutdated(config) {
+            checks.append(DoctorCheck(.warn, Self.macOSUpdated, detail: "run macos-offload doctor"))
+        }
+        return checks
+    }
+
+    /// The components with files in their bare folder on this Mac. Nil when that is unknown.
+    func localFiles(_ mounts: [ManagedMount], config: StorageConfig) -> [String]? {
+        guard let table = try? state.mounts() else { return nil }
+        return mounts.filter { mount in
+            let path = mount.mountPoint
+            guard table.entry(at: path) == nil, table.nested(under: path).isEmpty,
+                  (try? StorageTransfer.checkPath(path, below: config.home)) != nil,
+                  let entries = try? StorageTransfer.entries(path) else { return false }
+            return !entries.isEmpty
+        }.map(\.id)
+    }
+
+    /// The same words in the notification, status and doctor.
+    static func localFilesWarning(_ ids: [String], config: StorageConfig) -> (label: String, detail: String) {
+        ("Local files in \(ids.sorted().joined(separator: ", "))",
+         "Reconnect and keep local files in a separate backup.\n" + AgentLifecycle.repairCommand(config))
+    }
+
+    private func agentChecks(_ config: StorageConfig) -> [DoctorCheck] {
+        let running = "Mount agent is running"
+        let stopped = "Mount agent is not running"
+        do {
+            guard let output = try agentPrint(config: config) else {
+                if agentIsTurnedOff(config) { return [DoctorCheck(.fail, "Mount agent is turned off", detail: Self.turnedOff)] }
+                // An install without --load leaves the agent off until the next login.
+                return [DoctorCheck(.warn, running, detail: "no, it starts at the next login. To start it now, run macos-offload mounts repair --load")]
+            }
+            guard output.contains("\tpid = ") || output.contains("\n\tstate = running") else {
+                let log = "\(config.home)/Library/Logs/macos-offload-mounts-user.err"
+                // launchd needs a moment between a load, or a crash, and the next start.
+                guard let status = TextParsers.launchctlLastExitStatus(from: output), status != 0 else {
+                    return [DoctorCheck(.warn, stopped, detail: "macOS has loaded it and starts it in a moment. If this stays, run macos-offload mounts repair --load")]
+                }
+                return [DoctorCheck(.fail, stopped, detail: "it ended with exit status \(status). See \(log), then run macos-offload mounts repair --load")]
+            }
+            let checks = [DoctorCheck(.pass, running)]
+            let own = Version.current.version
+            let other = AgentRecord.version(config)
+            guard other != own else { return checks }
+            return checks + [DoctorCheck(.warn, "Mount agent is another version",
+                detail: "it runs \(other ?? "an older version"), this tool is \(own). Run macos-offload mounts repair --load")]
+        } catch {
+            return [DoctorCheck(.warn, running, detail: describe(error))]
+        }
+    }
+
+    /// Turned off in System Settings, or with `launchctl disable`.
+    func agentIsTurnedOff(_ config: StorageConfig) -> Bool {
+        guard let result = try? runner.run("/bin/launchctl", arguments: ["print-disabled", "gui/\(getuid())"], environment: [:]),
+              result.succeeded else { return false }
+        let label = "\"\(config.mountUserLaunchAgentLabel)\" => "
+        return result.stdout.contains(label + "disabled") || result.stdout.contains(label + "true")
+    }
+
+    /// Doctor only: a mounted image can look healthy and still refuse every write.
+    func writeChecks(config: StorageConfig) -> [DoctorCheck] {
+        guard let mounts = try? ManagedMounts.installed(config: config, fileManager: fileManager),
+              let table = try? state.mounts(), let attachments = try? state.attachments() else { return [] }
+        var checks: [DoctorCheck] = []
+        for mount in mounts where !mount.readOnlyRuntime {
+            guard let entry = table.entry(at: mount.mountPoint),
+                  attachments.contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint) else { continue }
+            let label = "Mount \(mount.id) accepts writes"
+            do {
+                try WriteProbe.run(entry)
+                checks.append(DoctorCheck(.pass, label))
+            } catch let error as CommandError where error.exitCode == 75 {
+                checks.append(DoctorCheck(.warn, label, detail: "not checked: " + error.message))
+            } catch {
+                checks.append(DoctorCheck(.fail, label, detail: describe(error) + ". Run macos-offload mounts repair"))
+            }
+        }
+        return checks
+    }
+}

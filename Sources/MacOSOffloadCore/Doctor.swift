@@ -5,6 +5,8 @@ public enum CheckStatus: String, Codable, Sendable {
     case pass = "PASS"
     case warn = "WARN"
     case fail = "FAIL"
+    /// The SSD is not connected or locked. Not a fault, and nothing on it can be checked.
+    case offline = "OFFLINE"
 }
 
 public struct DoctorCheck: Codable, Equatable, Sendable {
@@ -19,6 +21,7 @@ public struct DoctorCheck: Codable, Equatable, Sendable {
     }
 
     public var humanLine: String {
+        if status == .offline { return "\(status.rawValue) \(label)" }
         if let detail, !detail.isEmpty {
             return "\(status.rawValue) \(label): \(detail)"
         }
@@ -37,8 +40,16 @@ public struct DoctorReport: Codable, Equatable, Sendable {
         checks.filter { $0.status == .warn }.count
     }
 
+    public var isOffline: Bool {
+        checks.contains { $0.status == .offline }
+    }
+
     public var passed: Bool {
-        failureCount == 0
+        failureCount == 0 && !isOffline
+    }
+
+    public var exitCode: Int32 {
+        isOffline ? 69 : passed ? 0 : 1
     }
 
     public init(checks: [DoctorCheck]) {
@@ -49,10 +60,12 @@ public struct DoctorReport: Codable, Equatable, Sendable {
 public struct Doctor {
     private let runner: CommandRunning
     private let fileManager: FileManager
+    private let actions: MountActions
 
-    public init(runner: CommandRunning = SystemCommandRunner(), fileManager: FileManager = .default) {
+    public init(runner: CommandRunning = SystemCommandRunner(), fileManager: FileManager = .default, actions: MountActions? = nil) {
         self.runner = runner
         self.fileManager = fileManager
+        self.actions = actions ?? MountActions(runner: runner, fileManager: fileManager)
     }
 
     public func run(
@@ -63,7 +76,6 @@ public struct Doctor {
     ) -> DoctorReport {
         var checks: [DoctorCheck] = []
 
-        let actions = MountActions(runner: runner, fileManager: fileManager)
         let saved: MountConfiguration?
         do {
             try MountOperation.requireClear(given)
@@ -78,7 +90,9 @@ public struct Doctor {
         do {
             config = try actions.resolvedConfig(given)
         } catch {
-            return DoctorReport(checks: checks + [DoctorCheck(.fail, "External SSD identity", detail: actions.describe(error))])
+            let offline = actions.offlineCheck(error, config: given)
+            checks.append(offline ?? DoctorCheck(.fail, "External SSD identity", detail: actions.describe(error)))
+            return DoctorReport(checks: checks + actions.localChecks(config: given))
         }
         checks.append(pathExists(config.root, label: "External SSD exists"))
         if saved == nil, !requireShims, fileManager.fileExists(atPath: config.root), !fileManager.fileExists(atPath: config.xcodeRoot) {
@@ -97,8 +111,9 @@ public struct Doctor {
             checks.append(DoctorCheck(.pass, "CoreSimulator Devices is not managed by this install"))
         }
         if saved != nil || strict {
-            checks += actions.mountChecks(config: config, scope: strict ? .all : .user, includeLaunchd: strict)
+            checks += actions.mountChecks(config: config, scope: strict ? .all : .user, includeLaunchd: strict || saved != nil)
         }
+        if saved != nil { checks += actions.writeChecks(config: config) }
 
         if requireShims {
             for (path, name) in [(config.xcrunShim, "xcrun"), (config.simctlShim, "simctl"), (config.xcodebuildShim, "xcodebuild")] {
@@ -115,7 +130,11 @@ public struct Doctor {
             checks.append(simctlCheck(profiles: profiles, arguments: ["list", "devices", "available"], label: "simctl devices responds"))
         }
 
-        return DoctorReport(checks: checks)
+        let report = DoctorReport(checks: checks)
+        guard saved != nil, report.passed else { return report }
+        // This run is the check that the macOS update asked for.
+        try? DoctorRecord.write(given)
+        return DoctorReport(checks: checks.filter { $0.label != MountActions.macOSUpdated })
     }
 
     /// A shim whose tool is gone runs the real command with no check at all. That keeps
