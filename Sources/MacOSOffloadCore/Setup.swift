@@ -88,24 +88,26 @@ public struct Setup {
 
     // MARK: - the plan
 
-    struct Usage { let id: String; let title: String; let bytes: Int64 }
-
-    /// Where a component's data is now, for a tool that keeps it in a fixed place.
-    private static func localFolder(_ id: String, home: String) -> String? {
-        ["npm": home + "/.npm/_cacache"][id]
+    struct Usage {
+        let id: String
+        let title: String
+        let bytes: Int64
+        /// False for a cache that starts empty on the disk. Its old files are only deleted.
+        let moves: Bool
     }
 
     static func usage(_ ids: [String], config: StorageConfig) -> [Usage] {
         ids.compactMap { id in
             guard let component = Components.component(id) else { return nil }
-            let paths = component.mounts(config: config).map(\.mountPoint) + [localFolder(id, home: config.home)].compactMap { $0 }
+            let mounts = component.mounts(config: config).map(\.mountPoint)
+            let paths = id == "npm" ? [config.home + "/.npm/_cacache"] : mounts
             guard !paths.isEmpty else { return nil }
             // A folder that is already on the disk uses no space here.
             let local = paths.filter { path in
                 guard let node = try? StorageTransfer.info(path), let home = try? StorageTransfer.info(config.home) else { return false }
                 return node.st_dev == home.st_dev
             }
-            return Usage(id: id, title: component.title, bytes: local.reduce(0) { $0 + DiskUsage.bytes($1) })
+            return Usage(id: id, title: component.title, bytes: local.reduce(0) { $0 + DiskUsage.bytes($1) }, moves: !mounts.isEmpty)
         }
     }
 
@@ -128,18 +130,33 @@ public struct Setup {
 
     public func run(config: StorageConfig, options: Options) throws {
         let actions = MountActions(runner: runner)
-        guard FileManager.default.fileExists(atPath: config.root) else {
-            throw CommandError("\(config.root) is not connected", exitCode: 69)
-        }
-        try StorageTransfer.checkAPFS(config.root)
         let interactive = !options.yes && !options.dryRun
         let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default)
+        if let saved, !PathMatching.same(saved.rootPath, config.root),
+           try !(actions.relocatedRoot(saved: saved).map { PathMatching.same($0, config.root) } ?? false) {
+            throw CommandError("This Mac already uses \(saved.rootPath). To change to \(config.root), first move everything back with macos-offload mounts restore --unload, then run setup again.", exitCode: 78)
+        }
+        // The disk can have another name than at the first setup.
+        let root = saved == nil ? config.root : try actions.resolvedConfig(config).root
+        guard FileManager.default.fileExists(atPath: root) else {
+            throw CommandError("\(root) is not connected", exitCode: 69)
+        }
+        try StorageTransfer.checkAPFS(root)
+        // A conflict in ~/.local/bin must show now, not after hours of copying.
+        var shims = true
+        var shimWarning: String?
+        do { _ = try StorageActions(runner: runner).installShims(config: config, toolPath: options.toolPath, dryRun: true) } catch {
+            shims = false
+            shimWarning = "Warning: could not set up the xcrun, simctl and xcodebuild wrappers. \(actions.describe(error)). Everything else works. To add them later, resolve this and run macos-offload repair --install-shims"
+        }
         let installed = try saved.map { try Components.installedIDs(saved: $0) } ?? []
         let base = installed.isEmpty ? try Components.select(.none) : installed
         let extra = Self.usage(Self.optional.filter { !installed.contains($0) }, config: config).filter { $0.bytes >= 50_000_000 }
+        let missing = Components.all.filter { $0.tier == .standard && !base.contains($0.id) }.map(\.id)
         let moving = Self.usage(base, config: config)
 
-        say("SSD: \(config.root) (\(DiskUsage.text((try? SpaceReserve.volumeFreeBytes(at: config.root)) ?? 0)) free)")
+        say("SSD: \(root) (\(DiskUsage.text((try? SpaceReserve.volumeFreeBytes(at: root)) ?? 0)) free)")
+        if let shimWarning { say(shimWarning) }
         say(installed.isEmpty ? "These folders move to the SSD:" : "Already set up. Folders on this Mac that belong on the SSD:")
         moving.forEach { say(Self.row($0.title, $0.bytes)) }
         let caches = OldCaches(config: config, actions: actions)
@@ -148,6 +165,10 @@ public struct Setup {
             say("New downloads and caches go to the SSD. These old ones can be deleted:")
             old.forEach { say(Self.row($0.path.replacingOccurrences(of: config.home, with: "~"), $0.bytes)) }
         }
+        if !missing.isEmpty {
+            say("Not on the SSD yet: \(missing.joined(separator: ", "))")
+            Self.usage(missing, config: config).filter { $0.bytes > 0 }.forEach { say(Self.row($0.title, $0.bytes)) }
+        }
         if !extra.isEmpty {
             say("Optional. These tools stop working while the SSD is unplugged:")
             extra.forEach { say(Self.row("\($0.title) (\($0.id))", $0.bytes)) }
@@ -155,22 +176,31 @@ public struct Setup {
         Self.productAdvice(home: config.home).forEach(say)
 
         var added = options.add ?? []
-        let unknown = added.filter { !Self.optional.contains($0) }
+        let unknown = added.filter { !(Self.optional + missing + installed).contains($0) }
         guard unknown.isEmpty else {
-            throw CommandError("--add accepts \(Self.optional.joined(separator: ", ")). For \(unknown.joined(separator: ", ")) use mounts install --profile yolo --only", exitCode: 64)
+            throw CommandError("--add accepts \((Self.optional + missing).joined(separator: ", ")). For \(unknown.joined(separator: ", ")) use mounts install --profile yolo --only", exitCode: 64)
         }
         if options.add == nil, interactive {
-            added = extra.filter { yes("Also move \($0.title) (\(DiskUsage.text($0.bytes)))?", otherwise: false) }.map(\.id)
+            if !missing.isEmpty, yes("Add everything that is not on the SSD yet?", otherwise: true) { added = missing }
+            added += extra.filter { item in
+                yes(item.moves ? "Also move \(item.title) (\(DiskUsage.text(item.bytes)))?"
+                    : "Also use the SSD for the \(item.title)? It starts empty there. You can then delete the old \(DiskUsage.text(item.bytes)).", otherwise: false)
+            }.map(\.id)
+        } else if options.add == nil, !missing.isEmpty {
+            say("To add them: macos-offload setup --add \(missing.joined(separator: ","))")
         }
+        added.removeAll(where: installed.contains)
         let deletable = caches.find(base + added)
         let size = DiskUsage.text(deletable.reduce(0) { $0 + $1.bytes })
         var clean = options.cleanCaches ?? false
         if options.cleanCaches == nil, interactive, !deletable.isEmpty {
             clean = yes("Delete the old caches (\(size)) when everything is on the SSD?", otherwise: false)
         }
+        let settings = ShellSettings(config: config, folder: ShellSettings.folder(config: config, runner: runner))
+        let file = settings.file.replacingOccurrences(of: config.home + "/", with: "~/")
         var shell = options.shell ?? false
         if options.shell == nil, interactive {
-            shell = yes("Add ~/.local/bin and the tool settings to ~/.zshrc, so that new terminals use the SSD?", otherwise: true)
+            shell = yes("Add ~/.local/bin and the tool settings to \(file), so that new terminals use the SSD?", otherwise: true)
         }
         if interactive {
             say("Files are copied, checked and kept as a backup on the SSD. Quit Xcode, Simulator and running builds first.")
@@ -178,28 +208,35 @@ public struct Setup {
         }
 
         if !options.dryRun {
-            let bytes = Self.usage(base + added, config: config).reduce(0) { $0 + $1.bytes }
+            let bytes = Self.usage(base + added, config: config).filter(\.moves).reduce(0) { $0 + $1.bytes }
             if bytes >= 100_000_000 { say("Moving \(DiskUsage.text(bytes)). Every file is copied and compared, so this can take many minutes. Keep the SSD connected.") }
         }
-        let request = added.isEmpty ? ComponentRequest.none : ComponentRequest(profile: .yolo, only: base + added)
+        var request = added.isEmpty ? ComponentRequest.none : ComponentRequest(profile: .yolo, only: base + added)
+        request.implied = base + missing
         let plan = try actions.install(config: config, toolPath: options.toolPath, scope: .user, load: options.load && !options.dryRun,
                                        dryRun: options.dryRun, components: request, localData: .migrate) {
-            try StorageActions(runner: runner).installShims(config: config, toolPath: options.toolPath, dryRun: options.dryRun)
+            guard shims else { return [] }
+            return try StorageActions(runner: runner).installShims(config: config, toolPath: options.toolPath, dryRun: options.dryRun)
         }
         ActionLogFormatter.messages(for: plan).forEach { say("==> " + $0) }
         if clean {
-            if options.dryRun { deletable.forEach { say("==> Delete the old \($0.id) cache at \($0.path) (\(DiskUsage.text($0.bytes)))") } }
+            if options.dryRun {
+                try deletable.forEach { folder in
+                    let what = "\(folder.id) cache at \(folder.path) (\(DiskUsage.text(folder.bytes)))"
+                    say("==> " + (try caches.reasonToKeep(folder).map { "Keep the \(what): \($0)" } ?? "Delete the old " + what))
+                }
+            }
             else { try caches.clean(dryRun: false).forEach { say("==> " + $0) } }
         } else if !deletable.isEmpty {
             say("To delete the old caches (\(size)): macos-offload tools clean")
         }
         if shell, !options.dryRun {
-            do { try ShellSettings(config: config).install(options.toolPath); say("==> Add the macos-offload block to ~/.zshrc") }
+            do { try settings.install(options.toolPath); say("==> Add the macos-offload block to \(file)") }
             catch {
-                say("Could not edit ~/.zshrc: \(actions.describe(error)). Add these lines yourself:")
+                say("Could not edit \(file): \(actions.describe(error)). Add these lines yourself:")
                 say(ShellSettings.lines(options.toolPath))
             }
-        } else if shell { say("==> Add a macos-offload block to ~/.zshrc") }
+        } else if shell { say("==> Add a macos-offload block to \(file)") }
         guard !options.dryRun else { say("Nothing was changed. Run it again without --dry-run."); return }
 
         let report = actions.status(config: config, scope: .user)

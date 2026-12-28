@@ -291,7 +291,7 @@ extension MountActions {
                 }
                 try journal.finish(config)
                 plans += ToolLaunchers(config: given, ids: ids).remove()
-                if remaining.isEmpty { plans += ShellSettings(config: given).remove() }
+                if remaining.isEmpty { plans += ShellSettings.remove(config: given, runner: runner) }
             } catch {
                 try failAndUndo(error, journal, config)
             }

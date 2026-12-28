@@ -46,6 +46,9 @@ public struct ComponentRequest: Equatable, Sendable {
     public let profile: ComponentTier?
     public let only: [String]?
     public let except: [String]
+    /// The part of `only` that the user did not name.
+    var implied: [String] = []
+    var named: Set<String> { Set(only ?? []).subtracting(implied) }
 
     public static let none = ComponentRequest()
 

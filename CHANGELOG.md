@@ -3,6 +3,7 @@
 - Add `macos-offload setup`: find the SSD, show the space each folder uses, choose optional tools, delete old caches, edit `~/.zshrc` and install, in one command.
 - Remember the SSD. Commands no longer need `--root` or `MACOS_OFFLOAD_ROOT` after the first install.
 - Add `tools clean` to delete the old caches of tools that now use the SSD.
+- Try again when macOS keeps a disk image busy for a moment. One refusal could undo a whole restore.
 - Move Rust toolchains and JetBrains caches as disk images at their normal paths, so that they work from the Dock too.
 - Start `simctl` and builds at once while the agent writes to a slow or busy disk. They could be refused after a minute.
 - Keep `DYLD_*` variables for programs that start through a launcher.

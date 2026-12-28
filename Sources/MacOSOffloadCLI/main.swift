@@ -26,6 +26,11 @@ struct CLI {
         var arguments = Arguments(rawArguments)
         let command = arguments.popCommand() ?? "help"
 
+        // What follows "--" belongs to another program.
+        if ["setup", "doctor", "repair", "eject", "components", "tools"].contains(command),
+           arguments.remaining.prefix(while: { $0 != "--" }).contains(where: { ["-h", "--help"].contains($0) }) {
+            return printHelp()
+        }
         switch command {
         case "help", "-h", "--help":
             printHelp()
@@ -146,6 +151,8 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments, explicitShimDir: explicitShimDir)
         try arguments.rejectUnknown()
 
+        // A conflict must show before the copy, not after it.
+        if installShims { _ = try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: true) }
         let plan = try MountActions().install(
             config: config,
             toolPath: toolPath,

@@ -51,11 +51,10 @@ struct ToolStorage: Sendable {
         var folders: [String] = ["Tools/" + id, "Tools/" + id + ".noindex"]
         if let chosen = saved?.toolDirectories?[id] { folders.append(chosen) }
         let roots: [String] = [config.root, saved?.rootPath ?? config.root]
-        let endings: [String] = ["", "/build", "/modules", "/" + Self.outsideHome]
         for root in roots {
             for folder in folders {
                 let store: String = root + "/" + folder
-                if endings.contains(where: { value == store + $0 }) { return true }
+                if Self.storeEndings.contains(where: { value == store + $0 }) { return true }
             }
         }
         return false
@@ -64,16 +63,26 @@ struct ToolStorage: Sendable {
     /// The settings among `current` that this tool made. If its configuration cannot be read,
     /// a folder on the disk that is not there counts too, because it cannot be used.
     func madeSettings(_ current: [String: String], _ config: StorageConfig) -> [String] {
-        let below = config.root == "/" ? "/" : config.root + "/" // A launcher knows no root then.
         let saved = Result { try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) }
         return settings.filter { key in
             guard let value = current[key] else { return false }
-            if case .failure = saved, value.hasPrefix(below), !FileManager.default.fileExists(atPath: value) { return true }
+            if case .failure = saved, !FileManager.default.fileExists(atPath: value) {
+                // A launcher knows no root then.
+                if config.root != "/" ? value.hasPrefix(config.root + "/") : value.hasPrefix("/") && !canBeMade(value) { return true }
+            }
             return made(value, config, (try? saved.get()) ?? nil)
         }
     }
 
+    /// A folder on a disk that is away: nobody can create one directly in /Volumes.
+    private func canBeMade(_ path: String) -> Bool {
+        var parent = path
+        while parent.count > 1, access(parent, F_OK) != 0 { parent = (parent as NSString).deletingLastPathComponent }
+        return access(parent, W_OK) == 0
+    }
+
     private static let outsideHome = ".outside-home"
+    private static let storeEndings: [String] = ["", "/build", "/modules", "/" + outsideHome]
 
     var component: Component {
         let offline = tier == .standard ? "launched commands warn and use the normal \(id) folder on this Mac, tools run stops" :
@@ -249,9 +258,7 @@ extension ToolStorage {
         let here = FileManager.default.currentDirectoryPath
         let base = realpath(home, nil).map { pointer -> String in defer { free(pointer) }; return String(cString: pointer) } ?? home
         if try !hasConfig(local) || hasConfig(store) || PathMatching.same(here, base) || PathMatching.isDescendant(here, of: base) { return store }
-        for name in configs {
-            if let text = try? String(contentsOfFile: local + "/" + name, encoding: .utf8), Self.hasRelativePath(text) { return local }
-        }
+        if Self.cargoSettingsHaveRelativePath(home: home) { return local }
         let view = store + "/" + Self.outsideHome
         for folder in [store + "/registry", store + "/git", view] {
             try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
@@ -263,6 +270,13 @@ extension ToolStorage {
         try linkUserFiles(view)
         for name in configs { try link(name, in: view, to: local + "/" + name) }
         return view
+    }
+
+    /// Then cargo outside the home keeps using ~/.cargo.
+    static func cargoSettingsHaveRelativePath(home: String) -> Bool {
+        ["config.toml", "config"].contains { name in
+            (try? String(contentsOfFile: home + "/.cargo/" + name, encoding: .utf8)).map(hasRelativePath) == true
+        }
     }
 
     /// Not a full reader of these files. Every relative path counts, except where it is known to

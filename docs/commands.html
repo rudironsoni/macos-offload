@@ -64,6 +64,7 @@
         <pre><code>macos-offload setup [--root PATH] [--home PATH] [--add rustup,jetbrains,npm] [--clean-caches|--keep-caches] [--shell|--no-shell] [--no-load] [--yes] [--dry-run]</code></pre>
         <p>
           <code>setup</code> finds the SSD, shows the space each folder uses, asks what to move and does the whole install. Run it again at any time. With <code>--yes</code> it asks nothing, needs <code>--root</code> the first time and leaves out every option you do not name.
+          On an older or smaller install, <code>--add</code> also accepts the default components that are not on the SSD yet.
           Later commands find the SSD by themselves.
         </p>
 

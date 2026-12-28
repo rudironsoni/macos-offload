@@ -962,8 +962,10 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
     let (tool, c, env, _) = try launcherLab()
     try FileManager.default.moveItem(atPath: c.root, toPath: c.root + "-offline")
     try "broken".write(toFile: c.mountConfigurationPath, atomically: true, encoding: .utf8)
+    // A launcher cannot know the root then, only that nobody can make a folder on a missing disk.
+    let gone = env.merging(["GOCACHE": "/Volumes/macos-offload-test-gone/Adopted/build"]) { $1 }
+    #expect(try run("/usr/bin/env", ["go"], environment: gone).stdout.contains("GOCACHE=\n"))
     let shell = env.merging(["GOCACHE": c.root + "/Adopted/build"]) { $1 }
-    #expect(try run("/usr/bin/env", ["go"], environment: shell).stdout.contains("GOCACHE=\n"))
     #expect(try run(tool, ["tools","env","--root",c.root,"--home",c.home], environment: shell).stdout == "unset GOCACHE\n")
 }
 
@@ -1021,5 +1023,133 @@ func relativePathsInCargoSettingsKeepTheirMeaning(settings: String) throws {
     try FileManager.default.removeItem(atPath: copy)
     for shell in ["/bin/sh", "/bin/zsh"] {
         #expect(try run(shell, ["-c", "brew x"], environment: env).stdout.contains("args=x\n"), "\(shell)")
+    }
+}
+
+// MARK: - review of setup, cleaning and the launchers
+
+private func script(_ text: String, at path: String) throws {
+    try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    try text.write(toFile: path, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+}
+
+private func cache(_ folder: String) throws -> String {
+    try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+    try Data(repeating: 1, count: 2_000_000).write(to: URL(fileURLWithPath: folder + "/file"))
+    return folder
+}
+
+/// Such a wrapper finds the launcher as the next program and starts it as a new process.
+@Test func aWrapperThatStartsTheNextProgramAsAChildStillReachesIt() throws {
+    let (_, c, env, _) = try launcherLab()
+    let count = c.home + "/count"
+    for wrapper in ["one", "two"] {
+        try script("""
+        #!/bin/bash
+        echo x >> '\(count)'
+        [ "$(wc -l < '\(count)')" -lt 100 ] || { echo loop; exit 9; }
+        while IFS= read -r next; do [ "$next" = "$0" ] || break; done < <(type -aP cargo)
+        "$next" "$@"
+        echo "\(wrapper) $?"
+
+        """, at: c.home + "/\(wrapper)/cargo")
+    }
+    let path = [c.shimDirectory, c.home + "/one", c.home + "/two", c.home + "/bin", "/usr/bin", "/bin"].joined(separator: ":")
+    let result = try run("/usr/bin/env", ["cargo", "x"], environment: env.merging(["PATH": path]) { $1 })
+    #expect(result.exitCode == 0 && result.stdout.contains("args=x\n") && !result.stdout.contains("loop"), "\(result)")
+}
+
+@Test func aDamagedConfigurationKeepsYourOwnSettingForANewFolder() throws {
+    let (_, c, env, _) = try launcherLab()
+    try "broken".write(toFile: c.mountConfigurationPath, atomically: true, encoding: .utf8)
+    let mine = env.merging(["GRADLE_USER_HOME": c.home + "/new"]) { $1 }
+    #expect(try run("/usr/bin/env", ["gradle"], environment: mine).stdout.contains("GRADLE_USER_HOME=\(c.home)/new\n"))
+}
+
+@Test func aCacheInUseIsNotDeleted() throws {
+    let (tool, c, env, _) = try launcherLab()
+    let modules = try cache(c.home + "/go/pkg/mod"), registry = try cache(c.home + "/.cargo/registry")
+    let uv = try cache(c.home + "/.cache/uv"), pip = try cache(c.home + "/Library/Caches/pip")
+    try "[build]\ntarget-dir = \"out\"\n".write(toFile: c.home + "/.cargo/config.toml", atomically: true, encoding: .utf8)
+    let server = Process(), input = Pipe()
+    server.executableURL = URL(fileURLWithPath: "/bin/sh")
+    server.arguments = ["-c", "read line", uv + "/archive-v0/x/bin/server", "--token=secret"]
+    server.standardInput = input
+    try server.run()
+    defer { server.terminate() }
+
+    let clean = ["tools", "clean", "--home", c.home]
+    let settings = env.merging(["GOMODCACHE": modules]) { $1 }
+    for arguments in [clean + ["--dry-run"], clean] {
+        let result = try run(tool, arguments, environment: settings)
+        #expect(result.exitCode == 0 && result.stdout.contains("GOMODCACHE") && result.stdout.contains("PID \(server.processIdentifier)"), "\(result)")
+        #expect(result.stdout.contains("relative paths") && !result.stdout.contains("secret"), "\(result)")
+        for folder in [modules, registry, uv] { #expect(FileManager.default.fileExists(atPath: folder + "/file"), "\(folder)") }
+    }
+    #expect(!FileManager.default.fileExists(atPath: pip))
+
+    server.terminate()
+    server.waitUntilExit()
+    #expect(try run(tool, clean, environment: env).exitCode == 0)
+    #expect(!FileManager.default.fileExists(atPath: uv) && !FileManager.default.fileExists(atPath: modules))
+    #expect(FileManager.default.fileExists(atPath: registry))
+}
+
+/// The conflict was found after the copy, which can take hours, and then undid everything.
+@Test func setupWarnsAboutALinkedLauncherFolderAndGoesOn() throws {
+    let (tool, c) = try selectedTool(standardTools)
+    let dotfiles = c.home + "/dotfiles"
+    try FileManager.default.createDirectory(atPath: dotfiles, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(atPath: c.home + "/.local", withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(atPath: c.home + "/.local/bin", withDestinationPath: dotfiles)
+    let result = try run(tool, ["setup", "--home", c.home, "--yes", "--no-load"])
+    #expect(result.exitCode == 0 && result.stdout.contains("could not set up the xcrun") && result.stdout.contains("Ready."), "\(result)")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dotfiles).isEmpty)
+}
+
+@Test func setupWithAnOptionalToolStillOnlyWarnsAboutYourOwnBrew() throws {
+    let tool = try #require(builtTool())
+    let dir = try reviewTemporaryDirectory()
+    try FileManager.default.createDirectory(atPath: dir + "/ssd", withIntermediateDirectories: true)
+    try script("#!/bin/sh\n", at: dir + "/home/.local/bin/brew")
+    let result = try run(tool, ["setup", "--root", dir + "/ssd", "--home", dir + "/home", "--add", "rustup", "--dry-run"])
+    #expect(result.exitCode == 0 && result.stdout.contains("could not set up the brew launcher"), "\(result)")
+}
+
+@Test func setupNamesWhatAnOlderInstallDoesNotMove() throws {
+    let (tool, c) = try selectedTool(["pip"])
+    let result = try run(tool, ["setup", "--home", c.home, "--dry-run"])
+    #expect(result.exitCode == 0 && result.stdout.contains("Not on the SSD yet") && result.stdout.contains("device-support"), "\(result)")
+    #expect(try run(tool, ["setup", "--home", c.home, "--dry-run", "--add", "gradle"]).stdout.contains("Use gradle storage"))
+}
+
+@Test func setupRefusesAnotherDiskAlsoInADryRun() throws {
+    let (tool, c) = try selectedTool(["pip"])
+    let other = try reviewTemporaryDirectory()
+    let result = try run(tool, ["setup", "--root", other, "--home", c.home, "--dry-run"])
+    #expect(result.exitCode == 78 && result.stderr.contains(c.root) && result.stderr.contains("mounts restore"), "\(result)")
+}
+
+@Test func theShellBlockGoesWhereZshLooks() throws {
+    let (tool, c) = try selectedTool(["pip"])
+    let folder = c.home + "/.config/zsh"
+    try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+    try "ZDOTDIR=\"$HOME/.config/zsh\"\n".write(toFile: c.home + "/.zshenv", atomically: true, encoding: .utf8)
+    let result = try run(tool, ["setup", "--home", c.home, "--yes", "--no-load", "--shell"])
+    #expect(result.exitCode == 0 && result.stdout.contains("~/.config/zsh/.zshrc"), "\(result)")
+    #expect(try String(contentsOfFile: folder + "/.zshrc", encoding: .utf8).contains("tools env"))
+    #expect(!FileManager.default.fileExists(atPath: c.home + "/.zshrc"))
+    let removal = try run(tool, ["mounts", "uninstall", "--root", c.root, "--home", c.home])
+    #expect(removal.exitCode == 0, "\(removal)")
+    #expect(try !String(contentsOfFile: folder + "/.zshrc", encoding: .utf8).contains("macos-offload"))
+}
+
+@Test func commandsExplainThemselves() throws {
+    let tool = try #require(builtTool())
+    let home = try reviewTemporaryDirectory()
+    for command in [["setup", "--help"], ["setup", "-h"], ["doctor", "--help", "--home", home], ["tools", "--help"], ["tools", "clean", "--help"]] {
+        let result = try run(tool, command)
+        #expect(result.exitCode == 0 && result.stdout.contains("--clean-caches"), "\(command)")
     }
 }

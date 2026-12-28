@@ -51,6 +51,6 @@ HOME="$home" "$pip" cache dir | grep -F "$root" || fail "pip does not use the di
 step "the launchers survive another upgrade"
 brew reinstall "$name"
 HOME="$home" "$pip" cache dir | grep -F "$root" || fail "the launcher broke"
-HOME="$home" macos-offload mounts restore
+macos-offload mounts restore --home "$home"
 [ ! -e "$pip" ] || fail "a launcher is left after restore"
 step "release rehearsal passed for $tag"

@@ -44,12 +44,12 @@ macos-offload setup
 It finds the SSD and asks before it uses it. It shows how much space each folder uses now and what you can choose:
 
 - **Always moved:** simulators, Xcode build data, archives, device support files and previews. New downloads and caches of Homebrew, Cargo, uv, Go, pip, SwiftPM, Bun and Gradle also go to the SSD.
-- **You choose:** Rust toolchains, JetBrains caches and the npm cache. These tools stop working while the SSD is unplugged.
+- **You choose:** Rust toolchains, JetBrains caches and the npm cache. These tools stop working while the SSD is unplugged. The npm cache is not copied. It starts empty on the SSD.
 - **You choose:** delete the old caches on your Mac. The tools download or build them again.
-- **You choose:** add a marked block to `~/.zshrc`, so that new terminals use the SSD.
+- **You choose:** add a marked block to `~/.zshrc`, or to the `.zshrc` in your `ZDOTDIR`, so that new terminals use the SSD.
 - **You do it yourself:** OrbStack and Docker Desktop move their own data. Setup shows how much they use and where that setting is.
 
-Every file is copied, compared and also kept as a backup on the SSD. A large simulator folder can take a long time. Preview everything with `macos-offload setup --dry-run`. Nothing is changed until you confirm.
+Every file is copied, compared and also kept as a backup on the SSD. A large simulator folder can take a long time. Preview everything with `macos-offload setup --dry-run`. Nothing is changed until you confirm. If you already have an older or smaller install, setup names what is not on the SSD yet and offers to add it.
 
 The tool remembers the SSD, so later commands need no path:
 
@@ -177,11 +177,11 @@ macos-offload tools clean --dry-run
 macos-offload tools clean
 ```
 
-It only deletes the usual cache folders in your home, and only for tools whose storage on the SSD is in use. It leaves folders behind links, on other volumes or in a place you chose yourself.
+It only deletes the usual cache folders in your home, and only for tools whose storage on the SSD is in use. It leaves folders behind links, on other volumes or in a place you chose yourself. It also keeps a cache that a running program or one of your own settings, such as `GOMODCACHE`, still uses, and says why.
 
 - Check `command -v brew`, `brew --cache` and `go env GOCACHE`. Absolute executable paths and applications with a separate PATH bypass the launchers. Homebrew settings files can override the cache location.
 - When their storage is unavailable, the launchers of default tools warn and use the normal folders on the Mac. This covers an absent SSD, an unfinished operation and a damaged configuration. The npm and npx launchers stop in all these cases, with exit code 69 when the SSD is absent. A running server started through npx may still need files in that cache. Stop it before ejecting.
-- Installation never overwrites an unrelated launcher. If `~/.local/bin` is a symlink or already holds your own program, the install warns, skips that launcher and sets up the rest. Naming `homebrew` with `--only`, or installing `npm`, reports an error instead. Uninstall removes only unchanged launchers. If the offload binary is missing, the launchers pass through to the underlying programs.
+- Installation never overwrites an unrelated launcher. If `~/.local/bin` is a symlink or already holds your own program, the install warns, skips that launcher and sets up the rest. Setup does the same for the `xcrun`, `simctl` and `xcodebuild` wrappers. Naming `homebrew` with `--only`, or installing `npm`, reports an error instead. Uninstall removes only unchanged launchers. If the offload binary is missing, the launchers pass through to the underlying programs.
 
 If a tool store or the installer directory is missing, the images still mount. `mounts status` names the missing folder and `mounts repair` checks it again. Repair recreates missing caches, but not folders that you adopted.
 

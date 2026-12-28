@@ -70,6 +70,21 @@ struct EjectPreparation {
         }
     }
 
+    /// A program of this user with the folder in its arguments, or one of these tools.
+    func user(of folder: String, tools: [String]) throws -> String? {
+        let result = try checked("/bin/ps", ["-axww", "-o", "uid=,pid=,args="])
+        for line in result.split(separator: "\n") {
+            let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+            guard fields.count == 3, fields[0] == String(getuid()), fields[1] != String(getpid()) else { continue }
+            // A tool can be a script, so its name can come after the name of the interpreter.
+            let names = fields[2].split(separator: " ").prefix(3).map { ($0 as NSString).lastPathComponent }
+            guard fields[2].contains(folder + "/") || names.contains(where: tools.contains) else { continue }
+            // Only the name. Arguments can hold passwords.
+            return "\(names.first(where: tools.contains) ?? names.first ?? "a program") (PID \(fields[1]))"
+        }
+        return nil
+    }
+
     func requireStoppedVMs(_ ids: [String]) throws {
         let vms = Set(ids).intersection(["docker","orbstack","colima","android-avd"])
         guard !vms.isEmpty else { return }

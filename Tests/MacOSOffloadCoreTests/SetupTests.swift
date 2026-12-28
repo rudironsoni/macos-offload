@@ -269,3 +269,59 @@ func setupMovesAndRestoresRealFolders() throws {
     try world.actions.reconcileInstalled(config: world.config)
     #expect(world.attached == ["archives"])
 }
+
+// MARK: - review of setup
+
+@Test func setupFindsARenamedDisk() throws {
+    let volume = try engineTemporaryDirectory()
+    let config = StorageConfig(root: "/Volumes/macos-offload-test-gone-\(UUID().uuidString)/offload", home: try engineTemporaryDirectory())
+    try FileManager.default.createDirectory(atPath: volume + "/offload/Tools/pip", withIntermediateDirectories: true)
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: config.root, volumeUUID: "AAAA-1111", volumeRelativePath: "offload", components: ["pip"]),
+                                  config: config, fileManager: .default)
+    let runner = EngineRunner { executable, _ in
+        executable == "/usr/sbin/diskutil" ? ProcessResult(exitCode: 0, stdout: "   Volume UUID:   AAAA-1111\n   Mount Point:   \(volume)\n   File System Personality:  APFS\n", stderr: "") : nil
+    }
+    var options = Setup.Options(toolPath: "/tmp/macos-offload")
+    options.dryRun = true
+    let said = LockedBox([String]())
+    try Setup(runner: runner, ask: { _ in nil }, say: { line in said.update { $0.append(line) } }).run(config: config, options: options)
+    #expect(said.value.contains { $0.hasPrefix("SSD: \(volume)/offload") }, "\(said.value)")
+}
+
+/// The npm cache on the disk starts empty. Nothing is copied.
+@Test func setupDoesNotPromiseToMoveTheNpmCache() throws {
+    let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    try write(String(repeating: "x", count: 60_000_000), to: config.home + "/.npm/_cacache/file")
+    let asked = LockedBox([String]())
+    let setup = Setup(runner: QuietRunner(), ask: { question in asked.update { $0.append(question) }; return "n" }, say: { _ in })
+    #expect(throws: CommandError.self) { try setup.run(config: config, options: Setup.Options(toolPath: "/tmp/macos-offload")) }
+    let npm = asked.value.first { $0.contains("npm") }
+    #expect(npm?.contains("move") == false && npm?.contains("starts empty") == true, "\(asked.value)")
+}
+
+// MARK: - a busy image
+
+/// Seen on GitHub: one "Resource busy" rolled back a whole restore. It was over a moment later.
+@Test(arguments: [false, true])
+func aMomentarilyBusyImageDoesNotStopARemoval(alreadyUnmounted: Bool) throws {
+    let tries = LockedBox(0)
+    let state = LockedBox<LiveState?>(nil)
+    let archives = LockedBox<ManagedMount?>(nil)
+    let world = try ComponentWorld { executable, arguments in
+        guard executable == "/usr/sbin/diskutil", arguments.first == "eject", let mount = archives.value else { return nil }
+        tries.update { $0 += 1 }
+        if tries.value < 3 {
+            // The volume can be gone already while the image itself is still busy.
+            if alreadyUnmounted { state.value?.keepOnlyTheImage(mount) }
+            return ProcessResult(exitCode: 1, stdout: "", stderr: "hdiutil: couldn't eject \"disk7\" - Resource busy")
+        }
+        state.value?.detach(mount)
+        return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+    }
+    state.update { $0 = world.state }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let mount = try #require(Components.mounts(ids: ["archives"], config: world.config).first)
+    archives.update { $0 = mount }
+    _ = try world.actions.unmount(managedMount: mount, dryRun: false)
+    #expect(try tries.value == 3 && world.state.attachments().isEmpty)
+}

@@ -29,6 +29,7 @@ struct OldCaches {
 
     let config: StorageConfig
     var actions = MountActions()
+    var environment = ProcessInfo.processInfo.environment
 
     /// Fixed places below the home. A folder that the user chose elsewhere is never looked at.
     static let folders = [
@@ -49,6 +50,28 @@ struct OldCaches {
         }
     }
 
+    /// Why this folder is not an old cache. Nil when nothing uses it.
+    func reasonToKeep(_ folder: Folder) throws -> String? {
+        for key in ToolStorage.all.first(where: { $0.id == folder.id })?.settings ?? [] {
+            guard let value = environment[key], value.hasPrefix("/") else { continue }
+            if PathMatching.same(value, folder.path) || PathMatching.isDescendant(folder.path, of: value)
+                || PathMatching.isDescendant(value, of: folder.path) { return "your setting \(key) uses it" }
+        }
+        if folder.id == "cargo", ToolStorage.cargoSettingsHaveRelativePath(home: config.home) {
+            return "~/.cargo has settings with relative paths, so cargo still uses it for projects outside your home"
+        }
+        return try EjectPreparation(runner: actions.runner).user(of: folder.path, tools: Self.programs[folder.id] ?? []).map {
+            "\($0) uses it. Quit it and run macos-offload tools clean"
+        }
+    }
+
+    /// Programs that use their cache without naming it in their arguments.
+    private static let programs = [
+        "homebrew": ["brew", "brew.rb"], "cargo": ["cargo", "rustc"], "uv": ["uv", "uvx"], "go": ["go"], "pip": ["pip", "pip3"],
+        "swiftpm": ["swift-build", "swift-package", "swift-run", "swift-test"], "bun": ["bun", "bunx"], "gradle": ["gradle", "gradlew"],
+        "npm": ["npm", "npx", "npm-cli.js", "npx-cli.js"]
+    ]
+
     /// Only for tools whose storage on the disk is in use. Without that, deleting saves nothing.
     func clean(dryRun: Bool) throws -> [String] {
         func work() throws -> [String] {
@@ -63,6 +86,7 @@ struct OldCaches {
             var lines: [String] = []
             for folder in find(ready.map(\.id)) {
                 let what = "\(folder.id) cache at \(folder.path) (\(DiskUsage.text(folder.bytes)))"
+                if let reason = try reasonToKeep(folder) { lines.append("Keep the \(what): \(reason)"); continue }
                 if dryRun { lines.append("Delete the old " + what); continue }
                 do {
                     try StorageTransfer.checkPath(folder.path, below: config.home)
@@ -85,7 +109,26 @@ extension MountActions {
 /// A marked block in ~/.zshrc that puts the launchers first and covers other programs.
 struct ShellSettings {
     let config: StorageConfig
-    private var file: String { config.home + "/.zshrc" }
+    /// The folder where zsh looks for its settings.
+    var folder: String?
+    var file: String { (folder ?? config.home) + "/.zshrc" }
+
+    /// `ZDOTDIR`, which is often set in ~/.zshenv. Only zsh itself can tell. Nil for the home.
+    static func folder(config: StorageConfig, runner: CommandRunning) -> String? {
+        // The setting of this session says nothing about another home.
+        let clean = config.home == NSHomeDirectory() ? [] : ["-u", "ZDOTDIR"]
+        guard let result = try? runner.run("/usr/bin/env", arguments: clean + ["HOME=" + config.home, "/bin/zsh", "-c", "print -r -- \"${ZDOTDIR-}\""],
+                                           environment: [:], timeoutSeconds: 10), result.succeeded,
+              let path = result.stdout.split(separator: "\n").last.map(String.init), path.hasPrefix("/"),
+              !PathMatching.same(path, config.home) else { return nil }
+        return path
+    }
+
+    /// Also from ~/.zshrc, because the setting can be newer than the block.
+    static func remove(config: StorageConfig, runner: CommandRunning) -> [String] {
+        let other = folder(config: config, runner: runner).map { ShellSettings(config: config, folder: $0).remove() } ?? []
+        return ShellSettings(config: config).remove() + other
+    }
     private static let start = "# >>> macos-offload >>>"
     private static let end = "# <<< macos-offload <<<"
 

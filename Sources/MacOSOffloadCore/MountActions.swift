@@ -88,7 +88,7 @@ public struct MountActions {
             let scripted = try scriptConfig(config)
             let agent = MountLaunchdTemplates(config: scripted, toolPath: toolPath).userAgentPlist
             let launchers = ToolLaunchers(config: scripted, ids: plan.target,
-                                          optional: Set(Components.all.filter { $0.tier == .standard }.map(\.id)).subtracting(request.only ?? []))
+                                          optional: Set(Components.all.filter { $0.tier == .standard }.map(\.id)).subtracting(request.named))
             var undo: [() throws -> Void] = []
             var agentNotes: [String] = []
             // With a journal, its recovery owns the agent. Otherwise the undo below does.
@@ -696,7 +696,7 @@ public struct MountActions {
                     try journal?.record(id, config: config)
                 }
                 try journal?.finish(config)
-                if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() + ShellSettings(config: config).remove() }
+                if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() + ShellSettings.remove(config: config, runner: runner) }
                 return actions
             } catch {
                 guard journal != nil else { throw error }
@@ -1560,7 +1560,7 @@ public struct MountActions {
         try PowerWindow.check()
         let command = images.ejectCommand(target: managedMount.mountPoint, force: false)
         if !dryRun {
-            try runOrThrow(command)
+            try ejectWhenIdle(managedMount, command)
             guard try state.mounts().entry(at: managedMount.mountPoint) == nil else {
                 throw CommandError("still mounted after eject: \(managedMount.mountPoint)", exitCode: 78)
             }
@@ -1569,6 +1569,29 @@ public struct MountActions {
             }
         }
         return [command.map(\.shellQuoted).joined(separator: " ")] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
+    }
+
+    /// macOS itself opens a volume for a moment, for example to index it. One refusal must not
+    /// undo a whole restore. Never forced: a program that keeps a file open still stops this.
+    private func ejectWhenIdle(_ managedMount: ManagedMount, _ command: [String]) throws {
+        let deadline = Date() + 10
+        var step: () throws -> Void = { try runOrThrow(command) }
+        while true {
+            do { return try step() } catch {
+                let text = describe(error).lowercased()
+                guard ["resource busy", "it is busy", "be unmounted", "failed to unmount", "couldn't unmount", "dissented"].contains(where: { (part: String) in text.contains(part) }),
+                      Date() < deadline else { throw error }
+            }
+            usleep(500_000)
+            // The mount can change hands meanwhile. Look again before every try.
+            let attached = try state.attachments().attachments(of: managedMount.imagePath)
+            if try state.mounts().entry(at: managedMount.mountPoint) == nil {
+                // Unmounted, but the image itself was still busy.
+                step = { for attachment in attached { _ = try eject(attachment, force: false, dryRun: false) } }
+            } else if !attached.contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint) {
+                throw CommandError("refusing to detach mountpoint from a different backend: \(managedMount.mountPoint)", exitCode: 78)
+            }
+        }
     }
 
     /// After uninstall the folder is an ordinary folder on the internal disk again.

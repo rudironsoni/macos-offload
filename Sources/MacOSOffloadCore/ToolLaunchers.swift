@@ -177,29 +177,47 @@ public struct LauncherCall {
     /// A version manager can start this launcher again in the same process, and so can a program
     /// such as cargo-lint. Only after five starts of one program within ten seconds is it a loop.
     /// Then go on to the next program on PATH and count again.
+    ///
+    /// Your own wrapper can also start the launcher as a child, which starts the wrapper again.
+    /// Children inherit the depth. No real build starts one tool inside itself this often, so
+    /// at the limit the last program is skipped for good.
     static func next(_ name: String, environment: [String: String], pid: Int32 = getpid(),
                      now: Int = Int(Date().timeIntervalSince1970), isLauncher: (String) -> Bool) -> (program: String, value: String)? {
-        let owner = "\(pid):\(name):"
-        var count = 0, since = now
-        var tried: [String] = []
-        if let value = environment[variable], value.hasPrefix(owner) {
-            let parts = value.dropFirst(owner.count).split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-            if parts.count > 2, let starts = Int(parts[0]), let first = Int(parts[1]), 1...5 ~= starts, 0...10 ~= now - first {
-                (count, since, tried) = (starts, first, Array(parts.dropFirst(2)))
+        var count = 0, since = now, depth = 0
+        var tried: [String] = [], skipped: [String] = []
+        // pid:name:count:since:depth:number of skipped programs, then those, then the tried ones.
+        let parts = (environment[variable] ?? "").components(separatedBy: ":")
+        if parts.count > 6, parts[1] == name, let starts = Int(parts[2]), let first = Int(parts[3]),
+           let level = Int(parts[4]), let number = Int(parts[5]), 0..<(parts.count - 6) ~= number {
+            depth = level
+            skipped = Array(parts[6..<(6 + number)])
+            let programs = Array(parts[(6 + number)...])
+            if parts[0] != String(pid) {
+                depth += 1
+                if depth >= depthLimit, let last = programs.last {
+                    skipped.append(last)
+                    depth = 0
+                }
+            } else if 1...5 ~= starts, 0...10 ~= now - first {
+                (count, since, tried) = (starts, first, programs)
             }
         }
         for folder in (environment["PATH"] ?? "").components(separatedBy: ":") where folder.hasPrefix("/") {
             let program = folder + "/" + name
             var node = stat()
-            guard stat(program, &node) == 0, node.st_mode & S_IFMT == S_IFREG, access(program, X_OK) == 0, !isLauncher(program) else { continue }
+            guard stat(program, &node) == 0, node.st_mode & S_IFMT == S_IFREG, access(program, X_OK) == 0,
+                  !isLauncher(program), !skipped.contains(program) else { continue }
             if tried.contains(program) {
                 guard tried.last == program, count < 5 else { continue }
             } else {
                 (count, since) = (0, now)
                 tried.append(program)
             }
-            return (program, owner + "\(count + 1):\(since):" + tried.joined(separator: ":"))
+            let fields = ["\(pid)", name, "\(count + 1)", "\(since)", "\(depth)", "\(skipped.count)"]
+            return (program, (fields + skipped + tried).joined(separator: ":"))
         }
         return nil
     }
+
+    private static let depthLimit = 20
 }

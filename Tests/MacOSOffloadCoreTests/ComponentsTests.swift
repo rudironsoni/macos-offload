@@ -489,6 +489,11 @@ final class ComponentWorld: @unchecked Sendable {
 final class LiveState: MountStateReading, @unchecked Sendable {
     private let lock = NSLock()
     private var mounted: [ManagedMount] = []
+    private var withoutVolume: Set<String> = []
+
+    func keepOnlyTheImage(_ mount: ManagedMount) {
+        lock.withLock { _ = withoutVolume.insert(mount.id) }
+    }
 
     func attach(_ mount: ManagedMount) {
         lock.withLock { mounted.append(mount) }
@@ -504,7 +509,7 @@ final class LiveState: MountStateReading, @unchecked Sendable {
 
     func mounts() throws -> [MountEntry] {
         lock.withLock {
-            mounted.enumerated().map { index, mount in
+            mounted.enumerated().filter { !withoutVolume.contains($0.element.id) }.map { index, mount in
                 MountEntry(device: "/dev/disk\(20 + index)s1", mountPoint: mount.mountPoint, fileSystem: "apfs", ownersIgnored: false)
             }
         }
@@ -513,7 +518,7 @@ final class LiveState: MountStateReading, @unchecked Sendable {
     func attachments() throws -> [DiskImageAttachment] {
         lock.withLock {
             mounted.enumerated().map { index, mount in
-                DiskImageAttachment(imagePath: mount.imagePath, devices: ["/dev/disk\(20 + index)", "/dev/disk\(20 + index)s1"], mountPoints: [mount.mountPoint])
+                DiskImageAttachment(imagePath: mount.imagePath, devices: ["/dev/disk\(20 + index)", "/dev/disk\(20 + index)s1"], mountPoints: withoutVolume.contains(mount.id) ? [] : [mount.mountPoint])
             }
         }
     }
