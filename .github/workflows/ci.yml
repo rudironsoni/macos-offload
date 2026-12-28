@@ -57,6 +57,13 @@ jobs:
         timeout-minutes: 5
         run: bash scripts/verify-unplug.sh
 
+      - name: Use real tools with, without and again with the disk
+        timeout-minutes: 10
+        env:
+          # uv has no offline source for a Python.
+          NETWORK: "1"
+        run: bash scripts/verify-tools-offline.sh
+
       - name: Guard against machine-specific defaults
         run: make check-no-machine-defaults
 
