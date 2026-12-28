@@ -35,6 +35,7 @@ public struct MountAgent {
             throw CommandError("cannot create Disk Arbitration session", exitCode: 70)
         }
 
+        AgentLifecycle.recordStart(config)
         let effectiveRoot = EffectiveRootCache()
         let context = MountAgentContext(actions: actions, config: config, effectiveRoot: effectiveRoot, flusher: flusher)
         let flushTimer = startFlushTimer(config: config, effectiveRoot: effectiveRoot, context: context)

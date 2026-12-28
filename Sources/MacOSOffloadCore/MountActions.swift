@@ -398,6 +398,7 @@ public struct MountActions {
             } else {
                 state = .failed
             }
+            if let hint = privacyHint(error, config: config) { message = hint + "\n" + message }
             try? writeLifecycleSnapshot(
                 snapshot: MountLifecycleSnapshot(
                     state: state,

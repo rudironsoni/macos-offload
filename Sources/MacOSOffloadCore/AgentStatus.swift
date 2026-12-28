@@ -112,6 +112,39 @@ extension MountActions {
         return DoctorCheck(.offline, "The SSD is not connected. Connect it to continue.", detail: detail)
     }
 
+    /// What the user notices while the SSD is away.
+    func disconnectedMessage(config: StorageConfig, saved: MountConfiguration) -> String {
+        let names = ["jetbrains": "JetBrains", "rustup": "Rust", "docker": "Docker", "orbstack": "OrbStack", "colima": "Colima",
+                     "android-sdk": "Android SDK", "android-avd": "Android emulators"]
+        let xcode = ["xcode-apps", "runtimes", "runtime-image"]
+        let installed = (try? Components.installedIDs(saved: saved)) ?? []
+        // Their own settings decide. This tool does not move their data.
+        let vms = ["docker", "orbstack"].filter { id in
+            guard let data = VMData.location(id, home: config.home) else { return false }
+            return PathMatching.same(data, saved.rootPath) || PathMatching.isDescendant(data, of: VMData.volume(saved.rootPath))
+        }
+        let tools = Components.all.filter { component in
+            let id = component.id
+            return vms.contains(id) || (installed.contains(id) && component.tier == .yolo && !xcode.contains(id))
+        }.map { names[$0.id] ?? $0.id }
+        let message = "Builds and simulators stop until it is back."
+        return tools.isEmpty ? message : message + " Also: " + tools.joined(separator: ", ") + "."
+    }
+
+    /// macOS hides a disk from a background program without asking. The error alone does not say so.
+    func privacyHint(_ error: Error, config: StorageConfig) -> String? {
+        let current = effectiveConfig(config).root
+        let text = describe(error)
+        let folder = opendir(current)
+        let refused = folder == nil && errno == EPERM
+        if let folder { closedir(folder) }
+        let named = text.localizedCaseInsensitiveContains("operation not permitted")
+            && (text.contains(current) || text.contains("attach"))
+        guard refused || named else { return nil }
+        return "macOS may be blocking macos-offload from the SSD. Open System Settings > Privacy & Security, allow it under "
+            + "Files & Folders or Full Disk Access, then run macos-offload mounts repair --load"
+    }
+
     /// Everything on this Mac that can be wrong with or without the SSD.
     func localChecks(config: StorageConfig) -> [DoctorCheck] {
         var checks = [pathExists(config.mountUserLaunchAgentPath, label: "Mount user LaunchAgent exists")]
@@ -202,5 +235,27 @@ extension MountActions {
             }
         }
         return checks
+    }
+}
+
+/// Where Docker Desktop and OrbStack keep their disk, from their own settings.
+enum VMData {
+    static func location(_ id: String, home: String) -> String? {
+        let docker = id == "docker"
+        let file = home + (docker ? "/Library/Group Containers/group.com.docker/settings-store.json" : "/.orbstack/vmconfig.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)),
+              let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        // Docker has written its keys in both spellings.
+        let keys = docker ? ["diskimagelocation", "datafolder"] : ["data_dir"]
+        for key in keys {
+            if let value = settings.first(where: { $0.key.lowercased() == key })?.value as? String, value.hasPrefix("/") { return value }
+        }
+        return nil
+    }
+
+    /// The volume of a saved root, also while it is away.
+    static func volume(_ root: String) -> String {
+        let parts = root.split(separator: "/")
+        return parts.count > 2 && parts[0] == "Volumes" ? "/Volumes/" + parts[1] : root
     }
 }
