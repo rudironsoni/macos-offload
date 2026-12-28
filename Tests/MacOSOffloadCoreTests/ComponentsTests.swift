@@ -6,8 +6,8 @@ private let standardStores = ["homebrew","cargo","uv","go","pip","swiftpm","bun"
 private let mountedTools = ["rustup", "jetbrains", "uv-python", "mise", "nvm", "android-sdk", "android-avd", "playwright",
                             "huggingface", "ollama", "pnpm", "colima"]
 private let classic = ["devices", "derived-data", "archives"]
-private let defaults = ["devices", "derived-data", "archives", "device-support", "device-support-watchos", "device-support-tvos", "device-support-visionos", "device-support-macos",
-                        "previews", "test-devices"]
+/// Without the device support of the other platforms, whose folders a test home does not have.
+private let defaults = ["devices", "derived-data", "archives", "device-support", "previews", "test-devices"]
 
 // MARK: - the catalogue
 
@@ -21,7 +21,7 @@ private let defaults = ["devices", "derived-data", "archives", "device-support",
     #expect(Set(mounts.map(\.volumeName)).count == mounts.count)
     #expect(Components.classicIDs == classic)
     #expect(ManagedMounts.classic(config: config).map(\.id) == classic)
-    #expect(ManagedMounts.user(config: config).map(\.id) == defaults)
+    #expect(ManagedMounts.user(config: config).map(\.id).filter { !$0.hasPrefix("device-support-") } == defaults)
 
     for mount in mounts {
         // Only folders of the user, only images on the disk.

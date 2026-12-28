@@ -31,6 +31,8 @@ public struct Setup {
     var measuringTime: Duration = .seconds(10)
     var runtimeFolders = SimulatorRuntimeSpace.systemFolders
     public var reporter: StepReporter?
+    /// Called before the first change.
+    public var onStart: (() -> Void)?
 
     public init(runner: CommandRunning = SystemCommandRunner(), ask: @escaping (String) -> String?, say: @escaping (String) -> Void) {
         self.runner = runner
@@ -102,6 +104,7 @@ public struct Setup {
         let moves: Bool
         /// The disk has files of an earlier install, which are used again.
         var held = false
+        var severalNames = false
     }
 
     static func usage(_ ids: [String], config: StorageConfig) -> [Usage] {
@@ -115,7 +118,9 @@ public struct Setup {
                 guard let node = try? StorageTransfer.info(path), let home = try? StorageTransfer.info(config.home) else { return false }
                 return node.st_dev == home.st_dev
             }
-            return Usage(id: id, title: component.title, bytes: local.reduce(0) { $0 + DiskUsage.bytes($1) }, moves: !mounts.isEmpty)
+            let sizes = local.map { DiskUsage.measure($0) }
+            return Usage(id: id, title: component.title, bytes: sizes.reduce(0) { $0 + $1.bytes }, moves: !mounts.isEmpty,
+                         severalNames: sizes.contains(where: \.severalNames))
         }
     }
 
@@ -168,8 +173,9 @@ public struct Setup {
                 + Self.numbered(missing + [
                     "sudo xcode-select --switch \(tools) (git and clang then work without the SSD)",
                     "macos-offload xcodes adopt \(path.shellQuoted) (copies and checks it, then asks before the old one goes to the Trash)",
-                    "Empty the Trash. That frees the space.",
-                    "Open \(folder)/\(name), or in Terminal: macos-offload xcodes run \(name.shellQuoted) -- xcodebuild -version"
+                    "Open \(folder)/\(name), or in Terminal: macos-offload xcodes run \(name.shellQuoted) -- xcodebuild -version. "
+                        + "Start the copy, build and run a simulator.",
+                    "Empty the Trash only when that works. That frees the space."
                 ])
         }
     }
@@ -279,7 +285,9 @@ public struct Setup {
         try check(options, installed: installed, links: links)
         // What the user keeps on this Mac stays there until it is named.
         let pinned = (saved?.pinned ?? []).filter { !named.contains($0) }
-        func offered(_ id: String) -> Bool { !options.except.contains(id) && !pinned.contains(id) && !links.contains { $0.id == id } }
+        func offered(_ id: String) -> Bool {
+            !options.except.contains(id) && !pinned.contains(id) && !links.contains { $0.id == id } && !Components.isUnused(id, config: config)
+        }
         var base = first ? standard.filter(offered) : installed
         var missing = first ? [] : standard.filter { !installed.contains($0) && offered($0) }
         var extra = Self.usage(Components.optionalForSetup.filter { !installed.contains($0) && offered($0) }, config: config).filter { $0.bytes >= 50_000_000 }
@@ -305,6 +313,7 @@ public struct Setup {
             say("New downloads and caches go to the SSD. These old ones can be deleted:")
             old.forEach { say(Self.row($0.path.replacingOccurrences(of: config.home, with: "~"), $0.bytes) + $0.note) }
         }
+        caches.kept(base + named).forEach(say)
         let coming = (first ? base : missing) + named.filter { !installed.contains($0) }
         if let notice = Components.copiesNotice(coming, home: config.home) { say(notice) }
         if !missing.isEmpty {
@@ -321,8 +330,6 @@ public struct Setup {
                 say(Self.row(extra.count == 1 ? title : "\(index + 1). \(title)", item.bytes))
             }
         }
-        let optional = Components.optionalForSetup.filter { id in coming.contains(id) || extra.contains { $0.id == id } }
-        if let notice = Components.unplugNotice(optional) { say(notice) }
         XcodeLocations.places(base + missing, config: config, runner: runner).forEach(say)
         SimulatorRuntimeSpace.read(runner, folders: runtimeFolders)?.lines.forEach(say)
         Self.productAdvice(home: config.home, root: root, installed: installed).forEach(say)
@@ -345,8 +352,9 @@ public struct Setup {
         added.removeAll(where: base.contains)
         guard !(base + added).isEmpty else { throw CommandError("Nothing is left to move to the SSD. Nothing was changed.", exitCode: 64) }
         let moving = Self.usage(base + added, config: config).filter(\.moves)
-        let notice = Components.backupNotice(first ? base + added : added + moving.filter { $0.bytes > 0 }.map(\.id))
+        let notice = Components.lossNotice(first ? base + added : added + moving.filter { $0.bytes > 0 }.map(\.id))
         let deletable = caches.find(base + added)
+        caches.keepAdvice(deletable) { actions.filesOnSSD($0, current, saved) == nil }.forEach(say)
         let size = OldCaches.total(deletable)
         var clean = options.cleanCaches ?? false
         if options.cleanCaches == nil, interactive, !deletable.isEmpty {
@@ -358,13 +366,15 @@ public struct Setup {
         if options.shell == nil, interactive {
             shell = yes("Add ~/.local/bin and the tool settings to \(file), so that new terminals use the SSD?", otherwise: true)
         }
-        if let notice { say(notice) }
+        if moving.contains(where: \.severalNames) { say(Components.severalNamesNotice) }
+        notice.forEach(say)
         if interactive {
             say("Files are copied, checked and kept as a backup on the SSD. Quit Xcode, Simulator and running builds first.")
             guard yes("Start?", otherwise: true) else { throw Self.stopped }
         }
 
         if !options.dryRun {
+            onStart?()
             let bytes = moving.reduce(0) { $0 + $1.bytes }
             if bytes >= 100_000_000 { say("Moving \(DiskUsage.text(bytes)). Every file is copied and compared, so this can take many minutes. Keep the SSD connected.") }
         }

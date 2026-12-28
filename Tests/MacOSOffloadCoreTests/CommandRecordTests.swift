@@ -56,6 +56,10 @@ private struct Lab {
     }
 }
 
+private extension Lab {
+    func ends() throws -> [[String: Any]] { try log().filter { $0["event"] as? String == "end" } }
+}
+
 // MARK: - tools clean
 
 @Test func cleaningWithoutATerminalNeedsYes() throws {
@@ -98,7 +102,7 @@ private struct Lab {
     let pip = world.config.home + "/Library/Caches/pip", go = world.config.home + "/go/pkg/mod"
     try write(pip)
     let lines = try world.actions.cleanToolCaches(config: world.config, dryRun: false) { shown in
-        #expect(shown.count == 1 && shown.first?.contains(pip) == true)
+        #expect(shown.first?.contains(pip) == true && !shown.contains { $0.contains(go) })
         try? write(go)
         return true
     }
@@ -176,7 +180,7 @@ private struct Lab {
     _ = try lab.run(["mounts", "install", "--only", "go", "--root", lab.config.root])
     _ = try lab.run(["tools", "clean", "--yes"])
     _ = try lab.run(["mounts", "uninstall", "--root=" + lab.config.root])
-    let log = try lab.log()
+    let log = try lab.ends()
     #expect(log.compactMap { $0["command"] as? String } == ["mounts install --only go --root '\(lab.config.root)'", "tools clean --yes", "mounts uninstall --root '\(lab.config.root)'"])
     #expect(log.allSatisfy { $0["version"] as? String == Version.current.version && $0["exitCode"] as? Int == 0 })
     let time = try #require(log.first?["time"] as? String)
@@ -192,7 +196,7 @@ private struct Lab {
     let lab = try Lab(["pip"])
     let failed = try lab.run(["mounts", "uninstall", "--root", "/Volumes/another-disk-\(UUID().uuidString)"])
     #expect(failed.code != 0)
-    let entry = try #require(try lab.log().first)
+    let entry = try #require(try lab.ends().first)
     #expect(entry["exitCode"] as? Int == Int(failed.code) && (entry["error"] as? String)?.contains("root mismatch") == true, "\(entry)")
 
     let log = OperationLog(arguments: ["mounts", "repair", "--migrate"], defaultHome: lab.config.home)
@@ -232,7 +236,7 @@ private struct Lab {
     let lab = try Lab(["pip"])
     try lab.write(String(repeating: "x", count: OperationLog.limit) + "\n", lab.logPath)
     _ = try lab.run(["install-shims"])
-    #expect(try StorageTransfer.info(lab.logPath)!.st_size < 100_000 && lab.log().count == 1)
+    #expect(try StorageTransfer.info(lab.logPath)!.st_size < 100_000 && lab.ends().count == 1)
     #expect(try StorageTransfer.info(lab.logPath + ".1")!.st_size > OperationLog.limit)
 
     // A link is not followed, and a folder that cannot be written is no failure.
@@ -250,4 +254,117 @@ private struct Lab {
     let missing = lab.config.home + "/missing"
     OperationLog(arguments: ["eject"], defaultHome: missing)?.finish(exitCode: 0)
     #expect(!fm.fileExists(atPath: missing))
+}
+
+/// Waits until the log has a line that fits. The command can need a moment to start.
+private func wait(_ lab: Lab, _ fits: ([String: Any]) -> Bool) throws -> [String: Any]? {
+    let end = Date().addingTimeInterval(20)
+    while Date() < end {
+        if let line = try lab.log().first(where: fits) { return line }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    return nil
+}
+
+/// The command waits for the lock, which every change needs, so it is stopped at a known place.
+@Test func aStoppedCommandLeavesItsStartInTheLog() throws {
+    for signal in [SIGINT, SIGKILL] {
+        let lab = try Lab(["pip"])
+        try fm.createDirectory(atPath: lab.config.applicationSupportDirectory, withIntermediateDirectories: true)
+        let lock = open(lab.config.mountLockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        try #require(lock >= 0 && flock(lock, LOCK_EX) == 0)
+        defer { close(lock) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: lab.tool)
+        process.arguments = ["mounts", "install", "--only", "go", "--root", lab.config.root, "--home", lab.config.home]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let start = try wait(lab) { $0["event"] as? String == "start" }
+        kill(process.processIdentifier, signal)
+        process.waitUntilExit()
+        #expect(process.terminationReason == .uncaughtSignal)
+        let line = try #require(start, "no start line")
+        #expect((line["command"] as? String)?.hasPrefix("mounts install --only go") == true && line["components"] as? [String] == ["go"])
+        #expect(line["id"] as? String != nil && line["result"] == nil && line["exitCode"] == nil)
+        #expect(try lab.log().count == 1, "no end line")
+
+        #expect(flock(lock, LOCK_UN) == 0)
+        _ = try lab.run(["mounts", "install", "--only", "go", "--root", lab.config.root])
+        let log = try lab.log()
+        try #require(log.count == 3)
+        #expect(log[1]["event"] as? String == "start" && log[2]["event"] as? String == "end")
+        #expect(log[1]["id"] as? String == log[2]["id"] as? String && log[1]["id"] as? String != line["id"] as? String)
+    }
+}
+
+/// A real copy in temporary folders, stopped while it writes the backup. The agent is never loaded.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func aStoppedCopyIsInTheLogBeforeItsRecovery() throws {
+    let lab = try Lab(["pip"])
+    let folder = lab.config.mountArchivesMount
+    try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+    for name in 0..<3000 { try Data(repeating: 1, count: 100_000).write(to: URL(fileURLWithPath: folder + "/\(name)")) }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: lab.tool)
+    process.arguments = ["mounts", "install", "--only", "archives", "--migrate", "--root", lab.config.root, "--home", lab.config.home]
+    process.standardOutput = FileHandle.nullDevice
+    try process.run()
+    let end = Date().addingTimeInterval(30)
+    while process.isRunning, Date() < end,
+          (try? fm.subpathsOfDirectory(atPath: lab.config.mountUserBackupRoot))?.contains(where: { $0.contains("/archives/") }) != true { usleep(1_000) }
+    kill(process.processIdentifier, SIGINT)
+    process.waitUntilExit()
+    #expect(process.terminationReason == .uncaughtSignal && fm.fileExists(atPath: MountOperation.path(lab.config)))
+    let recovered = try lab.run(["mounts", "recover", "--root", lab.config.root])
+    #expect(recovered.code == 0, "\(recovered)")
+    let log = try lab.log()
+    #expect(log.map { $0["event"] as? String } == ["start", "start", "end"])
+    #expect((log.first?["command"] as? String)?.contains("--only archives --migrate") == true)
+    #expect((log.last?["backups"] as? [String])?.first?.hasSuffix("/archives") == true, "\(log)")
+    #expect(try StorageTransfer.entries(folder).count == 3000)
+}
+
+@Test func everyStartedCommandHasAnEnd() throws {
+    let lab = try Lab(["pip"])
+    try lab.write("mine", lab.config.mountArchivesMount + "/A.xcarchive")
+    // Stops after its start, with the code that a wrong command line also has.
+    let refused = try lab.run(["mounts", "install", "--only", "archives", "--root", lab.config.root])
+    #expect(refused.code == 64 && refused.err.contains("Choose --migrate"), "\(refused)")
+    try lab.write(String(repeating: "x", count: 2_000_000), lab.config.home + "/Library/Caches/pip/file")
+    // A question that is answered with no starts nothing.
+    _ = try lab.run(["tools", "clean"], answer: "n")
+    _ = try lab.run(["tools", "clean"], answer: "y")
+    let log = try lab.log()
+    #expect(log.compactMap { $0["event"] as? String } == ["start", "end", "start", "end"], "\(log)")
+    #expect(log.count == 4 && log[1]["exitCode"] as? Int == 64 && log[3]["exitCode"] as? Int == 0)
+    #expect(Set(log.compactMap { $0["id"] as? String }).count == 2)
+}
+
+/// Setup changes nothing before its last question.
+@Test func setupIsLoggedFromItsStart() throws {
+    let lab = try Lab(["pip"])
+    let done = try lab.run(["setup", "--yes", "--no-load", "--no-shell", "--root", lab.config.root])
+    #expect(done.code == 0, "\(done)")
+    #expect(try lab.log().compactMap { $0["event"] as? String } == ["start", "end"])
+    _ = try lab.run(["setup", "--yes", "--no-load", "--except", "nonsense", "--root", lab.config.root])
+    #expect(try lab.log().count == 2, "a wrong name starts nothing")
+}
+
+// MARK: - what the SSD holds
+
+@Test func onlyTheDetailedReportsMeasureTheSSD() throws {
+    let lab = try Lab(["pip"])
+    try lab.write(String(repeating: "x", count: 3_000_000), lab.config.mountArchivesImage + "/bands/0")
+    try lab.write(String(repeating: "x", count: 5_000_000), lab.config.mountUserBackupRoot + "/1/archives/file")
+    func check(_ text: String, _ place: Comment) {
+        #expect(text.contains("Xcode Archives (archives)") && text.contains(" 3 MB"), place)
+        #expect(text.contains("5 MB") && text.contains(lab.config.mountUserBackupRoot), place)
+    }
+    check(try lab.run(["mounts", "status", "--verbose", "--root", lab.config.root]).out, "status --verbose")
+    check(try lab.run(["doctor", "--skip-simctl", "--root", lab.config.root]).out, "doctor")
+    let fast = try lab.run(["mounts", "status", "--root", lab.config.root]).out
+    #expect(!fast.contains("UserBackups") && !fast.contains("Xcode Archives (archives)"), "\(fast)")
+    let left = try lab.run(["mounts", "uninstall", "--root", lab.config.root]).out
+    #expect(left.contains("Backups of your folders (5 MB): \(lab.config.mountUserBackupRoot)"), "\(left)")
 }

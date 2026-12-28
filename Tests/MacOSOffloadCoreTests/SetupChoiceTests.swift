@@ -92,7 +92,7 @@ private final class Conversation {
     let talk = try Conversation(world, ["Keep any": "devices", "Add everything": "y"])
     try talk.run()
     #expect(world.saved()?.pinned == ["devices"])
-    #expect(world.attached == ["derived-data", "archives", "device-support", "device-support-watchos", "device-support-tvos", "device-support-visionos", "device-support-macos", "previews", "test-devices"])
+    #expect(world.attached == ["derived-data", "archives", "device-support", "previews", "test-devices"])
 }
 
 @Test func aNameThatIsNotInTheListIsAskedForAgain() throws {
@@ -224,8 +224,9 @@ func aLinkedSimulatorFolderDoesNotStopTheOtherMoves() throws {
     try #require(steps.count == 4, "\(steps)")
     #expect(steps[0].contains("sudo xcode-select --switch /Library/Developer/CommandLineTools"))
     #expect(steps[1].contains("macos-offload xcodes adopt " + app.shellQuoted))
-    #expect(steps[2].contains("Trash"))
-    #expect(steps[3].contains(world.config.xcodeRoot) && steps[3].contains("macos-offload xcodes run Xcode.app -- xcodebuild -version"))
+    #expect(steps[2].contains(world.config.xcodeRoot) && steps[2].contains("macos-offload xcodes run Xcode.app -- xcodebuild -version"))
+    #expect(steps[2].contains("Start the copy, build and run a simulator."))
+    #expect(steps[3].contains("Empty the Trash only when that works"))
 
     // The printed command is accepted by the tool.
     let tool = XcodesCompatibilityActions(runner: world.runner)
@@ -266,14 +267,13 @@ func aLinkedSimulatorFolderDoesNotStopTheOtherMoves() throws {
     let world = try ComponentWorld()
     let talk = try Conversation(world, ["Start?": "n"])
     _ = talk.stopped()
-    let line = try #require(talk.said.first { $0.contains("cannot be made again") })
-    #expect(line.hasPrefix("Archives and simulator data ") && line.contains("backup") && line.contains("SSD"))
-    talk.answers["Keep any"] = "archives,devices,test-devices"
+    for id in ["archives", "devices"] { #expect(talk.said.contains { $0.contains("(\(id)): yours, cannot be made again") && $0.contains("backup") }, "\(id)") }
+    talk.answers["Keep any"] = "archives,devices"
     _ = talk.stopped()
     #expect(!talk.said("cannot be made again"))
-    talk.answers["Keep any"] = "devices,test-devices"
+    talk.answers["Keep any"] = "devices"
     _ = talk.stopped()
-    #expect(talk.said.contains { $0.hasPrefix("Archives cannot be made again") })
+    #expect(talk.said("(archives): yours") && !talk.said("(devices): yours"))
 }
 
 /// GitHub's Macs have many Xcodes, and counting all their files took setup more than ten minutes.

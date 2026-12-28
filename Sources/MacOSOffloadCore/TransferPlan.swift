@@ -6,15 +6,24 @@ extension Components {
         return "macos-offload mounts install\(risky ? " --profile yolo" : "") --only \(ids.joined(separator: ","))"
     }
 
-    /// For data that nothing can download or build again.
-    static func backupNotice(_ ids: [String]) -> String? {
-        let names = [ids.contains("archives") ? "Archives" : nil,
-                     ids.contains("devices") || ids.contains("test-devices") ? "simulator data" : nil].compactMap { $0 }
-        guard let first = names.first else { return nil }
-        let title = first.prefix(1).uppercased() + first.dropFirst() + names.dropFirst().map { " and " + $0 }.joined()
-        return title + " cannot be made again. The image and its backup are both on this one SSD, "
-            + "and a backup of only this Mac no longer covers them. Keep another backup of the SSD."
+    static let unplugRisk = "A pull without macos-offload eject can lose the last seconds and damage a file that is being written. "
+        + "For a virtual disk that can be everything in it, so quit the programs that use these files before you unplug."
+
+    /// For files that nothing can download or build again. The same for all of them.
+    static func lossNotice(_ ids: [String]) -> [String] {
+        let yours = all.filter { ids.contains($0.id) && $0.data == .yours }
+        guard !yours.isEmpty else { return [] }
+        var lines: [String] = ["These files are then only on the SSD:"]
+        for component in yours {
+            let note: String = component.dataNote ?? component.data.note
+            lines.append("  \(component.title) (\(component.id)): \(note)")
+        }
+        lines.append("  " + unplugRisk)
+        lines.append("  A backup that macos-offload makes is on the same SSD.")
+        return lines
     }
+
+    static let severalNamesNotice = "Some files have several names (hard links; pnpm, uv and bun use them). They become separate copies and need more space."
 }
 
 /// What the SSD holds of a component that is not in use there.
@@ -56,7 +65,7 @@ extension MountActions {
     }
 
     /// A folder with a mounted image shows the files of the image, not those of this Mac.
-    private func localFolderIsEmpty(_ id: String, _ config: StorageConfig) -> Bool {
+    func localFolderIsEmpty(_ id: String, _ config: StorageConfig) -> Bool {
         let mounts = Components.component(id)?.mounts(config: config) ?? []
         let table = try? state.mounts()
         return mounts.allSatisfy { mount in
@@ -231,10 +240,13 @@ public struct TransferPlan: Equatable, Sendable {
 }
 
 extension MountActions {
-    /// What an install sets up: the request without the folders that are linked or not in use.
+    /// What an install sets up: the request without the folders that are linked, not in use or not there.
     func installTarget(_ request: ComponentRequest, config: StorageConfig, installed: [String]) throws -> (target: [String], notes: [String]) {
         let unlinked = try Components.leaveOutLinks(componentPlan(request, config: config), named: request.named, installed: installed, config: config)
-        return try Components.leaveOutUnused(unlinked, named: request.named, installed: installed, config: config, environment: environment)
+        var plan = try Components.leaveOutUnused(unlinked, named: request.named, installed: installed, config: config, environment: environment)
+        plan.target.removeAll { !request.named.contains($0) && !installed.contains($0) && Components.isUnused($0, config: config) }
+        guard !plan.target.isEmpty else { throw CommandError("no component is left to install", exitCode: 64) }
+        return plan
     }
 
     /// Reads only. An error is left to the install itself, which explains it.
@@ -252,6 +264,7 @@ extension MountActions {
         }
         var plan = TransferPlan(lines: ["Plan:"])
         var moved: [String] = []
+        var severalNames = false
         for id in target {
             guard let component = Components.component(id) else { continue }
             let full = component.mounts(config: config).filter { mount in
@@ -259,7 +272,9 @@ extension MountActions {
                     && (try? StorageTransfer.entries(mount.mountPoint))?.isEmpty == false
             }
             guard !full.isEmpty else { continue }
-            let bytes = full.reduce(Int64(0)) { $0 + DiskUsage.bytes($1.mountPoint) }
+            let sizes = full.map { DiskUsage.measure($0.mountPoint) }
+            let bytes = sizes.reduce(Int64(0)) { $0 + $1.bytes }
+            severalNames = severalNames || sizes.contains(where: \.severalNames)
             plan.bytes += bytes
             plan.lines.append(Setup.row("\(component.title) (\(id))", bytes) + ", \(way)")
             moved.append(id)
@@ -275,10 +290,10 @@ extension MountActions {
         if !empty.isEmpty { plan.lines.append("  Start empty on the SSD: \(empty.joined(separator: ", "))") }
         let affected = target.filter { moved.contains($0) || new.contains($0) }
         plan.lines += XcodeLocations.places(affected, config: config, runner: runner)
-        plan.lines += [Components.copiesNotice(new, home: config.home), Components.unplugNotice(affected)].compactMap { $0 }
-        guard !moved.isEmpty, policy != .requireChoice else { return plan }
-        plan.lines.append(Self.effort(plan.bytes))
-        if let notice = Components.backupNotice(moved) { plan.lines.append(notice) }
+        if let notice = Components.copiesNotice(new, home: config.home) { plan.lines.append(notice) }
+        if severalNames { plan.lines.append(Components.severalNamesNotice) }
+        if !moved.isEmpty, policy != .requireChoice { plan.lines.append(Self.effort(plan.bytes)) }
+        plan.lines += Components.lossNotice(affected)
         return plan
     }
 

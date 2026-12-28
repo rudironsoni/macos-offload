@@ -195,10 +195,7 @@ public enum Components {
                 volumeName: "XcodeDeviceSupport", defaultSize: "200g", requiredOwner: "user", requiredMode: "0755"
             )]
         },
-        otherDeviceSupport("watchos", "watchOS", "Watch", "an Apple Watch"),
-        otherDeviceSupport("tvos", "tvOS", "TV", "an Apple TV"),
-        otherDeviceSupport("visionos", "visionOS", "Vision", "an Apple Vision Pro"),
-        otherDeviceSupport("macos", "macOS", "Mac", "another Mac"),
+    ] + otherDeviceSupport + [
         Component(
             id: "previews",
             title: "SwiftUI preview data",
@@ -264,6 +261,25 @@ public enum Components {
     public static let optionalForSetup = ["rustup", "jetbrains", "npm", "uv-python", "mise", "nvm", "android-sdk", "android-avd",
                                           "playwright", "huggingface", "ollama", "colima"]
 
+    /// Few people have these devices, and each image makes an eject slower. So no profile adds one
+    /// whose folder is missing or empty.
+    private static let otherDeviceSupport: [Component] = [
+        otherDeviceSupport("watchos", "watchOS", "Watch", "an Apple Watch"),
+        otherDeviceSupport("tvos", "tvOS", "TV", "an Apple TV"),
+        otherDeviceSupport("visionos", "visionOS", "Vision", "an Apple Vision Pro"),
+        otherDeviceSupport("macos", "macOS", "Mac", "another Mac")
+    ]
+
+    /// Whether setup and the profiles leave it out. By name it can always be installed.
+    static func isUnused(_ id: String, config: StorageConfig) -> Bool {
+        guard let component = otherDeviceSupport.first(where: { $0.id == id }) else { return false }
+        return component.mounts(config: config).allSatisfy { (try? StorageTransfer.entries($0.mountPoint))?.isEmpty != false }
+    }
+
+    static func unusedNote(_ id: String) -> String {
+        "Not offered, because its folder on this Mac is missing or empty. To use the SSD for it anyway: \(installCommand([id]))"
+    }
+
     /// Like `device-support`. Xcode keeps a folder for each platform that it can debug on a device.
     private static func otherDeviceSupport(_ id: String, _ platform: String, _ name: String, _ device: String) -> Component {
         Component(id: "device-support-" + id, title: platform + " device support files", tier: .standard,
@@ -275,26 +291,15 @@ public enum Components {
         }
     }
 
-    /// Parts that hold the disk of a virtual machine.
-    private static let virtualMachines = ["orbstack", "docker", "colima", "android-avd"]
     /// Stores that link or clone their files into projects, which only works on one disk.
     private static let sharedStores = ["uv", "bun", "pnpm"]
 
     /// What to know before the component goes to the SSD.
     public static func note(_ id: String) -> String? {
-        if virtualMachines.contains(id) {
-            return "One unplug while it runs can destroy its virtual disk and everything in it. Quit it before you unplug, and keep a backup on another disk."
-        }
+        if component(id)?.data == .yours { return unplugRisk }
         guard sharedStores.contains(id) else { return nil }
         return "Projects on this Mac get full copies of its files, because files cannot be shared between two disks. "
             + "That can use more space here. To leave it out, add --except \(id)."
-    }
-
-    static func unplugNotice(_ ids: [String]) -> String? {
-        let machines = ids.filter(virtualMachines.contains)
-        guard !machines.isEmpty else { return nil }
-        return "One unplug while it runs can destroy the virtual disk of \(machines.joined(separator: " or ")) and everything in it. "
-            + "Quit it before you unplug, and keep a backup on another disk."
     }
 
     /// For the stores that are in use. The others have no project to copy to.
@@ -445,7 +450,7 @@ public enum Components {
         return (target, notes)
     }
 
-    private static func link(at path: String, below home: String) -> (path: String, target: String)? {
+    static func link(at path: String, below home: String) -> (path: String, target: String)? {
         var current = path
         while PathMatching.isDescendant(current, of: home) {
             if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: current) { return (current, target) }

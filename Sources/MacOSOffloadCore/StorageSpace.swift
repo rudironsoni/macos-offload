@@ -46,6 +46,49 @@ public struct StorageSpace: Codable, Equatable, Sendable {
     public static func macFree(home: String) -> Int64? { try? SpaceReserve.volumeFreeBytes(at: home) }
 }
 
+/// What the images and the backups use on the SSD itself. Counting their files takes time, so only
+/// the detailed reports have it.
+public struct SSDUsage: Codable, Equatable, Sendable {
+    public struct Image: Codable, Equatable, Sendable {
+        public let id: String
+        public let title: String
+        public let path: String
+        public let bytes: Int64
+        /// Nil when the image is not mounted, because only a mounted one can tell.
+        public let emptyBytes: Int64?
+        /// False when there was no time to count everything.
+        public let isComplete: Bool
+    }
+
+    public struct Backups: Codable, Equatable, Sendable {
+        public let path: String
+        public let bytes: Int64
+        public let isComplete: Bool
+    }
+
+    public let images: [Image]
+    public let backups: Backups?
+
+    public var lines: [String] {
+        var lines: [String] = []
+        if !images.isEmpty { lines.append("Size of the images on the SSD:") }
+        for image in images {
+            let size = DiskUsage.Size(bytes: image.bytes, isComplete: image.isComplete).text
+            let empty = image.emptyBytes.map { ", \(DiskUsage.text($0)) of it empty" } ?? ""
+            lines.append("  \(image.title) (\(image.id)): \(size)\(empty)")
+        }
+        let empty = images.reduce(Int64(0)) { $0 + ($1.emptyBytes ?? 0) }
+        if empty >= 1_000_000_000 {
+            lines.append("  To give empty space back to the SSD: macos-offload mounts compact --detach")
+        }
+        if let backups {
+            let size = DiskUsage.Size(bytes: backups.bytes, isComplete: backups.isComplete).text
+            lines.append("Backups of your folders on the SSD: \(size) in \(backups.path). Delete them yourself when you no longer need them.")
+        }
+        return lines
+    }
+}
+
 enum VolumeUse {
     /// Without the check of the mount point, an unmounted folder would show the numbers of this Mac.
     @Sendable static func used(_ mountPoint: String) -> Int64? {
@@ -84,6 +127,31 @@ extension MountActions {
         }
         let total = items.reduce(Int64(0)) { $0 + $1.bytes }
         return StorageSpace(components: items, totalBytes: total, macFreeBytes: free, notCounted: folders)
+    }
+}
+
+extension MountActions {
+    /// Reads files only. An image that is not mounted stays that way.
+    func ssdUsage(config: StorageConfig, unavailable: [String], time: Duration = .seconds(10)) -> SSDUsage {
+        let saved = (try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)).flatMap { $0 }
+        let installed = saved.flatMap { try? Components.installedIDs(saved: $0) } ?? []
+        var images: [SSDUsage.Image] = []
+        let deadline = ContinuousClock.now + time
+        // An image that is not in use needs its space too.
+        for mount in ManagedMounts.catalogue(config: config) where (try? StorageTransfer.info(mount.imagePath)).flatMap({ $0 }) != nil {
+            let size = DiskUsage.measure(mount.imagePath, until: deadline)
+            guard size.bytes > 0 || !size.isComplete else { continue }
+            let inUse = installed.contains(mount.id) && !unavailable.contains(mount.id) && !mount.readOnlyRuntime
+            let used = inUse && size.isComplete ? volumeUse(mount.mountPoint) : nil
+            images.append(SSDUsage.Image(id: mount.id, title: Components.component(mount.id)?.title ?? mount.id, path: mount.imagePath,
+                                         bytes: size.bytes, emptyBytes: used.map { max(0, size.bytes - $0) }, isComplete: size.isComplete))
+        }
+        var backups: SSDUsage.Backups?
+        if (try? StorageTransfer.entries(config.mountUserBackupRoot))?.isEmpty == false {
+            let size = DiskUsage.measure(config.mountUserBackupRoot, until: ContinuousClock.now + time)
+            backups = SSDUsage.Backups(path: config.mountUserBackupRoot, bytes: size.bytes, isComplete: size.isComplete)
+        }
+        return SSDUsage(images: images, backups: backups)
     }
 }
 

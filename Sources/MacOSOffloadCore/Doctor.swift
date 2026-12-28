@@ -32,6 +32,7 @@ public struct DoctorCheck: Codable, Equatable, Sendable {
 public struct DoctorReport: Codable, Equatable, Sendable {
     public let checks: [DoctorCheck]
     public internal(set) var space: StorageSpace?
+    public internal(set) var usage: SSDUsage?
     /// Only read when simctl is checked.
     public internal(set) var runtimes: SimulatorRuntimeSpace?
 
@@ -141,12 +142,14 @@ public struct Doctor {
 
         var report = DoctorReport(checks: checks)
         report.space = actions.space(config: config, unavailable: unavailable)
+        report.usage = actions.ssdUsage(config: config, unavailable: unavailable)
         if validateSimctl, !onlyTools { report.runtimes = SimulatorRuntimeSpace.read(runner) }
         guard saved != nil, report.passed else { return report }
         // This run is the check that the macOS update asked for.
         try? DoctorRecord.write(given)
         var current = DoctorReport(checks: checks.filter { $0.label != MountActions.macOSUpdated })
         current.space = report.space
+        current.usage = report.usage
         current.runtimes = report.runtimes
         return current
     }

@@ -114,6 +114,7 @@ struct CLI {
             if line.hasPrefix("==> ") { log?.record([String(line.dropFirst(4))]) }
         })
         setup.reporter = reporter()
+        setup.onStart = { log?.start() }
         let config = StorageConfig(root: try setup.chooseRoot(home: home, explicit: root, interactive: terminal && !options.yes), home: home)
         try setup.run(config: config, options: options)
     }
@@ -137,6 +138,7 @@ struct CLI {
                 print(check.humanLine)
             }
             report.space?.lines.forEach { print($0) }
+            report.usage?.lines.forEach { print($0) }
             report.runtimes?.lines.forEach { print($0) }
 
             if report.passed {
@@ -164,6 +166,7 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments, explicitShimDir: explicitShimDir)
         try arguments.rejectUnknown()
 
+        log?.start()
         // A conflict must show before the copy, not after it.
         if installShims { _ = try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: true) }
         let first = MountActions().installPlan(config: config, request: request, policy: policy)
@@ -191,6 +194,7 @@ struct CLI {
         let verbose = arguments.popFlag("--verbose")
         try arguments.rejectUnknown()
 
+        log?.start()
         let actions = try StorageActions().initialize(config: config, createImages: createImages, dryRun: dryRun)
         printActions(actions, verbose: verbose)
     }
@@ -202,6 +206,7 @@ struct CLI {
         let verbose = arguments.popFlag("--verbose")
         try arguments.rejectUnknown()
 
+        log?.start()
         let actions = try StorageActions().mount(kind, config: config, dryRun: dryRun)
         printActions(actions, verbose: verbose)
     }
@@ -213,6 +218,7 @@ struct CLI {
         let verbose = arguments.popFlag("--verbose")
         try arguments.rejectUnknown()
 
+        log?.start()
         let actions = try StorageActions().unmount(kind, config: config, dryRun: dryRun)
         printActions(actions, verbose: verbose)
     }
@@ -226,6 +232,7 @@ struct CLI {
         try arguments.rejectUnknown()
 
         let shims = StorageActions()
+        log?.start()
         let actions = try shims.installShims(config: config, toolPath: toolPath, dryRun: dryRun) + shims.shimNotice(config: config, toolPath: toolPath)
         printActions(actions, verbose: verbose)
     }
@@ -239,6 +246,7 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
+        log?.start()
         let actions = try MountActions().install(
             config: config,
             toolPath: toolPath,
@@ -258,6 +266,7 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
+        log?.start()
         // Asked first, because the uninstall deletes the saved list.
         let left = scope == .system ? [] : MountActions().leftAfterUninstall(config: config)
         let actions = try MountActions().uninstall(
@@ -321,6 +330,7 @@ struct CLI {
             let detach = arguments.popFlag("--detach")
             let config = try makeConfig(arguments: &arguments)
             try arguments.rejectUnknown()
+            log?.start()
             show(try MountActions().compact(config: config, only: only, dryRun: dryRun, detach: detach))
         case "flush":
             try mountsFlush(arguments: &arguments)
@@ -350,6 +360,7 @@ struct CLI {
         let request = try ComponentRequest.parse(profile: nil, only: only, except: nil)
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
+        log?.start()
         let actions = MountActions()
         let plan: [String]
         switch name {
@@ -377,6 +388,7 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
+        log?.start()
         let first = MountActions().installPlan(config: config, request: request, policy: policy)
         let actions = try transfer(first, home: config.home, dryRun: dryRun) {
             try $0.install(
@@ -397,6 +409,7 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
+        log?.start()
         let first = MountActions().installPlan(config: config, request: request, policy: policy)
         let actions = try transfer(first, home: config.home, dryRun: dryRun) {
             try $0.repair(
@@ -423,10 +436,12 @@ struct CLI {
             guard !unload, !onReboot, scopeValue == nil || scope == .user else {
                 throw CommandError("--only and --except remove single components; they do not go with --unload, --on-reboot or a system scope", exitCode: 64)
             }
+            log?.start()
             printActions(try MountActions().uninstall(components: request, config: config, dryRun: dryRun), verbose: verbose)
             return
         }
 
+        log?.start()
         // Asked first, because the uninstall deletes the saved list.
         let left = scope == .system ? [] : MountActions().leftAfterUninstall(config: config)
         let actions = try MountActions().uninstall(
@@ -520,6 +535,7 @@ struct CLI {
         }
 
         let reserve = SpaceReserve()
+        if release || restore { log?.start() }
         if release {
             show(try reserve.release(config: config, dryRun: dryRun))
         } else if restore {
@@ -546,7 +562,7 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
-        let report = MountActions().status(config: config, scope: scope)
+        let report = MountActions().status(config: config, scope: scope, detailed: verbose)
         if json {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -558,6 +574,7 @@ struct CLI {
                 print()
                 print("Checks:")
                 report.checks.forEach { print("  \($0.humanLine)") }
+                report.usage?.lines.forEach { print($0) }
             }
             if report.passed {
                 print("OK macos-offload mounts status passed")
@@ -616,6 +633,7 @@ struct CLI {
             bootTimeoutSeconds: bootTimeout
         )
 
+        log?.start()
         try MountVerification().run(options: options) { event in
             print(event)
         }
@@ -631,13 +649,14 @@ struct CLI {
             guard yes || dryRun || isatty(STDIN_FILENO) == 1 else {
                 throw CommandError("tools clean asks before it deletes. Run it in a terminal, or add --yes, or preview with --dry-run.", exitCode: 64)
             }
+            if yes { log?.start() }
             show(try MountActions().cleanToolCaches(config: config, dryRun: dryRun, confirm: yes ? nil : { lines in
                 lines.forEach { print($0) }
-                print("Delete them? The tools download or build them again. [y/N] ", terminator: "")
+                print("Delete them? [y/N] ", terminator: "")
                 fflush(stdout)
                 let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
                 let accepted = ["y", "yes"].contains(answer)
-                if !accepted { log?.cancel() }
+                if accepted { log?.start() } else { log?.cancel() }
                 return accepted
             }))
             return
@@ -671,6 +690,7 @@ struct CLI {
         let dryRun = arguments.popFlag("--dry-run")
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
+        log?.start()
         show([try storage.transferTool(id, action: action, path: path, config: config, dryRun: dryRun)])
     }
 
@@ -697,6 +717,7 @@ struct CLI {
             let dry = arguments.popFlag("--dry-run")
             let config = try makeConfig(arguments: &arguments)
             try arguments.rejectUnknown()
+            log?.start()
             if subcommand == "runtime-import" {
                 printActions(try tool.importRuntime(value, config: config, dryRun: dry), verbose: false)
             } else if subcommand == "adopt" {
@@ -713,6 +734,7 @@ struct CLI {
             let dry = arguments.popFlag("--dry-run")
             let config = try makeConfig(arguments: &arguments)
             try arguments.rejectUnknown()
+            log?.start()
             printActions(try XcodesCompatibilityActions().removeSettings(config: config, dryRun: dry), verbose: false)
         case "install-profile":
             try xcodesInstallProfile(arguments: &arguments)
@@ -738,6 +760,7 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
+        log?.start()
         let actions = try XcodesCompatibilityActions().installProfile(
             config: config,
             toolPath: toolPath,
@@ -802,6 +825,7 @@ struct CLI {
                 place = config
             }
 
+            log?.start()
             let actions = try XcodesCompatibilityActions().installEnvironment(
                 directory: resolvedDirectory,
                 config: place,
@@ -823,6 +847,7 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
+        log?.start()
         let actions = try StorageActions().installLaunchd(
             config: config,
             toolPath: toolPath,
@@ -853,6 +878,7 @@ struct CLI {
             let timeout = Int(arguments.popOption("--boot-timeout") ?? "1800") ?? 1800
             try arguments.rejectUnknown()
 
+            log?.start()
             let actions = try simulator().recreate(
                 name: name,
                 deviceType: deviceType,
@@ -871,6 +897,7 @@ struct CLI {
             let screenshot = arguments.popOption("--screenshot")
             try arguments.rejectUnknown()
 
+            log?.start()
             let actions = try simulator().reset(
                 name: name,
                 deviceType: deviceType,
