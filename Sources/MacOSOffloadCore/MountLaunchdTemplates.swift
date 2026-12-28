@@ -82,7 +82,7 @@ public struct MountLaunchdTemplates {
             \(runAtLoad ? "<true/>" : "<false/>")
         \(keepAliveValue)
             <key>ProcessType</key>
-            <string>Background</string>
+            <string>Standard</string>
             <key>StandardOutPath</key>
             <string>\(stdout.xmlEscaped)</string>
             <key>StandardErrorPath</key>

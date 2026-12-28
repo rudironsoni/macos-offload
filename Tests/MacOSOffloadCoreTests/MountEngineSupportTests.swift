@@ -200,7 +200,9 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
 
 @Test func flushIntervalComesFromTheEnvironmentWithASafeDefault() {
     #expect(MountAgent.flushInterval(from: [:]) == MountAgent.defaultFlushInterval)
-    #expect(MountAgent.defaultFlushInterval == 5)
+    // What a pull can lose depends on both.
+    #expect(MountAgent.defaultFlushInterval == 1)
+    #expect(MountAgent.flushLeeway == .milliseconds(100))
     #expect(MountAgent.flushInterval(from: ["MACOS_OFFLOAD_FLUSH_SECONDS": "0"]) == 0)
     #expect(MountAgent.flushInterval(from: ["MACOS_OFFLOAD_FLUSH_SECONDS": "12"]) == 12)
     #expect(MountAgent.flushInterval(from: ["MACOS_OFFLOAD_FLUSH_SECONDS": "-3"]) == MountAgent.defaultFlushInterval)

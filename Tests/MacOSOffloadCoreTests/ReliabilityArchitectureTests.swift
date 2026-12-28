@@ -42,6 +42,8 @@ import Testing
     #expect(plist.contains("<key>KeepAlive</key>"))
     #expect(!plist.contains("<key>StartInterval</key>"))
     #expect(!plist.contains("<string>system</string>"))
+    // macOS slows down the timers and the disk work of a "Background" agent, and the flush needs both.
+    #expect(plist.contains("<key>ProcessType</key>\n    <string>Standard</string>"))
 }
 
 @Test func xcodesProfileUsesDirectExternalDirectory() throws {

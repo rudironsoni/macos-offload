@@ -4,9 +4,10 @@ import OSLog
 import IOKit.pwr_mgt
 
 public struct MountAgent {
-    /// Seconds between flushes of the mounted images. Lab result: without a flush, writes from
-    /// the last 15 seconds and more are lost when the disk is pulled; one flush saves them.
-    public static let defaultFlushInterval: TimeInterval = 5
+    /// Seconds from the end of one flush of the mounted images to the next. What was written since
+    /// the last flush is lost when the disk is pulled. An idle flush costs less than 1 ms.
+    public static let defaultFlushInterval: TimeInterval = 1
+    static let flushLeeway = DispatchTimeInterval.milliseconds(100)
 
     private let actions: MountActions
     private let flusher: MountFlusher
@@ -92,11 +93,11 @@ extension MountAgent {
         let timer = DispatchSource.makeTimerSource(
             queue: DispatchQueue(label: "io.github.rudironsoni.macos-offload.mount-flush", qos: .utility)
         )
-        timer.schedule(deadline: .now() + flushInterval, leeway: .seconds(1))
+        timer.schedule(deadline: .now() + flushInterval, leeway: Self.flushLeeway)
         timer.setEventHandler { [flusher, actions, flushInterval, weak timer] in
             // Count from the end. After a slow flush the next one would start at once, and a
             // repair or eject would never get the lock.
-            defer { timer?.schedule(deadline: .now() + flushInterval, leeway: .seconds(1)) }
+            defer { timer?.schedule(deadline: .now() + flushInterval, leeway: Self.flushLeeway) }
             guard let window = context.awakeWindow() else { return }
             let failure: String?
             do {
@@ -113,7 +114,7 @@ extension MountAgent {
             } catch {
                 failure = (error as? CommandError)?.message ?? error.localizedDescription
             }
-            // Log a failure once, and its recovery once: not every five seconds.
+            // Log a failure once, and its recovery once: not at every flush.
             if state.changed(to: failure) {
                 if let failure {
                     logger.error("flush failed: \(failure, privacy: .public)")
