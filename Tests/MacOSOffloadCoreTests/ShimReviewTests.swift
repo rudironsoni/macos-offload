@@ -530,7 +530,7 @@ private func reviewTemporaryDirectory() throws -> String {
     #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty)
 }
 
-private let standardTools = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle"]
+private let standardTools = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle","cocoapods"]
 private let riskyTools = ["npm","orbstack","docker"]
 
 @Test func phaseEightCatalogueSelectsToolsWithoutMountingHomeFolders() throws {
@@ -826,7 +826,7 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
     let (tool, c, env, install) = try launcherLab(programs: ["go", "uv"])
     let folder = c.shimDirectory
     #expect(try FileManager.default.contentsOfDirectory(atPath: folder).sorted() == ["go", "uv"])
-    #expect(install.stdout.contains("brew, cargo, uvx, pip, pip3, swift, bun, bunx, gradle, not found on PATH"))
+    #expect(install.stdout.contains("brew, cargo, uvx, pip, pip3, swift, bun, bunx, gradle, pod, not found on PATH"))
     // A uv installed in this very folder stays, even when uv is asked for by name.
     try FileManager.default.removeItem(atPath: folder + "/uv")
     try "mine".write(toFile: folder + "/uv", atomically: true, encoding: .utf8)

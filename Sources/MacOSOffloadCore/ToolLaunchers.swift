@@ -13,7 +13,7 @@ struct ToolLaunchers {
         Self.commands.filter { ids.contains($0.0) }
     }
     static let commands = [("homebrew","brew"),("cargo","cargo"),("uv","uv"),("uv","uvx"),("go","go"),("pip","pip"),("pip","pip3"),
-                           ("swiftpm","swift"),("bun","bun"),("bun","bunx"),("gradle","gradle"),("npm","npm"),("npm","npx"),
+                           ("swiftpm","swift"),("bun","bun"),("bun","bunx"),("gradle","gradle"),("cocoapods","pod"),("npm","npm"),("npm","npx"),
                            ("rustup","rustup"),("pnpm","pnpm"),("colima","colima")]
     /// `tools run` and `tools env` work without these, or their folder is a mount.
     private static func isExtra(_ id: String) -> Bool { !["homebrew", "npm"].contains(id) }
