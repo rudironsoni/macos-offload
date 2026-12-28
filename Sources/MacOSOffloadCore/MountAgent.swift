@@ -69,7 +69,7 @@ public struct MountAgent {
         defer { timer.cancel() }
 
         DARegisterDiskAppearedCallback(session, nil, mountAgentDiskEvent, opaque)
-        DARegisterDiskDisappearedCallback(session, nil, mountAgentDiskEvent, opaque)
+        DARegisterDiskDisappearedCallback(session, nil, mountAgentDiskGone, opaque)
         DARegisterDiskDescriptionChangedCallback(session, nil, nil, mountAgentDescriptionChanged, opaque)
         DASessionScheduleWithRunLoop(
             session,
@@ -212,22 +212,36 @@ private final class SleepTicket: @unchecked Sendable {
 }
 
 final class MountAgentContext: @unchecked Sendable {
-    // Power and Disk Arbitration events arrive on the main run loop. The lock
-    // invalidates old work immediately, even while the serial queue is busy.
+    // Power and Disk Arbitration events arrive on the main run loop, requests to unmount on the
+    // approval queue. The lock invalidates old work immediately, even while the serial queue is busy.
     fileprivate var connection: io_connect_t = 0
-    private let lifecycle: AgentLifecycle
+    let config: StorageConfig
+    let actions: MountActions
+    let flusher: MountFlusher
+    let limits: EjectLimits
+    let hooks: EjectHooks
+    let lifecycle: AgentLifecycle
     private let diskIsPresent: () -> Bool
-    private let queue = DispatchQueue(label: "io.github.rudironsoni.macos-offload.mount-agent")
+    let queue = DispatchQueue(label: "io.github.rudironsoni.macos-offload.mount-agent")
     private let logger = Logger(
         subsystem: "io.github.rudironsoni.macos-offload",
         category: "mount-agent"
     )
-    private let eventLock = NSLock()
+    let eventLock = NSLock()
+    // All of these belong to the event lock.
+    var state = AgentState()
+    var generation = 0
+    var heldLock: LifecycleLock?
+    var ejectAnswer: EjectAnswer?
+    var ejectJob: EjectJob?
+    var ejectProblem: EjectProblem?
     private var eventQueued = false
-    private var retryWorkItem: DispatchWorkItem?
-    private var generation = 0
-    private var suspended = false
+    /// Each power event replaces the one before it. An eject in between does not.
+    private var powerEpoch = 0
+    private var needsWake = false
     private var ticket: SleepTicket?
+    // These belong to the serial queue.
+    var retryWorkItem: DispatchWorkItem?
     private let sleepLimit: TimeInterval
     private let settleDelay: TimeInterval
     private var retryIndex = 0
@@ -238,7 +252,12 @@ final class MountAgentContext: @unchecked Sendable {
 
     init(actions: MountActions, config: StorageConfig, effectiveRoot: EffectiveRootCache, flusher: MountFlusher,
          sleepLimit: TimeInterval = 10, settleDelay: TimeInterval = 0.5,
-         retryDelays: [TimeInterval] = [1, 2, 4, 8, 15, 30]) {
+         retryDelays: [TimeInterval] = [1, 2, 4, 8, 15, 30], limits: EjectLimits = EjectLimits(), hooks: EjectHooks = EjectHooks()) {
+        self.config = config
+        self.actions = actions
+        self.flusher = flusher
+        self.limits = limits
+        self.hooks = hooks
         lifecycle = AgentLifecycle(config: config, actions: actions, flusher: flusher)
         diskIsPresent = { FileManager.default.fileExists(atPath: actions.effectiveConfig(config).root) }
         self.sleepLimit = sleepLimit
@@ -247,30 +266,38 @@ final class MountAgentContext: @unchecked Sendable {
         self.effectiveRoot = effectiveRoot
     }
 
+    /// Nil during sleep, an eject and the end of the agent.
     func awakeWindow() -> PowerWindow? {
         eventLock.withLock {
-            guard !suspended else { return nil }
+            guard state.mayMount else { return nil }
             let epoch = generation
             return PowerWindow(deadline: nil) { [weak self] in
                 guard let self else { return false }
-                return self.eventLock.withLock { self.generation == epoch && !self.suspended }
+                return self.eventLock.withLock { self.generation == epoch && self.state.mayMount }
             }
         }
     }
 
-    func trigger() {
+    func trigger() { send(.diskChanged) }
+
+    func mountSoon() {
         guard let window = awakeWindow(), eventLock.withLock({
             if eventQueued { return false }
             eventQueued = true
             return true
         }) else { return }
         queue.async { [self] in
-            eventLock.withLock { eventQueued = false }
-            guard window.valid() else { return }
+            let waking = eventLock.withLock {
+                eventQueued = false
+                return needsWake
+            }
+            // An event of the meantime can have brought a newer window.
+            guard window.valid() || awakeWindow() != nil else { return }
+            eventLock.withLock { needsWake = false }
             retryWorkItem?.cancel()
             retryWorkItem = nil
             retryIndex = 0
-            reconcile(window)
+            reconcile(window.valid() ? window : awakeWindow() ?? window, waking: waking)
         }
     }
 
@@ -301,10 +328,13 @@ final class MountAgentContext: @unchecked Sendable {
             }
             let old = ticket
             ticket = request
-            suspended = true
-            generation += 1
+            powerEpoch += 1
+            needsWake = true
+            let actions = next(.willSleep)
             eventLock.unlock()
             old?.finish()
+            // The images are closed, and nothing may touch the SSD now.
+            if actions.contains(.allowSleep) { return request.finish() }
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + sleepLimit) {
                 request.finish()
             }
@@ -313,7 +343,7 @@ final class MountAgentContext: @unchecked Sendable {
                 retryWorkItem?.cancel()
                 retryWorkItem = nil
                 effectiveRoot.invalidate()
-                guard request.pending else { return }
+                guard request.pending, eventLock.withLock({ state.eject == .none }) else { return }
                 do { try lifecycle.sleep(deadline: deadline) { request.pending } }
                 catch { logger.error("sleep preparation failed: \(String(describing: error), privacy: .public)") }
             }
@@ -321,21 +351,13 @@ final class MountAgentContext: @unchecked Sendable {
             eventLock.lock()
             let old = ticket
             ticket = nil
-            suspended = true
-            generation += 1
-            let epoch = generation
+            powerEpoch += 1
+            let epoch = powerEpoch
             eventLock.unlock()
             old?.finish()
             queue.asyncAfter(deadline: .now() + settleDelay) { [self] in
-                guard eventLock.withLock({
-                    guard generation == epoch else { return false }
-                    suspended = false
-                    return true
-                }), let window = awakeWindow() else { return }
-                retryWorkItem?.cancel()
-                retryWorkItem = nil
-                retryIndex = 0
-                reconcile(window, waking: true)
+                guard eventLock.withLock({ powerEpoch == epoch }) else { return }
+                send(.hasPoweredOn)
             }
         default:
             break
@@ -385,7 +407,12 @@ private func mountAgentDiskEvent(_ disk: DADisk, _ context: UnsafeMutableRawPoin
     guard let context else {
         return
     }
-    Unmanaged<MountAgentContext>.fromOpaque(context).takeUnretainedValue().trigger()
+    Unmanaged<MountAgentContext>.fromOpaque(context).takeUnretainedValue().diskEvent(disk)
+}
+
+private func mountAgentDiskGone(_ disk: DADisk, _ context: UnsafeMutableRawPointer?) {
+    guard let context, let name = DADiskGetBSDName(disk) else { return }
+    Unmanaged<MountAgentContext>.fromOpaque(context).takeUnretainedValue().send(.pathLost(device: String(cString: name)))
 }
 
 private func mountAgentDescriptionChanged(
@@ -396,7 +423,16 @@ private func mountAgentDescriptionChanged(
     guard let context else {
         return
     }
-    Unmanaged<MountAgentContext>.fromOpaque(context).takeUnretainedValue().trigger()
+    Unmanaged<MountAgentContext>.fromOpaque(context).takeUnretainedValue().diskEvent(disk)
+}
+
+private extension MountAgentContext {
+    /// A volume without a path is no longer mounted.
+    func diskEvent(_ disk: DADisk) {
+        let description = DADiskCopyDescription(disk) as? [CFString: Any]
+        guard description?[kDADiskDescriptionVolumePathKey] == nil, let name = DADiskGetBSDName(disk) else { return trigger() }
+        send(.pathLost(device: String(cString: name)))
+    }
 }
 
 private func mountAgentPowerEvent(

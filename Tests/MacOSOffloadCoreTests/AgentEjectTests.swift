@@ -1,0 +1,328 @@
+import Foundation
+import Testing
+@testable import MacOSOffloadCore
+
+/// An SSD, the agent, and somebody who wants to eject. `disk987s1` is the SSD.
+private final class Desk: @unchecked Sendable {
+    let seen = LockedBox(Seen())
+    let world: ComponentWorld
+    let syncer = SlowSyncer()
+    let present = LockedBox(true)
+    let ejects = LockedBox<[String]>([])
+    let refusal = LockedBox<String?>(nil)
+    let exits = LockedBox<[Int32]>([])
+    private(set) var context: MountAgentContext!
+
+    init(_ components: [String] = ["archives", "previews"], limits: EjectLimits = Desk.limits) throws {
+        world = try ejectWorld(seen, components: components)
+        var hooks = EjectHooks()
+        let (present, ejects, refusal, exits, root) = (present, ejects, refusal, exits, world.config.root)
+        hooks.volume = { _ in present.value ? ("disk987s1", root) : ("disk3s5", "/System/Volumes/Data") }
+        hooks.eject = { device in
+            ejects.update { $0.append(device) }
+            if refusal.value == nil { present.update { $0 = false } }
+            return refusal.value
+        }
+        hooks.exit = { code in exits.update { $0.append(code) } }
+        let flusher = MountFlusher(state: world.state, syncer: syncer, inProgress: FlushesInProgress())
+        context = MountAgentContext(actions: world.actions, config: world.config, effectiveRoot: EffectiveRootCache(), flusher: flusher,
+                                    settleDelay: 0.05, limits: limits, hooks: hooks)
+        attachments = LockedBox(0)
+        let attachments = attachments
+        world.onAttach = { attachments.update { $0 += 1 } }
+    }
+
+    static let limits = EjectLimits(answer: 3, lock: 0.5, look: 5, finish: 20, hold: 30, stop: 10)
+
+    /// Images that were attached since the start.
+    let attachments: LockedBox<Int>
+    var alerts: [String] { world.runner.commands.filter { $0.hasPrefix("/usr/bin/osascript ") } }
+
+    /// As macOS asks: on the approval queue.
+    func ask(_ device: String = "/dev/disk987s1") -> (text: String?, seconds: TimeInterval) {
+        let start = Date()
+        let text = DiskApproval.queue.sync { context.mayUnmount(device: device) }
+        return (text, Date().timeIntervalSince(start))
+    }
+}
+
+private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    let isBlocked = LockedBox(false)
+
+    var paths: [String] { lock.withLock { recorded } }
+    func forget() { lock.withLock { recorded = [] } }
+
+    func sync(mountPoint: String) throws {
+        while isBlocked.value { usleep(10_000) }
+        lock.withLock { recorded.append(mountPoint) }
+    }
+}
+
+// `ask` uses the approval queue, which is one for the process.
+@Suite(.serialized) struct AgentEjectTests {
+    @Test func aPlainEjectClosesTheImagesAndThenAgrees() throws {
+        let desk = try Desk()
+        #expect(desk.ask().text == nil)
+        #expect(desk.world.attached.isEmpty)
+        #expect(desk.world.snapshot()?.state == .waitingForVolume)
+        #expect(desk.syncer.paths.contains(desk.world.config.root))
+        // Its images leave one by one, and each is an event.
+        desk.context.trigger()
+        #expect((try? MountLifecycleFiles.withLock(config: desk.world.config, fileManager: .default, timeoutSeconds: 0) {}) == nil)
+        desk.present.update { $0 = false }
+        desk.context.send(.pathLost(device: "disk987s1"))
+        try MountLifecycleFiles.withLock(config: desk.world.config, fileManager: .default, timeoutSeconds: 10) {}
+        #expect(desk.ejects.value.isEmpty, "the agent ejects nothing that macOS ejects")
+    }
+
+    @Test func outOfTimeGoesOnClosingAndEjectsItselfOnce() throws {
+        var limits = Desk.limits
+        limits.answer = 1
+        let desk = try Desk(limits: limits)
+        desk.syncer.isBlocked.update { $0 = true }
+        let answer = desk.ask()
+        #expect(answer.text == EjectText.saving)
+        #expect(answer.seconds < 2.5)
+        #expect(desk.ejects.value.isEmpty)
+        desk.syncer.isBlocked.update { $0 = false }
+        waitFor("our own eject") { !desk.alerts.isEmpty }
+        desk.context.send(.pathLost(device: "disk987s1"))
+        #expect(desk.world.attached.isEmpty)
+        #expect(desk.attachments.value == 0)
+        #expect(desk.ejects.value == ["disk987s1"])
+        #expect(desk.alerts.count == 1)
+        #expect(desk.alerts.first?.contains("You can unplug \((desk.world.config.root as NSString).lastPathComponent) now.") == true)
+    }
+
+    @Test func aSecondRequestWaitsForTheSameWork() throws {
+        var limits = Desk.limits
+        limits.answer = 1
+        let desk = try Desk(limits: limits)
+        desk.syncer.isBlocked.update { $0 = true }
+        #expect(desk.ask().text == EjectText.saving)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { desk.syncer.isBlocked.update { $0 = false } }
+        #expect(desk.ask().text == nil)
+        #expect(desk.world.attached.isEmpty)
+        #expect(desk.ejects.value.isEmpty, "macOS does it now")
+    }
+
+    @Test func aProgramInTheWayIsNamedAndNothingIsClosed() throws {
+        let desk = try Desk()
+        let root = desk.world.config.root
+        desk.seen.update {
+            $0.processes = [(60, "/Applications/Editor.app/Contents/MacOS/Editor")]
+            $0.files = [(60, ["7 0x1 \(root)/notes"])]
+        }
+        let text = desk.ask().text
+        #expect(text?.contains("quit it: Editor (PID 60)") == true)
+        #expect(text?.contains("Nothing was closed") == true)
+        #expect(desk.world.attached == ["archives", "previews"])
+        waitFor("a notification") { !desk.alerts.isEmpty }
+        #expect(desk.alerts.count == 1 && desk.alerts.first?.contains("Editor (PID 60)") == true)
+        #expect(desk.ejects.value.isEmpty)
+        #expect(!desk.world.changes.contains { $0.contains("kill") })
+    }
+
+    @Test func aBusyImageBringsTheOthersBack() throws {
+        var limits = Desk.limits
+        limits.finish = 1
+        limits.answer = 10
+        let desk = try Desk(["archives", "previews", "derived-data"], limits: limits)
+        let before = desk.world.attached
+        desk.world.failEject = ["archives"]
+        #expect(desk.ask().text?.contains("A system process keeps it in use") == true)
+        waitFor("everything mounted") { desk.world.attached == before }
+        #expect(desk.attachments.value == 2)
+        waitFor("a notification") { desk.alerts.count == 1 }
+        #expect(desk.ejects.value.isEmpty)
+    }
+
+    @Test func noAnswerIsGivenWhileAFlushRuns() throws {
+        var limits = Desk.limits
+        limits.answer = 0.5
+        let desk = try Desk(limits: limits)
+        desk.syncer.isBlocked.update { $0 = true }
+        for _ in 0..<3 { #expect(desk.ask().text != nil) }
+        desk.syncer.isBlocked.update { $0 = false }
+        waitFor("closed") { !desk.ejects.value.isEmpty }
+    }
+
+    @Test func sleepLeavesADiskAloneThatIsBeingEjected() throws {
+        let desk = try Desk()
+        #expect(desk.ask().text == nil)
+        desk.syncer.forget()
+        let allowed = LockedBox(0)
+        desk.context.powerEvent(0xe0000280, token: 1) { allowed.update { $0 += 1 } }
+        #expect(allowed.value == 1, "sleep waits for nothing")
+        Thread.sleep(forTimeInterval: 0.3)
+        #expect(desk.syncer.paths.isEmpty)
+        // The hold ends in sleep, and nothing is mounted before the Mac is awake again.
+        desk.context.send(.holdEnded(1))
+        Thread.sleep(forTimeInterval: 0.3)
+        #expect(desk.attachments.value == 0)
+        desk.context.powerEvent(0xe0000300) {}
+        waitFor("mounted after wake") { desk.world.attached == ["archives", "previews"] }
+    }
+
+    @Test func anEjectOfTheCommandNeverWaitsForTheWorker() throws {
+        let desk = try Desk()
+        desk.world.detachAll()
+        // `macos-offload eject` holds the lock, and the images that left started a reconcile.
+        let command = try OtherHolder(desk.world.config)
+        desk.context.trigger()
+        Thread.sleep(forTimeInterval: 0.3)
+        let answer = desk.ask()
+        #expect(answer.text == nil)
+        #expect(answer.seconds < 1)
+        command.release()
+        Thread.sleep(forTimeInterval: 0.5)
+        #expect(desk.attachments.value == 0, "macOS still ejects")
+    }
+
+    @Test func aShortCheckOfAnotherProcessRefusesNothing() throws {
+        let desk = try Desk()
+        let tool = try OtherHolder(desk.world.config, shared: true)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { tool.release() }
+        #expect(desk.ask().text == nil)
+        #expect(desk.world.attached.isEmpty)
+    }
+
+    @Test func aLongOperationRefusesAfterEverythingIsSaved() throws {
+        var limits = Desk.limits
+        limits.lock = 2
+        limits.answer = 7.5
+        let desk = try Desk(limits: limits)
+        let install = try OtherHolder(desk.world.config)
+        let answer = desk.ask()
+        #expect(answer.text == EjectText.working)
+        #expect((1.9...4).contains(answer.seconds))
+        let mounts = try ManagedMounts.installed(config: desk.world.config)
+        #expect(Set(desk.syncer.paths).isSuperset(of: mounts.map(\.mountPoint)))
+        #expect(desk.world.attached == mounts.map(\.id))
+        install.release()
+    }
+
+    @Test func aCopyOfTheDiskChangesNothing() throws {
+        let desk = try Desk()
+        #expect(desk.ask("/dev/disk555s1").text == nil)
+        #expect(desk.world.attached == ["archives", "previews"])
+        #expect(desk.syncer.paths.isEmpty)
+        #expect(desk.ask().text == nil)
+        #expect(desk.world.attached.isEmpty)
+        desk.context.send(.pathLost(device: "disk555s1"))
+        Thread.sleep(forTimeInterval: 0.4)
+        #expect(desk.attachments.value == 0, "the loss of the copy ended the hold")
+    }
+
+    @Test func anOldAgentIsNamedAndNothingIsClosed() throws {
+        let desk = try Desk()
+        let label = "io.github.rudironsoni.xcode-offload.mounts-user"
+        let home = desk.world.config.home
+        let plist: [String: Any] = ["Label": label, "ProgramArguments": ["/opt/xcode-offload", "mounts", "agent", "--home", home]]
+        let file = home + "/Library/LaunchAgents/\(label).plist"
+        try FileManager.default.createDirectory(atPath: home + "/Library/LaunchAgents", withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: URL(fileURLWithPath: file))
+        let answer = desk.ask()
+        #expect(answer.text?.contains("Run macos-offload mounts repair --load once") == true)
+        #expect(answer.seconds < 1)
+        #expect(desk.world.attached == ["archives", "previews"])
+        #expect(!desk.world.changes.contains { $0.contains("bootout") })
+    }
+
+    @Test func aDiskThatStaysIsMountedAndReportedOnceAtTheLimit() throws {
+        var limits = Desk.limits
+        limits.answer = 1.5
+        limits.hold = 2
+        let desk = try Desk(limits: limits)
+        #expect(desk.ask().text == nil)
+        for _ in 0..<5 { desk.context.trigger(); usleep(200_000) }
+        #expect(desk.attachments.value == 0)
+        waitFor("mounted again") { desk.world.attached == ["archives", "previews"] }
+        waitFor("a notification") { !desk.alerts.isEmpty }
+        Thread.sleep(forTimeInterval: 2.5)
+        #expect(desk.attachments.value == 2)
+        #expect(desk.alerts.count == 1)
+        #expect(desk.alerts.first?.contains("macOS did not eject") == true)
+        #expect(EjectLimits().hold == 15)
+    }
+
+    /// The path is gone, and the event of it did not come.
+    @Test func aDiskThatLeftIsNotReportedAtTheLimit() throws {
+        var limits = Desk.limits
+        limits.answer = 0.5
+        limits.hold = 0.8
+        let desk = try Desk(limits: limits)
+        #expect(desk.ask().text == nil)
+        desk.present.update { $0 = false }
+        waitFor("the lock is free") {
+            (try? MountLifecycleFiles.withLock(config: desk.world.config, fileManager: .default, timeoutSeconds: 0) {}) != nil
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+        #expect(!desk.alerts.contains { $0.contains("did not eject") })
+    }
+
+    @Test func aRefusalOfOurOwnEjectIsReportedAndEverythingComesBack() throws {
+        var limits = Desk.limits
+        limits.answer = 0.5
+        let desk = try Desk(limits: limits)
+        desk.refusal.update { $0 = "Editor has it open" }
+        desk.syncer.isBlocked.update { $0 = true }
+        #expect(desk.ask().text == EjectText.saving)
+        desk.syncer.isBlocked.update { $0 = false }
+        waitFor("mounted again") { desk.world.attached == ["archives", "previews"] }
+        waitFor("a notification") { !desk.alerts.isEmpty }
+        #expect(desk.ejects.value.count == 1)
+        #expect(desk.alerts.count == 1)
+        #expect(desk.alerts.first?.contains("Editor has it open") == true)
+    }
+
+    // MARK: - the end of the agent
+
+    @Test func theEndOfTheAgentSavesAndDetachesNothing() throws {
+        let desk = try Desk()
+        let install = try OtherHolder(desk.world.config)
+        desk.context.stop()
+        waitFor("the exit") { !desk.exits.value.isEmpty }
+        let mounts = try ManagedMounts.installed(config: desk.world.config).map(\.mountPoint)
+        #expect(Set(desk.syncer.paths) == Set(mounts + [desk.world.config.root]))
+        #expect(desk.exits.value == [0])
+        #expect(desk.world.attached == ["archives", "previews"])
+        desk.context.trigger()
+        #expect(desk.context.awakeWindow() == nil)
+        install.release()
+    }
+
+    @Test func theEndOfTheAgentTouchesNoDiskThatIsBeingEjected() throws {
+        let desk = try Desk()
+        #expect(desk.ask().text == nil)
+        desk.syncer.forget()
+        desk.context.stop()
+        waitFor("the exit") { !desk.exits.value.isEmpty }
+        #expect(desk.syncer.paths.isEmpty)
+    }
+
+    @Test func aReleaseThatRunsEndsBeforeTheAgentDoes() throws {
+        let desk = try Desk()
+        desk.syncer.isBlocked.update { $0 = true }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
+            desk.context.stop()
+            #expect(desk.exits.value.isEmpty)
+            desk.syncer.isBlocked.update { $0 = false }
+        }
+        #expect(desk.ask().text == nil)
+        waitFor("the exit") { desk.exits.value == [0] }
+        #expect(desk.world.attached.isEmpty)
+    }
+
+    @Test func theEndOfTheAgentHasALimit() throws {
+        var limits = Desk.limits
+        limits.stop = 0.5
+        let desk = try Desk(limits: limits)
+        desk.syncer.isBlocked.update { $0 = true }
+        desk.context.stop()
+        waitFor("the exit", 5) { desk.exits.value == [0] }
+        desk.syncer.isBlocked.update { $0 = false }
+    }
+}

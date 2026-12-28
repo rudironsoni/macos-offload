@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import MacOSOffloadCore
 
-private struct Seen: Sendable {
+struct Seen: Sendable {
     /// pid, uid, path as `ps` prints it.
     var processes: [(Int, String)] = [(111, "/bin/test")]
     /// pid, then "fd flags path" of its files on the disk.
@@ -19,7 +19,7 @@ private struct Seen: Sendable {
 }
 
 /// A world whose SSD passes the checks of an eject, with the processes and open files of `seen`.
-private func ejectWorld(_ seen: LockedBox<Seen>, components: [String] = ["archives"]) throws -> ComponentWorld {
+func ejectWorld(_ seen: LockedBox<Seen>, components: [String] = ["archives"]) throws -> ComponentWorld {
     let root = LockedBox("")
     let world = try ComponentWorld { exe, args in
         if args.starts(with: ["info", "-plist"]) {
@@ -76,7 +76,7 @@ private func ejectWorld(_ seen: LockedBox<Seen>, components: [String] = ["archiv
     return world
 }
 
-private extension ComponentWorld {
+extension ComponentWorld {
     /// Commands that stop or detach something.
     var changes: [String] { runner.commands.filter { $0.contains("shutdown") || $0.contains("/bin/kill") || $0.contains("diskutil eject") } }
     func eject(dryRun: Bool = false) throws -> [String] { try actions.eject(config: config, dryRun: dryRun) }

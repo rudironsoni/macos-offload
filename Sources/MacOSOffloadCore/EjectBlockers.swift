@@ -24,14 +24,14 @@ struct DiskList: Decodable {
 
     let AllDisksAndPartitions: [Disk]
 
-    static func whole(_ device: String) -> String {
-        let name = device.hasPrefix("/dev/") ? String(device.dropFirst(5)) : device
-        return "disk" + name.dropFirst(4).prefix(while: \.isNumber)
-    }
+    /// "disk7s1" for "/dev/disk7s1".
+    static func name(_ device: String) -> String { device.hasPrefix("/dev/") ? String(device.dropFirst(5)) : device }
 
-    /// Without a leading "/dev/": the physical disks below this volume, and everything on them.
+    static func whole(_ device: String) -> String { "disk" + name(device).dropFirst(4).prefix(while: \.isNumber) }
+
+    /// The physical disks below this volume, and everything on them.
     func family(of device: String) -> (physical: Set<String>, disks: [Disk]) {
-        let name = device.hasPrefix("/dev/") ? String(device.dropFirst(5)) : device
+        let name = Self.name(device)
         let own = AllDisksAndPartitions.first { disk in disk.volumes.contains { $0.DeviceIdentifier == name } }
         let physical: Set<String> = own?.physical ?? []
         return (physical, AllDisksAndPartitions.filter { !$0.physical.isDisjoint(with: physical) })

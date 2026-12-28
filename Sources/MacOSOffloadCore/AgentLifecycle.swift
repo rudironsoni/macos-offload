@@ -226,7 +226,7 @@ final class AgentLifecycle {
         if notify(warning.label + ". " + warning.detail) { notified = conflicts }
     }
 
-    private func notify(_ message: String, title: String = "macos-offload needs repair") -> Bool {
+    func notify(_ message: String, title: String = "macos-offload needs repair") -> Bool {
         logger.error("\(message, privacy: .public)")
         // User paths are an argument, never interpolated into AppleScript source.
         let script = """
