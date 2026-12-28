@@ -36,7 +36,7 @@ public struct MountActions {
     private let images: DiskImageTool
     private let releaser: ImageReleasing
     private let reserve: SpaceReserve
-    private let probe: MountProbing
+    let probe: MountProbing
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),

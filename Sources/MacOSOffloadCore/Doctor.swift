@@ -73,7 +73,7 @@ public struct Doctor {
         }
         let toolIDs = Set(ToolStorage.all.map(\.id))
         let onlyTools = saved?.components?.allSatisfy(toolIDs.contains) == true
-        if !onlyTools, let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(given) { checks.append(warning) }
+        if let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(given) { checks.append(warning) }
         let config: StorageConfig
         do {
             config = try actions.resolvedConfig(given)

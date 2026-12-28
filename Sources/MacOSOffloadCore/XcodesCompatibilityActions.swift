@@ -69,6 +69,7 @@ public struct XcodesCompatibilityActions {
         checks += XcodesSettings(config: config, runner: runner).checks(strict: strict)
         checks.append(xcodesDirectoryEnvironmentCheck(expectedDirectory: directory, strict: strict))
         checks.append(xcodeSelectCheck(expectedDirectory: directory, strict: strict))
+        if let check = developerDirCheck() { checks.append(check) }
         checks.append(appleToolCheck(executable: "/usr/bin/xcrun", arguments: ["-f", "xcodebuild"], label: "xcrun resolves xcodebuild"))
         checks.append(appleToolCheck(executable: "/usr/bin/xcodebuild", arguments: ["-version"], label: "xcodebuild responds"))
         let profiles = (try? ManagedMounts.installed(config: config).profileArguments(config)) ?? []
@@ -115,7 +116,13 @@ public struct XcodesCompatibilityActions {
 
     func selectionWarning(_ config: StorageConfig) -> DoctorCheck? {
         let result = xcodeSelectCheck(expectedDirectory: (try? config.appsDirectory()) ?? config.xcodeRoot, strict: false)
-        return result.detail?.contains(Self.recovery) == true ? result : nil
+        return result.detail?.contains(Self.recovery) == true ? result : developerDirCheck()
+    }
+
+    /// A folder in DEVELOPER_DIR that does not exist breaks every Apple tool.
+    private func developerDirCheck() -> DoctorCheck? {
+        guard let folder = environment["DEVELOPER_DIR"], !folder.isEmpty, !fileManager.fileExists(atPath: folder) else { return nil }
+        return DoctorCheck(.fail, "DEVELOPER_DIR is not there", detail: "\(folder)\nReconnect the SSD or run: unset DEVELOPER_DIR")
     }
 
     private func xcodeSelectCheck(expectedDirectory: String, strict: Bool) -> DoctorCheck {
@@ -130,14 +137,14 @@ public struct XcodesCompatibilityActions {
                 return DoctorCheck(.fail, "xcode-select reports selected developer directory")
             }
 
-            if selected == "/Library/Developer/CommandLineTools" || selected.hasPrefix("/Applications/") && fileManager.fileExists(atPath: selected) {
+            if selected != "/Library/Developer/CommandLineTools", !fileManager.fileExists(atPath: selected) {
+                return DoctorCheck(.fail, "Selected Xcode is unavailable", detail: "\(selected)\nReconnect the SSD or run " + Self.recovery)
+            }
+            if selected == "/Library/Developer/CommandLineTools" || selected.hasPrefix("/Applications/") {
                 return DoctorCheck(.pass, "xcode-select keeps internal tools available", detail: selected)
             }
             let expectedPrefix = URL(fileURLWithPath: expectedDirectory).standardizedFileURL.path + "/"
             if selected.hasPrefix(expectedPrefix) {
-                guard fileManager.fileExists(atPath: selected) else {
-                    return DoctorCheck(.fail, "Selected Xcode is unavailable", detail: "Reconnect the SSD or run " + Self.recovery)
-                }
                 return DoctorCheck(.pass, "xcode-select uses managed Xcode apps", detail: selected)
             }
 

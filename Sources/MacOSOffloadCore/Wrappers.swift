@@ -70,7 +70,9 @@ public struct WrapperRunner {
             arguments: arguments,
             config: config,
             environment: ProcessInfo.processInfo.environment,
-            mounts: (try? selection.get()) ?? ManagedMounts.catalogue(config: config)
+            mounts: (try? selection.get()) ?? ManagedMounts.catalogue(config: config),
+            customDerivedData: { customDerivedData(arguments, config: config) },
+            missingXcode: { Self.missingXcode(environment: ProcessInfo.processInfo.environment) }
         ) {
             _ = try selection.get()
             return try dryRun ? lookAtEnvironment(config: config) : prepareEnvironment(config: config)
@@ -85,12 +87,16 @@ public struct WrapperRunner {
     /// `prepare` makes the disk ready (mounts, temporary folder) and throws when it cannot. It
     /// returns the configuration with the root where the volume is mounted right now.
     /// It is called only for commands that use the disk.
+    /// `customDerivedData` is asked only when the disk is not ready, `missingXcode` only when an
+    /// install has the Xcode apps on the disk and the command does not need the disk.
     public static func plan(
         _ kind: WrapperKind,
         arguments: [String],
         config: StorageConfig,
         environment: [String: String],
         mounts: [ManagedMount]? = nil,
+        customDerivedData: () -> String? = { nil },
+        missingXcode: () -> String? = { nil },
         prepare: () throws -> StorageConfig
     ) -> WrapperPlan {
         let executable = kind == .xcodebuild ? "/usr/bin/xcodebuild" : "/usr/bin/xcrun"
@@ -113,11 +119,13 @@ public struct WrapperRunner {
         let managed = mounts ?? []
         let tool = ShimPolicy.toolName(kind, arguments: arguments)
         let simctlIndex = kind == .simctl ? 0 : (ShimPolicy.xcrunToolIndex(arguments) ?? 0)
-        if tool == "xcodebuild", need != .passThrough, managed.contains(where: { $0.id == "xcode-apps" }) {
+        let usesXcodeApps = managed.contains { $0.id == "xcode-apps" }
+        if tool == "xcodebuild", need != .passThrough, usesXcodeApps {
             need = .requiresStorage
         }
         guard need != .passThrough else {
-            return untouched
+            guard usesXcodeApps, let line = missingXcode() else { return untouched }
+            return .exec(executable: executable, arguments: toolArguments, environment: [:], warning: line)
         }
 
         // Where the arguments of xcodebuild begin: at the start, or after "xcrun ... xcodebuild".
@@ -138,12 +146,20 @@ public struct WrapperRunner {
         } catch {
             let message = (error as? CommandError)?.message ?? error.localizedDescription
             let reason = message.split(separator: "\n").first.map(String.init) ?? "unknown"
+            var custom: String?
+            if let words = xcodebuildArguments, !usesXcodeApps, ShimPolicy.value(of: "-derivedDataPath", in: words) == nil {
+                custom = customDerivedData()
+                need = ShimPolicy.xcodebuild(words, config: config, mounts: mounts, derivedData: custom)
+            }
+            let hint = xcodebuildArguments.flatMap {
+                ShimPolicy.simulatorHint($0, config: config, mounts: mounts ?? ManagedMounts.user(config: config))
+            }
             if need == .prefersStorage {
                 return .exec(
                     executable: executable,
                     arguments: toolArguments,
                     environment: added,
-                    warning: "macos-offload: warning: the external disk is not ready (\(reason)); running \(tool) without it"
+                    warning: "macos-offload: warning: the external disk is not ready (\(reason)); running \(tool) without it" + (hint.map { ". \($0)" } ?? "")
                 )
             }
             // Only a missing disk is a missing disk. A lock that is held, a damaged
@@ -154,7 +170,8 @@ public struct WrapperRunner {
                     tool: tool,
                     reason: reason,
                     diskIsAway: diskIsAway,
-                    blocker: xcodebuildArguments.flatMap { ShimPolicy.xcodebuildBlocker($0, config: config, mounts: mounts) }
+                    blocker: xcodebuildArguments.flatMap { ShimPolicy.xcodebuildBlocker($0, config: config, mounts: mounts, derivedData: custom) },
+                    hint: hint
                 ),
                 exitCode: diskIsAway ? 69 : (error as? CommandError)?.exitCode ?? 70
             )
@@ -169,12 +186,49 @@ public struct WrapperRunner {
             finalArguments = Array(arguments[..<xcodebuildStart])
                 + XcodebuildArguments.withSharedPackageCache(xcodebuildArguments, config: ready)
         }
-        added["TMPDIR"] = ready.tmp.hasSuffix("/") ? ready.tmp : "\(ready.tmp)/"
+        if usesDefaultTemporaryFolder(environment, config: config) {
+            added["TMPDIR"] = ready.tmp.hasSuffix("/") ? ready.tmp : "\(ready.tmp)/"
+        }
         return .exec(executable: executable, arguments: finalArguments, environment: added, warning: nil)
     }
 
+    /// False when the user chose a folder. The one of macOS is /var/folders/xx/yyyy/T.
+    private static func usesDefaultTemporaryFolder(_ environment: [String: String], config: StorageConfig) -> Bool {
+        guard let folder = environment["TMPDIR"], !folder.isEmpty else { return true }
+        let parts = folder.split(separator: "/")
+        let system = parts.first == "private" ? parts.dropFirst() : parts[...]
+        return PathMatching.same(folder, config.tmp)
+            || system.count == 5 && system.starts(with: ["var", "folders"]) && system.last == "T"
+    }
+
+    /// The DerivedData folder that is set in Xcode. A relative one starts beside the project.
+    func customDerivedData(_ arguments: [String], config: StorageConfig) -> String? {
+        guard PathMatching.same(config.home, NSHomeDirectory()),
+              let result = try? runner.run("/usr/bin/defaults", arguments: ["read", "com.apple.dt.Xcode", "IDECustomDerivedDataLocation"], environment: [:]),
+              result.succeeded else { return nil }
+        let folder = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !folder.isEmpty, !folder.hasPrefix("/") else { return folder.isEmpty ? nil : folder }
+        let project = ShimPolicy.value(of: "-workspace", in: arguments) ?? ShimPolicy.value(of: "-project", in: arguments)
+        let here = URL(fileURLWithPath: fileManager.currentDirectoryPath, isDirectory: true)
+        let place = project.map { URL(fileURLWithPath: $0, relativeTo: here).deletingLastPathComponent() } ?? here
+        return place.appendingPathComponent(folder).standardizedFileURL.path
+    }
+
+    /// One line about an active Xcode that is not there, with the way out. Starts no process,
+    /// because this comes before every compiler call.
+    static func missingXcode(environment: [String: String], link: String = "/var/db/xcode_select_link") -> String? {
+        let manager = FileManager.default
+        if let folder = environment["DEVELOPER_DIR"], !folder.isEmpty {
+            return manager.fileExists(atPath: folder) ? nil
+                : "macos-offload: DEVELOPER_DIR is not there: \(folder). Connect the external disk or run: unset DEVELOPER_DIR"
+        }
+        guard let folder = try? manager.destinationOfSymbolicLink(atPath: link), !manager.fileExists(atPath: folder) else { return nil }
+        return "macos-offload: the selected Xcode is not there: \(folder). Connect the external disk or run: "
+            + XcodesCompatibilityActions.recovery
+    }
+
     /// Says what Xcode would have said less clearly.
-    static func refusal(tool: String, reason: String, diskIsAway: Bool = true, blocker: XcodebuildBlocker? = nil) -> String {
+    static func refusal(tool: String, reason: String, diskIsAway: Bool = true, blocker: XcodebuildBlocker? = nil, hint: String? = nil) -> String {
         let explanation: String
         if !diskIsAway {
             explanation = """
@@ -208,7 +262,7 @@ public struct WrapperRunner {
         return """
         macos-offload: \(tool) was not started.
         Reason: \(reason)
-        \(explanation)
+        \(explanation)\(hint.map { "\n\($0)." } ?? "")
         To run the real tool anyway: \(bypassVariable)=1 \(tool) ...
         """
     }
