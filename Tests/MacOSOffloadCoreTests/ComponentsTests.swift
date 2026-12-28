@@ -1235,6 +1235,27 @@ private extension ComponentWorld {
     #expect(MountStatusFormatter.messages(for: world.status()).joined().contains("Last sleep"))
 }
 
+@Test func sleepTriesAnImageAgainAndStillReleasesTheOthers() throws {
+    let refusals = LockedBox(1)
+    let world = try ComponentWorld { exe, args in
+        guard exe == "/usr/sbin/diskutil", args.first == "eject", refusals.value > 0 else { return nil }
+        refusals.update { $0 -= 1 }
+        return ProcessResult(exitCode: 1, stdout: "", stderr: "Volume failed to eject")
+    }
+    _ = try world.install(ComponentRequest(only: ["archives", "previews", "derived-data"]))
+    try world.lifecycle().sleep()
+    #expect(refusals.value == 0)
+    #expect(world.attached.isEmpty)
+    #expect(world.snapshot()?.lastError == nil)
+
+    try world.lifecycle().wake()
+    world.failEject = ["archives", "previews"]
+    let syncer = RecordingSyncer()
+    try world.lifecycle(syncer: syncer).sleep(deadline: .now + .seconds(4))
+    #expect(Set(world.attached) == ["archives", "previews"])
+    #expect(syncer.synced.last == world.config.root)
+}
+
 @Test func phase61BuildInProgressProtectsBuildOutputsDuringAutomaticSleep() throws {
     let world = try ComponentWorld { exe, _ in
         exe == "/bin/ps" ? ProcessResult(exitCode: 0, stdout: "\(getuid()) 222 /usr/bin/xcodebuild\n", stderr: "") : nil
