@@ -82,19 +82,14 @@ extension MountActions {
         guard let old = ids.first(where: { ["runtimes", "runtime-image"].contains($0) }) else {
             return RuntimeSwap(options: saved == nil ? place : home)
         }
-        guard ids.count == 1 else {
-            return RuntimeSwap(first: ["macos-offload mounts uninstall --only \(old)" + home], options: home)
-        }
-        // Removing the only component is a full uninstall: the agent, the saved disk, the
-        // wrappers and the Xcodes settings go too, so the later steps bring them back.
-        let profile = try XcodesSettings(config: config, runner: runner).profileCommand()
-        var last = profile.map { [$0.command + home] } ?? []
-        if StorageActions.hasShims(config: config) { last.append("macos-offload install-shims" + place) }
-        let block = profile?.hasBlock == true ? ", but not the lines about XCODES_DIRECTORY. xcodes install-profile writes those itself" : ""
-        return RuntimeSwap(
-            first: ["macos-offload mounts uninstall --unload" + home],
-            options: place + (try agentIsLoaded(config: config) ? " --load" : ""), last: last,
-            note: "The first one also removes the macos-offload lines from your .zshrc. If you have them, copy them first and put them back at the end\(block).")
+        let remove = "macos-offload mounts uninstall --only \(old)" + home
+        guard ids.count == 1 else { return RuntimeSwap(first: [remove], options: home) }
+        // Removing the only component would be a full uninstall, also of what setup adds after it
+        // printed this. The download folder has no image and keeps the install alive.
+        let keeper = "runtime-installers"
+        let isPinned = saved?.pinned?.contains(keeper) == true
+        return RuntimeSwap(first: [Components.installCommand([keeper]) + home, remove], options: home,
+                           last: isPinned ? ["macos-offload mounts uninstall --only \(keeper)" + home] : [])
     }
 
     private func swap(for id: String, _ config: StorageConfig) -> RuntimeSwap {

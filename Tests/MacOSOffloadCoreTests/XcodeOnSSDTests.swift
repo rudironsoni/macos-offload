@@ -48,12 +48,18 @@ private func developer(_ plan: WrapperPlan) -> String? {
     let needs: [(WrapperKind, [String])] = [
         (.xcodebuild, ["-version"]), (.xcodebuild, ["-scheme", "App", "build"]), (.simctl, ["list"]), (.simctl, ["help"]),
         (.xcrun, ["simctl", "list"]), (.xcrun, ["xcodebuild", "-version"]), (.xcrun, ["-f", "xcodebuild"]), (.xcrun, ["--find", "simctl"]),
-        (.xcrun, ["--sdk", "iphoneos", "clang", "a.c"]), (.xcrun, ["--sdk", "iphoneos", "--show-sdk-path"]), (.xcrun, ["actool"])
+        (.xcrun, ["--sdk", "iphoneos", "xcodebuild", "-version"])
     ]
+    // The same compiler with and without the disk.
+    let others = [["--sdk", "iphoneos", "clang", "a.c"], ["--sdk", "iphoneos", "swiftc", "a.swift"], ["--sdk", "iphoneos", "--show-sdk-path"],
+                  ["--sdk", "iphoneos", "-f", "clang"], ["actool"], ["swift", "build"]]
     // A selected folder that is gone counts as none.
     for selected in [tools, tools + "/", "/Volumes/gone/Xcode.app/Contents/Developer", nil] {
         for (kind, arguments) in needs {
             #expect(developer(lab.plan(kind, arguments, selected: selected, found: [app])) == app + "/Contents/Developer", "\(kind) \(arguments)")
+        }
+        for arguments in others {
+            #expect(developer(lab.plan(.xcrun, arguments, selected: selected, found: [app])) == nil, "\(arguments)")
         }
     }
     let build = lab.plan(.xcodebuild, ["-scheme", "App"], found: [app])
@@ -108,9 +114,12 @@ private func developer(_ plan: WrapperPlan) -> String? {
             #expect(Array(call.1.suffix(arguments.count)) == arguments)
         }
     }
-    // xcrun also finds tools on PATH, so it only gets a line.
-    guard case .exec(_, _, let added, let line) = lab.plan(.xcrun, ["actool"], found: apps) else { Issue.record("refused"); return }
-    #expect(added["DEVELOPER_DIR"] == nil && line?.contains("macos-offload xcodes run") == true && line?.contains("\n") == false)
+    // xcrun also finds tools on PATH, so it only gets a line. Other tools are left alone.
+    for (arguments, isXcodeTool) in [(["-f", "xcodebuild"], true), (["actool"], false)] {
+        guard case .exec(_, _, let added, let line) = lab.plan(.xcrun, arguments, found: apps) else { Issue.record("refused"); return }
+        #expect(added["DEVELOPER_DIR"] == nil && line?.contains("\n") != true)
+        #expect(line?.contains("macos-offload xcodes run") == (isXcodeTool ? true : nil), "\(arguments)")
+    }
 }
 
 @Test func theManagedXcodesComeOnlyFromTheRightDisk() throws {
@@ -258,10 +267,11 @@ private func selecting(_ folder: String, _ more: @escaping EngineRunner.Handler 
     let c = lab.config
     let source = c.home + "/New.dmg"
     try "new".write(toFile: source, atomically: true, encoding: .utf8)
-    let tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": "/usr/bin"]) { _, args, _ in
+    var tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": "/usr/bin"]) { _, args, _ in
         try Data().write(to: URL(fileURLWithPath: args[3] + "/iOS.dmg"))
         return 0
     }
+    tool.places = try placesWithAnXcode()
     let imported = try tool.importRuntime(source, config: c, dryRun: false)
     let downloaded = try tool.download("iOS 26.0", config: c, runtime: true, dryRun: false, cache: c.home, freeBytes: { _ in .max })
     for lines in [imported, downloaded] {

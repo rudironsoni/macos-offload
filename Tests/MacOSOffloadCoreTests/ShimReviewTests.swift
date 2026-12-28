@@ -516,7 +516,14 @@ private func reviewTemporaryDirectory() throws -> String {
     let tool = try #require(builtTool())
     let folder = try reviewTemporaryDirectory()
     let paths = ["--root",folder,"--home",folder + "/TempHome","--dry-run"]
-    let result = try run(tool, ["xcodes","env","install"] + paths)
+    // The real run needs the folder and an install, so the plan does too.
+    #expect(try run(tool, ["xcodes","env","install"] + paths).exitCode == 66)
+    try FileManager.default.createDirectory(atPath: folder + "/Xcode", withIntermediateDirectories: true)
+    #expect(try run(tool, ["xcodes","env","install"] + paths).exitCode == 78)
+    let installed = StorageConfig(root: folder, home: try reviewTemporaryDirectory())
+    let uuid = try #require(try URL(fileURLWithPath: folder).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString)
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: folder, volumeUUID: uuid, components: ["archives"]), config: installed, fileManager: .default)
+    let result = try run(tool, ["xcodes","env","install","--root",folder,"--home",installed.home,"--dry-run"])
     #expect(result.exitCode == 0)
     #expect(result.stdout.contains(folder + "/Xcode"))
     #expect(!result.stdout.contains("/Applications/Xcodes"))
@@ -527,7 +534,7 @@ private func reviewTemporaryDirectory() throws -> String {
     let preview = try run(tool, ["xcodes","runtime-download","iOS 27"] + paths, environment: ["PATH": bin + ":/usr/bin:/bin"])
     #expect(preview.exitCode == (enoughSpace ? 0 : 73))
     if !enoughSpace { #expect(preview.stderr.contains("insufficient free space")) }
-    #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty)
+    #expect(try FileManager.default.subpathsOfDirectory(atPath: folder) == ["Xcode"])
 }
 
 private let standardTools = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle"]

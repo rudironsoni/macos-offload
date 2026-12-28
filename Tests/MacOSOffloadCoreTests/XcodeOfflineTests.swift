@@ -110,10 +110,11 @@ private func refusal(_ plan: WrapperPlan) -> String {
 @Test func aRefusalForTheXcodeOnTheDiskNamesTheWayOutThatWorks() throws {
     let mac = try engineTemporaryDirectory() + "/Xcode.app/Contents/Developer"
     try FileManager.default.createDirectory(atPath: mac, withIntermediateDirectories: true)
+    let none = try engineTemporaryDirectory()
     func plan(_ arguments: [String], selected: String?, ids: [String] = ["xcode-apps", "derived-data"], environment: [String: String] = [:],
               kind: WrapperKind = .xcodebuild) -> WrapperPlan {
         WrapperRunner.plan(kind, arguments: arguments, config: config, environment: environment, mounts: Components.mounts(ids: ids, config: config),
-                           selectedXcode: { selected }) { throw away }
+                           selectedXcode: { selected }, applications: none) { throw away }
     }
     let onDisk = config.appMount + "/Xcode.app/Contents/Developer"
     let elsewhere = ["-scheme", "App", "-derivedDataPath", "/tmp/dd", "build"]
@@ -137,7 +138,7 @@ private func refusal(_ plan: WrapperPlan) -> String {
 @Test func theMissingXcodeIsFoundWithoutStartingAnything() throws {
     let work = try engineTemporaryDirectory()
     let link = work + "/link"
-    func line(_ environment: [String: String] = [:]) -> String? { WrapperRunner.missingXcode(environment: environment, link: link) }
+    func line(_ environment: [String: String] = [:]) -> String? { WrapperRunner.missingXcode(environment: environment, links: [link]) }
     #expect(line() == nil)
     try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: work + "/Xcode.app/Contents/Developer")
     let selected = try #require(line())
@@ -187,7 +188,8 @@ private func refusal(_ plan: WrapperPlan) -> String {
         try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: c.root, volumeUUID: "local:gone", components: ids), config: c, fileManager: .default)
     }
     let runner = EngineRunner { exe, _ in exe == "/usr/bin/xcrun" ? ProcessResult(exitCode: 0, stdout: "== Devices ==\n", stderr: "") : nil }
-    func sim() throws -> SimulatorActions { try SimulatorActions.installed(home: home, runner: runner) }
+    let places = try placesWithAnXcode()
+    func sim() throws -> SimulatorActions { try SimulatorActions.installed(home: home, runner: runner, environment: [:], places: places) }
     let id = UUID().uuidString
     let calls: [(SimulatorActions) throws -> Void] = [
         { _ = try $0.listDevices(availableOnly: true) },
