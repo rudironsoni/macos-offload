@@ -7,6 +7,7 @@ enum Main {
     static func main() {
         do {
             let arguments = Array(CommandLine.arguments.dropFirst())
+            if let wrapper = WrapperCall() { try wrapper.run(arguments) }
             if let launcher = LauncherCall() { try launcher.run(arguments) }
             try CLI().run(arguments)
         } catch let exit as ExitRequested {
@@ -864,17 +865,7 @@ struct CLI {
         let invocation = WrapperInvocation.split(arguments)
         let root = try RootResolver.resolveRoot(explicitRoot: invocation.root, home: invocation.home ?? NSHomeDirectory())
         let config = StorageConfig(root: root, home: invocation.home ?? NSHomeDirectory())
-        let dryRun = ProcessInfo.processInfo.environment["XCODE_SHIM_DRY_RUN"] == "1"
-        let runner = WrapperRunner()
-
-        switch kind {
-        case .xcrun:
-            try runner.runXcrun(arguments: invocation.toolArguments, config: config)
-        case .simctl:
-            try runner.runSimctl(arguments: invocation.toolArguments, config: config)
-        case .xcodebuild:
-            try runner.runXcodebuild(arguments: invocation.toolArguments, config: config, dryRun: dryRun)
-        }
+        try WrapperRunner().run(kind, arguments: invocation.toolArguments, config: config)
     }
 
     private func printActions(_ actions: [String], verbose: Bool) {

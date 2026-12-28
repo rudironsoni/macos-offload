@@ -92,14 +92,10 @@ public struct StorageActions {
         if PathMatching.isDescendant(config.shimDirectory, of: config.home) {
             try StorageTransfer.checkPath(config.shimDirectory, below: config.home)
         }
-        // Check the whole set before writing the first script.
+        // Check the whole set before writing the first one.
         for template in templates {
-            let path = config.shimDirectory + "/" + template.name
-            guard let file = try StorageTransfer.info(path) else { continue }
-            guard file.st_mode & S_IFMT == S_IFREG, file.st_nlink == 1, file.st_uid == getuid(),
-                  file.st_size < 65536, let body = try? String(contentsOfFile: path, encoding: .utf8),
-                  ShimTemplates.matchesInstalled(body, name: template.name, config: config) else {
-                throw CommandError("preserving unrelated or edited shim at \(path)", exitCode: 78)
+            guard try Self.isOurs(template.name, config: config) != false else {
+                throw CommandError("preserving unrelated or edited shim at \(config.shimDirectory)/\(template.name)", exitCode: 78)
             }
         }
         if !dryRun {
@@ -109,13 +105,51 @@ public struct StorageActions {
         for template in templates {
             let path = "\(config.shimDirectory)/\(template.name)"
             actions.append("install shim \(path.shellQuoted)")
-            if !dryRun {
-                try template.body.write(toFile: path, atomically: true, encoding: .utf8)
-                try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
-            }
+            if !dryRun { try write(template, at: path, config: config, toolPath: toolPath) }
         }
 
         return actions
+    }
+
+    /// A link to this tool, which reads its own name and starts faster than a script.
+    /// Without the tool the link leads nowhere, and shells go on to the real one on PATH. A link
+    /// cannot carry a home, so a folder that does not lead to the right one gets a script.
+    private func write(_ template: ShimTemplate, at path: String, config: StorageConfig, toolPath: String) throws {
+        let stage = config.shimDirectory + "/.offload-" + UUID().uuidString
+        defer { unlink(stage) }
+        if toolPath.hasPrefix("/"), (toolPath as NSString).lastPathComponent == "macos-offload",
+           let home = WrapperCall(path: path)?.home, PathMatching.same(home, config.home) {
+            try fileManager.createSymbolicLink(atPath: stage, withDestinationPath: toolPath)
+        } else {
+            try template.body.write(toFile: stage, atomically: true, encoding: .utf8)
+            try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stage)
+        }
+        guard try Self.isOurs(template.name, config: config) != false, rename(stage, path) == 0 else {
+            throw CommandError("cannot update \(path)", exitCode: 78)
+        }
+    }
+
+    /// Nil when there is nothing at the path.
+    private static func isOurs(_ name: String, config: StorageConfig) throws -> Bool? {
+        let path = config.shimDirectory + "/" + name
+        guard let file = try StorageTransfer.info(path) else { return nil }
+        if file.st_mode & S_IFMT == S_IFLNK { return ToolLaunchers.isLauncher(path) }
+        guard file.st_mode & S_IFMT == S_IFREG, file.st_nlink == 1, file.st_uid == getuid(),
+              file.st_size < 65536, let body = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
+        return ShimTemplates.matchesInstalled(body, name: name, config: config)
+    }
+
+    /// Removes the wrappers in the shim folder, links and scripts. Says what it left.
+    static func removeShims(config: StorageConfig) -> [String] {
+        ["xcrun", "simctl", "xcodebuild"].compactMap { name in
+            let path = config.shimDirectory + "/" + name
+            do {
+                guard let ours = try isOurs(name, config: config) else { return nil }
+                guard ours else { return "Kept \(path), which is not from macos-offload" }
+                guard unlink(path) == 0 else { throw CommandError(String(cString: strerror(errno))) }
+                return "Remove the \(name) wrapper"
+            } catch { return "Kept \(path): \((error as? CommandError)?.message ?? error.localizedDescription)" }
+        }
     }
 
     public func installLaunchd(

@@ -127,11 +127,16 @@ public struct LauncherCall {
 
     /// Nil when this process was started as macos-offload.
     public init?() {
+        guard let path = Self.startedPath() else { return nil }
+        self.init(path: path)
+    }
+
+    /// The path as it was started, with links in it. The first argument can be anything.
+    static func startedPath() -> String? {
         var size = UInt32(PATH_MAX)
         var buffer = [CChar](repeating: 0, count: Int(size))
         guard _NSGetExecutablePath(&buffer, &size) == 0 else { return nil }
-        // The path as it was started, with links in it. The first argument can be anything.
-        self.init(path: URL(fileURLWithPath: buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }).standardizedFileURL.path)
+        return URL(fileURLWithPath: buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }).standardizedFileURL.path
     }
 
     init?(path: String) {

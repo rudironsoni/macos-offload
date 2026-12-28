@@ -404,7 +404,7 @@ extension MountActions {
     }
 
     /// The usual case, without the time that diskutil needs. Anything else gets the full check.
-    private func isSavedRoot(_ config: StorageConfig, _ saved: MountConfiguration) throws -> Bool {
+    func isSavedRoot(_ config: StorageConfig, _ saved: MountConfiguration) throws -> Bool {
         guard config.root == saved.rootPath,
               let uuid = try? URL(fileURLWithPath: config.root).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else { return false }
         return uuid.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame

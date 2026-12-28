@@ -20,6 +20,17 @@ public struct WrapperRunner {
         self.fileManager = fileManager
     }
 
+    /// Runs one wrapped command. `XCODE_SHIM_DRY_RUN=1` prints an xcodebuild command instead.
+    public func run(_ kind: WrapperKind, arguments: [String], config: StorageConfig) throws -> Never {
+        switch kind {
+        case .xcrun: try runXcrun(arguments: arguments, config: config)
+        case .simctl: try runSimctl(arguments: arguments, config: config)
+        case .xcodebuild:
+            let dryRun = ProcessInfo.processInfo.environment["XCODE_SHIM_DRY_RUN"] == "1"
+            try runXcodebuild(arguments: arguments, config: config, dryRun: dryRun)
+        }
+    }
+
     public func runXcrun(arguments: [String], config: StorageConfig) throws -> Never {
         try perform(plan(.xcrun, arguments: arguments, config: config))
     }
@@ -218,7 +229,7 @@ public struct WrapperRunner {
     private func prepareEnvironment(config: StorageConfig) throws -> StorageConfig {
         let actions = MountActions(runner: runner, fileManager: fileManager)
         try actions.reconcileInstalled(config: config)
-        let ready = actions.effectiveConfig(config)
+        let ready = (try? actions.quickConfig(config)) ?? actions.effectiveConfig(config)
         guard fileManager.fileExists(atPath: ready.root) else {
             throw CommandError("\(MountActions.rootUnavailable): \(config.root)", exitCode: 69)
         }
@@ -258,6 +269,47 @@ public struct WrapperRunner {
             execve(shell, [shell] + argv + [nil], envp + [nil])
         }
         throw CommandError("exec failed for \(executable): \(String(cString: strerror(errno)))")
+    }
+}
+
+/// This tool, started as `xcrun`, `simctl` or `xcodebuild` through a link.
+public struct WrapperCall {
+    let kind: WrapperKind
+    let home: String
+
+    /// Nil when this process has another name.
+    public init?() {
+        guard let path = LauncherCall.startedPath() else { return nil }
+        self.init(path: path)
+    }
+
+    init?(path: String) {
+        let name = (path as NSString).lastPathComponent
+        let kinds: [String: WrapperKind] = ["xcrun": .xcrun, "simctl": .simctl, "xcodebuild": .xcodebuild]
+        guard let kind = kinds[name] else { return nil }
+        let ending = "/.local/bin/" + name
+        self.kind = kind
+        home = path.hasSuffix(ending) ? String(path.dropLast(ending.count)) : NSHomeDirectory()
+    }
+
+    public func run(_ arguments: [String]) throws -> Never {
+        let place = StorageConfig(root: Self.noRoot, home: home)
+        let saved = try? MountLifecycleFiles.loadConfiguration(config: place, fileManager: .default)
+        try WrapperRunner().run(kind, arguments: arguments, config: saved.map { place.replacingRoot($0.rootPath) } ?? place)
+    }
+
+    /// Never exists and holds nothing. Without an install the real tool then runs as typed, and
+    /// an unfinished operation or a damaged record still stops what needs the disk.
+    private static let noRoot = "/dev/null/no-storage"
+}
+
+extension MountActions {
+    /// `resolvedConfig` without the time that diskutil needs, when the saved root is on the
+    /// volume with the saved UUID. Anything else gets the full check.
+    func quickConfig(_ config: StorageConfig) throws -> StorageConfig {
+        if let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager),
+           try isSavedRoot(config, saved) { return config }
+        return try resolvedConfig(config)
     }
 }
 
