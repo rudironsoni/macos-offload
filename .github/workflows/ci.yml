@@ -62,3 +62,17 @@ jobs:
 
       - name: Smoke release artifact
         run: make check-release-artifact
+
+  simulator:
+    name: Real simulators on an external disk
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      - name: Build
+        run: swift build
+
+      - name: Move, use, unplug and restore real simulators
+        run: bash scripts/verify-simulator.sh

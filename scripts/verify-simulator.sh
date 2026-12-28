@@ -1,0 +1,159 @@
+#!/bin/bash
+# Use real simulators from the external disk: move the existing ones, install an app, run tests,
+# unplug the disk while a simulator runs, reconnect and restore.
+#
+# It changes the home folder of the machine it runs on, so it only runs on GitHub's own machines.
+set -euo pipefail
+if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+  echo "This changes the real home folder and only runs on a GitHub-hosted runner" >&2
+  exit 64
+fi
+bin="$PWD/.build/debug/macos-offload"
+work=$(cd "$(mktemp -d "$RUNNER_TEMP/offload-simulator.XXXXXXXX")" && pwd -P)
+disk="$work/disk.sparseimage"
+ssd="$work/SSD"
+devices="$HOME/Library/Developer/CoreSimulator/Devices"
+bundle=io.github.example.offload-check
+export MACOS_OFFLOAD_ROOT="$ssd/offload"
+export PATH="$HOME/.local/bin:$PATH"
+mkdir -p "$ssd"
+
+step() { echo "==> $* (${SECONDS}s)"; }
+fail() { echo "FAILED: $*" >&2; exit 1; }
+wait_for() { # seconds, description, command
+  local end=$((SECONDS + $1)) what=$2; shift 2
+  until "$@"; do [ $SECONDS -lt $end ] || fail "$what"; sleep 1; done
+}
+mounted() { mount | grep -Fq " on $devices ("; }
+unmounted() { ! mounted; }
+connect() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$ssd" "$disk"; }
+report() {
+  result=$?
+  trap - EXIT
+  if [ $result != 0 ]; then
+    { "$bin" mounts status --verbose || true; mount; xcrun simctl list devices || true
+      tail -n 100 "$HOME/Library/Logs/"macos-offload-mounts-user.* "$HOME/Library/Logs/CoreSimulator/CoreSimulator.log" || true; } >&2 2>&1
+  fi
+  exit $result
+}
+trap report EXIT
+
+step "find a runtime and an iPhone"
+read -r runtime type < <(xcrun simctl list -j runtimes | python3 -c '
+import json, sys
+found = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and r.get("platform", "iOS") == "iOS"]
+r = max(found, key=lambda r: [int(x) for x in r["version"].split(".")])
+print(r["identifier"], [d for d in r["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][-1]["identifier"])')
+echo "$runtime $type"
+
+step "make a simulator with data on the internal disk"
+kept=$(xcrun simctl create "Made before" "$type" "$runtime")
+mkdir -p "$devices/$kept/data/Documents"
+echo kept >"$devices/$kept/data/Documents/marker"
+xcrun simctl list devices | grep -c "(" || true
+du -sh "$devices"
+
+step "install as the README says"
+hdiutil create -quiet -size 60g -type SPARSE -fs APFS -volname OffloadSimulator "$disk"
+connect
+mkdir "$MACOS_OFFLOAD_ROOT"
+"$bin" repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --migrate --install-shims --load
+mounted || fail "the simulator folder is not on the disk"
+"$bin" doctor --root "$MACOS_OFFLOAD_ROOT" --require-shims --strict
+[ "$(command -v simctl)" = "$HOME/.local/bin/simctl" ] || fail "the simctl shim is not first on PATH"
+
+step "the simulator that was moved is still there and starts"
+grep -Fxq kept "$devices/$kept/data/Documents/marker" || fail "data of the moved simulator is gone"
+xcrun simctl list devices | grep -F "$kept" || fail "CoreSimulator does not list the moved simulator"
+xcrun simctl bootstatus "$kept" -b
+xcrun simctl shutdown "$kept"
+
+step "install and start an app in a new simulator"
+udid=$(xcrun simctl create "Made on the disk" "$type" "$runtime")
+[ -d "$devices/$udid" ] || fail "the new simulator is not on the disk"
+app="$work/Check.app"
+mkdir "$app"
+cat >"$work/App.swift" <<'SWIFT'
+import UIKit
+@main final class App: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("launches")
+        let old = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        try! (old + "launched\n").write(to: file, atomically: true, encoding: .utf8)
+        return true
+    }
+}
+SWIFT
+xcrun --sdk iphonesimulator swiftc -parse-as-library -target "$(uname -m)-apple-ios17.0-simulator" "$work/App.swift" -o "$app/Check"
+plutil -create xml1 "$app/Info.plist"
+for pair in CFBundleIdentifier=$bundle CFBundleExecutable=Check CFBundleName=Check CFBundlePackageType=APPL \
+  CFBundleVersion=1 CFBundleShortVersionString=1.0 MinimumOSVersion=17.0; do
+  plutil -insert "${pair%%=*}" -string "${pair#*=}" "$app/Info.plist"
+done
+codesign --force --sign - "$app"
+launches() { # number of starts recorded by the app
+  local data; data=$(xcrun simctl get_app_container "$udid" "$bundle" data) || return 1
+  [ "$(wc -l <"$data/Documents/launches" 2>/dev/null | tr -d ' ')" = "$1" ]
+}
+xcrun simctl bootstatus "$udid" -b
+xcrun simctl install "$udid" "$app"
+xcrun simctl launch "$udid" "$bundle"
+wait_for 60 "the app did not write its file" launches 1
+xcrun simctl io "$udid" screenshot "$work/screen.png"
+[ -s "$work/screen.png" ] || fail "no screenshot"
+
+step "build and test a project with xcodebuild"
+mkdir -p "$work/Package/Sources/Lib" "$work/Package/Tests/LibTests"
+cat >"$work/Package/Package.swift" <<'SWIFT'
+// swift-tools-version:5.9
+import PackageDescription
+let package = Package(name: "Lib", platforms: [.iOS(.v16)], products: [.library(name: "Lib", targets: ["Lib"])],
+                      targets: [.target(name: "Lib"), .testTarget(name: "LibTests", dependencies: ["Lib"])])
+SWIFT
+echo 'public let answer = 42' >"$work/Package/Sources/Lib/Lib.swift"
+cat >"$work/Package/Tests/LibTests/LibTests.swift" <<'SWIFT'
+import XCTest
+import Lib
+final class LibTests: XCTestCase { func testAnswer() { XCTAssertEqual(answer, 42) } }
+SWIFT
+(cd "$work/Package" && xcodebuild test -quiet -scheme Lib -destination "id=$udid")
+find "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 1 -name 'Package-*' -o -maxdepth 1 -name 'Lib-*' | grep . || fail "no build data on the disk"
+
+step "unplug the disk while the simulator runs"
+xcrun simctl bootstatus "$udid" -b
+"$bin" mounts flush >/dev/null
+sleep 6
+hdiutil detach -quiet -force "$ssd"
+wait_for 180 "the dead simulator folder was not released" unmounted
+if (echo stray >"$devices/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
+if xcrun simctl boot "$udid" 2>"$work/absent"; then fail "a simulator started without the disk"; fi
+cat "$work/absent"
+
+step "reconnect and use the same simulator again"
+connect
+wait_for 180 "the simulator folder did not come back" mounted
+listed() { xcrun simctl list devices 2>/dev/null | grep -Fq "$udid"; }
+wait_for 60 "the simulator is not listed after reconnecting" listed
+wait_for 60 "status is not ready" "$bin" mounts status
+xcrun simctl bootstatus "$udid" -b
+xcrun simctl launch "$udid" "$bundle"
+wait_for 60 "the app lost its data" launches 2
+
+step "eject the disk while the simulator runs"
+"$bin" eject
+unmounted || fail "still mounted after eject"
+mount | grep -F " on $ssd (" && fail "the disk is still there after eject"
+connect
+wait_for 180 "the simulator folder did not come back after eject" mounted
+
+step "restore to the internal disk"
+"$bin" mounts restore --unload
+unmounted || fail "still mounted after restore"
+grep -Fxq kept "$devices/$kept/data/Documents/marker" || fail "restore lost data"
+wait_for 60 "the simulator is not listed after restore" listed
+hdiutil detach -quiet "$ssd"
+xcrun simctl bootstatus "$udid" -b
+xcrun simctl launch "$udid" "$bundle"
+wait_for 60 "the app lost its data after restore" launches 3
+xcrun simctl shutdown "$udid"
+step "simulator verification passed"
