@@ -116,10 +116,11 @@ extension MountActions {
     /// install. Its old copy gets another name first, and stays.
     private func setAside(_ id: String, _ config: StorageConfig) -> (command: String, note: String)? {
         guard !localFolderIsEmpty(id, config), let image = filesOnSSD(id, config, nil), image.hasSuffix(".sparsebundle") else { return nil }
-        let base = image.dropLast(".sparsebundle".count)
-        let names = [base + "-old.sparsebundle"] + (2...99).map { base + "-old-\($0).sparsebundle" }
-        guard let free = names.first(where: { ((try? StorageTransfer.info(String($0))) ?? nil) == nil }) else { return nil }
-        return ("mv \(image.shellQuoted) \(String(free).shellQuoted) && ",
+        let base = String(image.dropLast(".sparsebundle".count)) + "-old"
+        let endings: [String] = [""] + (2...99).map { "-\($0)" }
+        let names: [String] = endings.map { base + $0 + ".sparsebundle" }
+        guard let free = names.first(where: { !fileManager.fileExists(atPath: $0) }) else { return nil }
+        return ("mv \(image.shellQuoted) \(free.shellQuoted) && ",
                 "  This keeps the older copy on the SSD at \(free). Delete it after you check your files.")
     }
 

@@ -145,6 +145,7 @@ extension XcodesCompatibilityActions {
             let images = ((try? fileManager.contentsOfDirectory(atPath: target)) ?? []).filter { $0.lowercased().hasSuffix(".dmg") }
             return ["Runtime installer downloaded to \(target)"]
                 + images.map { "To install it on the internal disk: xcodebuild -importPlatform \((target + "/" + $0).shellQuoted)" }
+                + Self.internalRuntimes
         }
         guard try storage(given, apps: true) == config else { throw CommandError("storage changed during download") }
         let archives = try StorageTransfer.entries(target).filter { ["xip","aea"].contains(($0 as NSString).pathExtension.lowercased()) }
@@ -152,9 +153,27 @@ extension XcodesCompatibilityActions {
               try StorageTransfer.info(target + "/" + name).map({ $0.st_mode & S_IFMT == S_IFREG }) == true else {
             throw CommandError("expected exactly one regular XIP or AEA archive in \(target)")
         }
+        let before = LocalXcode.find(in: directory)
         try start(["install", version, "--path", target + "/" + name, "--directory", directory])
-        return plan
+        let new = LocalXcode.find(in: directory).filter { !before.contains($0) }.map { ($0 as NSString).lastPathComponent }
+        return plan + lastSteps(new, config)
     }
+
+    /// Printed, never run: the first launch can ask for an administrator, and a delete is final.
+    private func lastSteps(_ apps: [String], _ config: StorageConfig) -> [String] {
+        var lines: [String] = []
+        for app in apps {
+            let run = "  " + Self.runCommand(app, config)
+            lines.append("Last steps, with the SSD connected. The first can ask for your password, the second shows the simulator runtimes:")
+            lines += [run + "xcodebuild -runFirstLaunch", run + "xcrun simctl runtime list"]
+        }
+        lines += Self.internalRuntimes
+        if let notice = selectionNotice(config) { lines.append(notice) }
+        return lines
+    }
+
+    private static let internalRuntimes = ["Simulator runtimes that macOS installed use space on this Mac. To free it, find the ID with xcrun simctl runtime list, "
+        + "then run xcrun simctl runtime delete ID. An installer on the SSD can put it back: xcodebuild -importPlatform FILE.dmg"]
 
     private func verifyXcode(_ path: String) throws -> [String] {
         let plist = path + "/Contents/Info.plist"
@@ -227,7 +246,7 @@ extension XcodesCompatibilityActions {
             plan.append("To free its space: " + (kept.step.map { $0 + ", then " } ?? "")
                 + "macos-offload xcodes adopt \(path.shellQuoted) in a terminal")
         }
-        return plan
+        return plan + lastSteps([(dest as NSString).lastPathComponent], config)
     }
 
     public func importRuntime(_ source: String, config given: StorageConfig, dryRun: Bool) throws -> [String] {
@@ -288,7 +307,7 @@ extension XcodesCompatibilityActions {
                 }
                 guard try storage(given, apps: false) == config else { throw CommandError("storage changed during import") }
             }
-            return plan
+            return plan + Self.internalRuntimes
         }
         if dryRun { return try work() }
         return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)

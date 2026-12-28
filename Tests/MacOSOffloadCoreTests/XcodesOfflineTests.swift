@@ -379,7 +379,7 @@ func theStepsForAnotherRuntimeImageWorkInOrder(_ ids: [String], _ load: Bool) th
     if let profile {
         #expect(login.value.isEmpty && (try? String(contentsOfFile: rc, encoding: .utf8)) == "export KEEP=1\n")
         // That install stopped, so one without a mount stands in for it.
-        _ = try world.install(ComponentRequest(only: ["go"]))
+        _ = try world.install(ComponentRequest(profile: .yolo, only: ["runtime-installers"]))
         try follow(profile, c, world.actions, tool, load: false)
         #expect(login.value == c.xcodeRoot)
     }

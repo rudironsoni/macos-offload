@@ -41,9 +41,9 @@ public enum ShimTemplates {
         guard let root = argument(in: body, after: " --root ", before: " --home \(config.home.shellQuoted) \"$@\"") else { return false }
         let config = config.replacingRoot(root)
         if let original = self.toolPath(inShim: body) {
-            // Without the loop check it is from a build before 1.0.
-            return renderAll(config: config, toolPath: original).contains {
-                $0.name == name && ($0.body == body || $0.body.replacingOccurrences(of: loopCheck, with: "") == body)
+            // Without the loop check, or with another one, it is from a build before 1.0.
+            return renderAll(config: config, toolPath: original).contains { shim in
+                shim.name == name && [loopCheck, oldLoopCheck, ""].contains { shim.body.replacingOccurrences(of: loopCheck, with: $0) == body }
             }
         }
         // 0.3.3 lacked the marker. Accept only the exact old script, wherever that version was.
@@ -79,6 +79,20 @@ public enum ShimTemplates {
 
     /// The same check as in the tool: see `WrapperRunner.simctlVariable`.
     static let loopCheck = """
+      if [ "${\(WrapperRunner.simctlVariable):-}" = "$$" ]; then
+        echo 'xcrun: error: unable to find utility "simctl", not a developer tool or in PATH' >&2
+        select=', for example: sudo xcode-select -s /Applications/Xcode.app'
+        for app in /Applications/Xcode*.app(N/On); do
+          if [ -d "$app/Contents/Developer" ]; then select=": sudo xcode-select -s '$app'"; fi
+        done
+        echo "Select an Xcode$select" >&2
+        exit 72
+      fi
+      export \(WrapperRunner.simctlVariable)=$$
+
+    """
+
+    private static let oldLoopCheck = """
       if [ "${\(WrapperRunner.simctlVariable):-}" = "$$" ]; then
         echo 'xcrun: error: unable to find utility "simctl", not a developer tool or in PATH' >&2
         echo 'Select an Xcode: sudo xcode-select -s /Applications/Xcode.app' >&2

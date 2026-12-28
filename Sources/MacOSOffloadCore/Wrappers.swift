@@ -80,7 +80,8 @@ public struct WrapperRunner {
             mounts: (try? selection.get()) ?? ManagedMounts.catalogue(config: config),
             customDerivedData: { customDerivedData(arguments, config: config) },
             missingXcode: { Self.missingXcode(environment: ProcessInfo.processInfo.environment) },
-            selectedXcode: { Self.selectedXcode(environment: ProcessInfo.processInfo.environment) }
+            selectedXcode: { Self.selectedXcode(environment: ProcessInfo.processInfo.environment) },
+            managedXcodes: { managedXcodes($0, state: MountStateFactory.matching(runner)) }
         ) {
             _ = try selection.get()
             return try dryRun ? lookAtEnvironment(config: config) : prepareEnvironment(config: config)
@@ -97,7 +98,8 @@ public struct WrapperRunner {
     /// It is called only for commands that use the disk.
     /// `customDerivedData` is asked only when the disk is not ready, `missingXcode` only when an
     /// install has the Xcode apps on the disk and the command does not need the disk.
-    /// `selectedXcode` is asked when an install has the Xcode apps on the disk. Nil is not known.
+    /// `selectedXcode` is asked when the command needs an Xcode. Nil is not known.
+    /// `managedXcodes` only looks. Without another Xcode the only one there serves this command.
     public static func plan(
         _ kind: WrapperKind,
         arguments: [String],
@@ -107,6 +109,8 @@ public struct WrapperRunner {
         customDerivedData: () -> String? = { nil },
         missingXcode: () -> String? = { nil },
         selectedXcode: () -> String? = { nil },
+        managedXcodes: (StorageConfig) -> [String] = { _ in [] },
+        applications: String = "/Applications",
         prepare: () throws -> StorageConfig
     ) -> WrapperPlan {
         let executable = kind == .xcodebuild ? "/usr/bin/xcodebuild" : "/usr/bin/xcrun"
@@ -130,11 +134,23 @@ public struct WrapperRunner {
         let tool = ShimPolicy.toolName(kind, arguments: arguments)
         let simctlIndex = kind == .simctl ? 0 : (ShimPolicy.xcrunToolIndex(arguments) ?? 0)
         let usesXcodeApps = managed.contains { $0.id == "xcode-apps" }
-        let selected = tool == "xcodebuild" && need != .passThrough && usesXcodeApps ? selectedXcode() : nil
+        let isOpen = (environment["DEVELOPER_DIR"] ?? "").isEmpty && ShimPolicy.needsXcode(kind, arguments, tools: LocalXcode.tools)
+        let selected = isOpen || usesXcodeApps ? selectedXcode() : nil
+        let hasNoXcode = isOpen && LocalXcode.isMissing(selected, applications: applications)
         let needsXcode = tool == "xcodebuild" && need != .passThrough && usesXcodeApps
-            && !isOnThisMac(selected, config: config)
+            && (hasNoXcode || !isOnThisMac(selected, config: config))
         if needsXcode { need = .requiresStorage }
         guard need != .passThrough else {
+            let found = hasNoXcode ? managedXcodes(config) : []
+            if found.count == 1 {
+                return .exec(executable: executable, arguments: toolArguments, environment: developerDir(found[0]), warning: nil)
+            }
+            if found.count > 1 {
+                guard tool == "xcrun" else { return severalXcodes(found, tool: tool, kind, arguments, config) }
+                let names = found.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
+                return .exec(executable: executable, arguments: toolArguments, environment: [:],
+                             warning: "macos-offload: several Xcodes are on the external disk (\(names)). To use one: macos-offload xcodes run APP -- xcrun ...")
+            }
             guard usesXcodeApps, let line = missingXcode() else { return untouched }
             return .exec(executable: executable, arguments: toolArguments, environment: [:], warning: line)
         }
@@ -177,7 +193,7 @@ public struct WrapperRunner {
             // configuration or a full volume keep their own exit code and get other advice.
             let diskIsAway = message.hasPrefix(MountActions.rootUnavailable)
             if needsXcode, diskIsAway {
-                return .refuse(message: xcodeRefusal(tool: tool, reason: reason, selected: selected, environment: environment), exitCode: 69)
+                return .refuse(message: xcodeRefusal(tool: tool, reason: reason, selected: selected, environment: environment, applications: applications), exitCode: 69)
             }
             return .refuse(
                 message: refusal(
@@ -190,6 +206,11 @@ public struct WrapperRunner {
                 exitCode: diskIsAway ? 69 : (error as? CommandError)?.exitCode ?? 70
             )
         }
+
+        // Only now is the image of the Xcode apps mounted.
+        let found = hasNoXcode ? managedXcodes(ready) : []
+        if found.count > 1 { return severalXcodes(found, tool: tool, kind, arguments, config) }
+        if found.count == 1 { added.merge(developerDir(found[0])) { $1 } }
 
         var finalArguments = toolArguments
         if tool == "simctl", managed.contains(where: \.readOnlyRuntime),
@@ -206,6 +227,41 @@ public struct WrapperRunner {
         return .exec(executable: executable, arguments: finalArguments, environment: added, warning: nil)
     }
 
+    private static func developerDir(_ app: String) -> [String: String] { ["DEVELOPER_DIR": app + "/Contents/Developer"] }
+
+    private static func severalXcodes(_ apps: [String], tool: String, _ kind: WrapperKind, _ arguments: [String], _ config: StorageConfig) -> WrapperPlan {
+        let start: [String]
+        switch kind {
+        case .xcodebuild: start = ["xcodebuild"]
+        case .simctl: start = ["xcrun", "simctl"]
+        case .xcrun: start = ["xcrun"]
+        }
+        let words = (start + arguments).map(\.shellQuoted).joined(separator: " ")
+        let lines = apps.map { app in
+            "  " + XcodesCompatibilityActions.runCommand((app as NSString).lastPathComponent, config) + words
+        }
+        return .refuse(message: """
+        macos-offload: \(tool) was not started.
+        No Xcode on this Mac is selected, and several are on the external disk. Choose one for this command:
+        \(lines.joined(separator: "\n"))
+        """, exitCode: 72)
+    }
+
+    /// The Xcodes that this install keeps on the disk, while the right disk is there. Changes
+    /// nothing. Runs only before a command that the Command Line Tools cannot do.
+    func managedXcodes(_ config: StorageConfig, state: any MountStateReading) -> [String] {
+        guard let saved = (try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)).flatMap({ $0 }),
+              let uuid = try? URL(fileURLWithPath: config.root).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString,
+              uuid.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame,
+              let directory = try? config.appsDirectory() else { return [] }
+        if directory == config.appMount {
+            let actions = MountActions(runner: runner, fileManager: fileManager, state: state)
+            let mounts = Components.mounts(ids: ["xcode-apps"], config: config)
+            guard (try? actions.verifiedMountedIDs(mounts: mounts)) != nil else { return [] }
+        }
+        return LocalXcode.find(in: directory)
+    }
+
     private static func isOnThisMac(_ folder: String?, config: StorageConfig) -> Bool {
         guard let folder, FileManager.default.fileExists(atPath: folder) else { return false }
         return ![config.root, config.appMount].contains { PathMatching.isDescendant(folder, of: $0) }
@@ -217,7 +273,17 @@ public struct WrapperRunner {
         return try? FileManager.default.destinationOfSymbolicLink(atPath: link)
     }
 
-    private static func xcodeRefusal(tool: String, reason: String, selected: String?, environment: [String: String]) -> String {
+    private static func xcodeRefusal(tool: String, reason: String, selected: String?, environment: [String: String],
+                                     applications: String) -> String {
+        let xcode = "For xcodebuild select an Xcode that is on this Mac" + LocalXcode.selectLine(in: applications)
+        if selected.map(LocalXcode.isTools) == true {
+            return """
+            macos-offload: \(tool) was not started.
+            Reason: \(reason)
+            The Xcode apps of this install are on the external disk, and the selected Command Line Tools have no xcodebuild.
+            Connect the disk and run the command again. \(xcode)
+            """
+        }
         let fromVariable = environment["DEVELOPER_DIR"].map { !$0.isEmpty } ?? false
         return """
         macos-offload: \(tool) was not started.
@@ -225,8 +291,7 @@ public struct WrapperRunner {
         The Xcode apps of this install are on the external disk\(selected.map { ", and the selected Xcode is not on this Mac: \($0)" } ?? "").
         Connect the disk and run the command again. Until then you can select something on this Mac:\(fromVariable ? "\n  unset DEVELOPER_DIR" : "")
           \(XcodesCompatibilityActions.recovery)
-        This brings back git and the compilers, but has no xcodebuild. For xcodebuild select an Xcode that is on this Mac:
-          sudo xcode-select -s /Applications/Xcode.app
+        This brings back git and the compilers, but has no xcodebuild. \(xcode)
         """
     }
 
@@ -267,12 +332,12 @@ public struct WrapperRunner {
 
     /// Without a simctl in the selected developer folder xcrun takes the one on PATH, which is
     /// the wrapper. The first line is what xcrun says when there is none.
-    static func noSimctl(environment: [String: String]) -> String {
+    static func noSimctl(environment: [String: String], applications: String = "/Applications") -> String {
         let folder = environment["DEVELOPER_DIR"].flatMap { $0.isEmpty ? nil : $0 }
         return """
         xcrun: error: unable to find utility "simctl", not a developer tool or in PATH
         macos-offload: simctl comes with Xcode, and \(folder.map { "DEVELOPER_DIR is \($0)" } ?? "the selected developer folder has none").
-        \(folder == nil ? "Select" : "Run unset DEVELOPER_DIR. If that is not enough, select") an Xcode: sudo xcode-select -s /Applications/Xcode.app
+        \(folder == nil ? "Select" : "Run unset DEVELOPER_DIR. If that is not enough, select") an Xcode\(LocalXcode.selectLine(in: applications))
         If your Xcode is on the external disk, connect the disk first.
         """
     }
@@ -377,6 +442,36 @@ public struct WrapperRunner {
             execve(shell, [shell] + argv + [nil], envp + [nil])
         }
         throw CommandError("exec failed for \(executable): \(String(cString: strerror(errno)))")
+    }
+}
+
+/// What this Mac has without the external disk.
+enum LocalXcode {
+    static let tools = "/Library/Developer/CommandLineTools"
+
+    static func isTools(_ folder: String) -> Bool { PathMatching.same(folder, tools) }
+
+    /// The Xcode apps in a folder. A link can lead to the disk, and Xcodes.app is another program.
+    static func find(in folder: String) -> [String] {
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []).sorted()
+        return names.filter { $0.hasSuffix(".app") && !$0.hasPrefix(".") }.map { folder + "/" + $0 }.filter { app in
+            guard let node = (try? StorageTransfer.info(app)).flatMap({ $0 }), node.st_mode & S_IFMT == S_IFDIR else { return false }
+            return FileManager.default.fileExists(atPath: app + "/Contents/Developer")
+        }
+    }
+
+    /// Without a selection Apple's tools use Xcode.app, and otherwise the Command Line Tools.
+    static func isMissing(_ selected: String?, applications: String) -> Bool {
+        let folder = selected ?? applications + "/Xcode.app/Contents/Developer"
+        return isTools(folder) || !FileManager.default.fileExists(atPath: folder)
+    }
+
+    /// Goes behind "Select an Xcode".
+    static func selectLine(in applications: String) -> String {
+        guard let app = find(in: applications).first(where: { ($0 as NSString).lastPathComponent.hasPrefix("Xcode") }) else {
+            return ", for example: sudo xcode-select -s /Applications/Xcode.app"
+        }
+        return ": sudo xcode-select -s " + app.shellQuoted
     }
 }
 

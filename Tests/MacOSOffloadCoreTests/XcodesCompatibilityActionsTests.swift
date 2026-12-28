@@ -53,7 +53,7 @@ import Testing
     ).doctor(config: config, requireXcodes: false, strict: false)
 
     #expect(report.passed)
-    #expect(report.warningCount == 3)
+    #expect(report.warningCount == 4)
     #expect(report.checks.contains { $0.status == .warn && $0.label == "xcodes executable is optional" })
     #expect(report.checks.contains { $0.status == .pass && $0.label == "External Xcode applications directory exists" })
     #expect(report.checks.contains { $0.status == .pass && $0.label == "simctl runtimes has available runtimes" })

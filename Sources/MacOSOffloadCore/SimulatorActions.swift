@@ -344,7 +344,12 @@ public struct SimulatorActions {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
-        return output.isEmpty ? "simctl command failed" : output
+        guard output.range(of: #"\bCode=513\b|stuck in creation"#, options: .regularExpression) != nil else {
+            return output.isEmpty ? "simctl command failed" : output
+        }
+        // The service that writes the simulators is a program of its own for macOS.
+        return output + "\nmacOS privacy probably keeps the simulator service from the SSD. Open System Settings > Privacy & Security, "
+            + "allow your terminal and macos-offload under Files & Folders or Full Disk Access, restart the Mac and try again"
     }
 }
 
