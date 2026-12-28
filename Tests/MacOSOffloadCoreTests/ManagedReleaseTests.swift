@@ -236,6 +236,7 @@ func aBusyImageStopsNoCommand(_ command: String) throws {
         refusals.update { $0.removeFirst() }
         return ProcessResult(exitCode: 1, stdout: "", stderr: refusal)
     }
+    world.ejectPatience = MountActions().ejectPatience
     let config = world.config
     _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
     refusals.update { $0 = ["Resource busy", "Volume failed to eject"] }
@@ -253,6 +254,7 @@ func aBusyImageStopsNoCommand(_ command: String) throws {
 /// One busy image used up the whole time before sleep. The others stayed attached, and nothing was reported.
 @Test func aBusyImageLeavesTimeForTheOthersBeforeSleep() throws {
     let world = try ComponentWorld()
+    world.ejectPatience = MountActions().ejectPatience
     _ = try world.install(ComponentRequest(only: ["archives", "previews", "device-support"]))
     let first = try #require(Components.mounts(ids: ["archives", "previews", "device-support"], config: world.config).detachOrder.first)
     world.failEject = [first.id]

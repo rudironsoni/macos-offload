@@ -278,13 +278,8 @@ final class AgentLifecycle {
                     try record()
                     let prep = EjectPreparation(runner: actions.runner, profiles: mounts.profileArguments(current))
                     let busy = try prep.busyComponents()
-                    let ordered = active.detachOrder
-                    for (index, mount) in ordered.enumerated() {
-                        // One image in use must leave time for the others and for the last flush.
-                        var actions = actions
-                        if let left = try PowerWindow.limit(nil) {
-                            actions.ejectPatience = min(actions.ejectPatience, left / Double(2 * (ordered.count - index)))
-                        }
+                    for mount in active.detachOrder {
+                        try PowerWindow.check()
                         let prefix = mount.readOnlyRuntime ? "read-only" : "flushed"
                         do {
                             if mount.isRuntime || mount.id == "xcode-apps" {

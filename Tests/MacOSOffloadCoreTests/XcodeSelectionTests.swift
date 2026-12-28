@@ -320,7 +320,7 @@ private func login(_ value: LockedBox<String>, _ more: @escaping EngineRunner.Ha
     let value = LockedBox("")
     let runner = login(value) { exe, args in
         guard exe == "/usr/sbin/diskutil", args.first == "info" else { return nil }
-        return ok("   Volume UUID:               AAAA-1111\n" + (args.last == "AAAA-1111" ? "   Mount Point:               \(volume)\n" : ""))
+        return diskInfo(args.last == "AAAA-1111" ? ["VolumeUUID": "AAAA-1111", "MountPoint": volume] : ["VolumeUUID": "AAAA-1111"])
     }
     let tool = mac.tool(runner)
     // Named by the user, and as the saved install names it.
