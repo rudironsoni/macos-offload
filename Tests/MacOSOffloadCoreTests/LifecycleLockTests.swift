@@ -18,7 +18,8 @@ import Testing
     let error = #expect(throws: CommandError.self) { try LifecycleLock(config: config).acquire(timeoutSeconds: 0) }
     #expect(error?.exitCode == 75)
     // A second try of the holder would wait for itself.
-    #expect(throws: CommandError.self) { try lock.acquire(timeoutSeconds: 0) }
+    let again = #expect(throws: CommandError.self) { try lock.acquire(timeoutSeconds: 0) }
+    #expect(again?.message.contains("already holds") == true)
     #expect(!isFree())
 
     lock.release()

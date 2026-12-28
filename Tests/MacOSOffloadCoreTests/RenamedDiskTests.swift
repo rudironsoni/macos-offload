@@ -262,10 +262,14 @@ func aRealDiskCanGetAnotherNameWhileItIsInUse() throws {
     let snapshot = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)
     #expect(snapshot?.state == .ready && snapshot?.rootPath == new && snapshot?.mountedIDs.sorted() == ids)
 
-    let current = actions.effectiveConfig(config)
-    let flushed = try MountFlusher().flush(config: current)
+    let flushed = try MountFlusher().flush(config: actions.effectiveConfig(config))
     #expect(flushed.map(\.path) == mounts.map(\.mountPoint) + [new] && flushed.allSatisfy { $0.error == nil })
-    let outcomes = try actions.release.release(ManagedMounts.installed(config: current), deadline: .now + .seconds(20))
-    #expect(outcomes.count == 2 && outcomes.allSatisfy { $0.error == nil })
+    _ = try actions.uninstall(components: ComponentRequest(only: ["archives"]), config: StorageConfig(root: new, home: config.home), dryRun: false)
+    #expect(try actions.state.attachments().attachments(under: "/Volumes/" + name).count == 1)
+    // An install that added previews and stopped after its image was mounted.
+    let saved = try #require(try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default))
+    let mount = try #require(mounts.first { $0.id == "previews" })
+    try MountOperation(kind: .install, config: config, uuid: saved.volumeUUID, previous: saved, mounts: [mount], table: []).save(config)
+    _ = try actions.recover(config: config, dryRun: false)
     #expect(try actions.state.attachments().attachments(under: "/Volumes/" + name).isEmpty)
 }

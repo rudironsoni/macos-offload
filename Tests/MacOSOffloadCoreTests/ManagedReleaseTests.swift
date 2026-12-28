@@ -136,6 +136,20 @@ private let soon = Duration.seconds(5)
     #expect(reported.value.sorted() == outcomes.map(\.id).sorted())
 }
 
+/// One at a time, so that the failure is there before the others start.
+@Test func aFailureBeforeTheOthersDoesNotStopThem() throws {
+    let world = try ReleaseWorld(["archives", "previews", "runtimes", "xcode-apps"])
+    let first = try #require(world.mounts.detachOrder.first)
+    var engine = world.engine { mount in
+        if mount.id == first.id { throw CommandError("cannot read the disk") }
+        return nil
+    }
+    engine.width = 1
+    let outcomes = engine.release(world.mounts, deadline: .now + soon)
+    #expect(outcomes.filter { $0.error != nil }.map(\.id) == [first.id])
+    #expect(try world.state.attachments().map(\.imagePath) == [first.imagePath])
+}
+
 /// Simulators read their runtimes and Xcode. Closing those first would cut them off.
 @Test func aBusySimulatorFolderKeepsItsProviders() throws {
     let world = try ReleaseWorld(["archives", "devices", "runtimes", "xcode-apps"])
