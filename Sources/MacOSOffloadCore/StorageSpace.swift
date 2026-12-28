@@ -35,9 +35,10 @@ public struct StorageSpace: Codable, Equatable, Sendable {
         if abs(gain) >= 1_000_000 {
             line = now + ", \(DiskUsage.text(abs(gain))) \(gain > 0 ? "more" : "less") than before."
         }
-        // Clones and Time Machine snapshots keep blocks that no file uses any more.
-        if moved >= 100_000_000, gain < moved / 2 {
-            line += " \(DiskUsage.text(moved)) moved. Other programs and Time Machine snapshots also change the free space."
+        // Snapshots keep the blocks of files that are gone.
+        if moved >= 100_000_000, gain < moved / 4 * 3 {
+            line += " \(DiskUsage.text(moved)) moved. Local snapshots of macOS can hold the rest until macOS removes them, "
+                + "usually within a day. To see them: tmutil listlocalsnapshots /"
         }
         return line
     }

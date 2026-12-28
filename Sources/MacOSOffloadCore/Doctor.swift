@@ -32,6 +32,8 @@ public struct DoctorCheck: Codable, Equatable, Sendable {
 public struct DoctorReport: Codable, Equatable, Sendable {
     public let checks: [DoctorCheck]
     public internal(set) var space: StorageSpace?
+    /// Only read when simctl is checked.
+    public internal(set) var runtimes: SimulatorRuntimeSpace?
 
     public var failureCount: Int {
         checks.filter { $0.status == .fail }.count
@@ -115,7 +117,11 @@ public struct Doctor {
             checks += actions.mountChecks(config: config, scope: strict ? .all : .user, includeLaunchd: strict || saved != nil,
                                           unavailable: &unavailable)
         }
-        if saved != nil { checks += actions.writeChecks(config: config) }
+        if let saved {
+            checks += actions.writeChecks(config: config)
+            checks += XcodeLocations.places(saved.components ?? Components.classicIDs, config: config, runner: runner)
+                .map { DoctorCheck(.warn, "Xcode is set to another folder", detail: $0) }
+        }
 
         if requireShims {
             for (path, name) in [(config.xcrunShim, "xcrun"), (config.simctlShim, "simctl"), (config.xcodebuildShim, "xcodebuild")] {
@@ -135,11 +141,13 @@ public struct Doctor {
 
         var report = DoctorReport(checks: checks)
         report.space = actions.space(config: config, unavailable: unavailable)
+        if validateSimctl, !onlyTools { report.runtimes = SimulatorRuntimeSpace.read(runner) }
         guard saved != nil, report.passed else { return report }
         // This run is the check that the macOS update asked for.
         try? DoctorRecord.write(given)
         var current = DoctorReport(checks: checks.filter { $0.label != MountActions.macOSUpdated })
         current.space = report.space
+        current.runtimes = report.runtimes
         return current
     }
 

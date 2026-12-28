@@ -203,6 +203,9 @@ extension MountActions {
         let empty = new.filter { !used.contains($0) }
         if !used.isEmpty { plan.lines.append("  Use the files that are already on the SSD: \(used.joined(separator: ", "))") }
         if !empty.isEmpty { plan.lines.append("  Start empty on the SSD: \(empty.joined(separator: ", "))") }
+        let affected = target.filter { moved.contains($0) || new.contains($0) }
+        plan.lines += XcodeLocations.places(affected, config: config, runner: runner)
+        plan.lines += [Components.copiesNotice(new, home: config.home), Components.unplugNotice(affected)].compactMap { $0 }
         guard !moved.isEmpty, policy != .requireChoice else { return plan }
         plan.lines.append(Self.effort(plan.bytes))
         if let notice = Components.backupNotice(moved) { plan.lines.append(notice) }

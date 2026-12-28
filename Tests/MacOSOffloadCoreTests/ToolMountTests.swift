@@ -186,7 +186,7 @@ func aToolFolderIsMadeAndLocked(id: String) throws {
 func onlyRebuildableImagesAreLeftOutOfBackups() throws {
     let disk = try DisposableDisk()
     defer { disk.close() }
-    let rebuildable: Set<String> = ["derived-data", "device-support", "previews", "test-devices"]
+    let rebuildable: Set<String> = ["derived-data", "device-support", "device-support-watchos", "previews", "test-devices"]
     let ids = Array(rebuildable) + ["devices", "archives", "rustup", "android-avd"]
     _ = try disk.install(ids)
     for mount in Components.mounts(ids: ids, config: disk.config) {

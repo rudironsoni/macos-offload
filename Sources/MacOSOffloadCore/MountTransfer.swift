@@ -85,6 +85,8 @@ extension MountActions {
         }
         try journal.save(config)
         var cleared: [String] = []
+        var growth: [String] = []
+        var speed = CopySpeed()
         do {
             for mount in sources {
                 let path = mount.mountPoint
@@ -95,7 +97,7 @@ extension MountActions {
                 try journal.save(config)
                 try fileManager.createDirectory(atPath: backup, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 report("Copy", mount, "to the SSD", of: sources)
-                try StorageTransfer.copy(path, to: backup)
+                speed = try speed + StorageTransfer.copy(path, to: backup)
                 try "id=\(mount.id)\nmountPoint=\(path)\nbackup=\(backup)\n".write(toFile: backup + ".manifest", atomically: true, encoding: .utf8)
                 try requireIdle(config, moving: [mount.id])
                 let current = try state.mounts()
@@ -118,7 +120,10 @@ extension MountActions {
                         try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
                         _ = try verifiedMountedIDs(mounts: [mount])
                     }
-                    try StorageTransfer.verify(journal.stage(mount), backup)
+                    let stage = journal.stage(mount)
+                    try StorageTransfer.verify(stage, backup)
+                    let copy = policy == .migrate ? mount.mountPoint : backup
+                    if let note = StorageTransfer.growthNote(mount.id, source: stage, copy: copy) { growth.append(note) }
                 }
                 try SystemVolumeSyncer().sync(mountPoint: config.root)
                 // From here on the agent can stop, so recovery has to know about it.
@@ -126,7 +131,8 @@ extension MountActions {
                 try journal.save(config)
                 return try finish()
             }
-            actions += cleared
+            actions += cleared + growth
+            if let line = speed.line { actions.append(line) }
             try journal.finish(config)
             committed()
         } catch {
@@ -259,6 +265,7 @@ extension MountActions {
                     try journal.save(config)
                     report("Copy", mount, "to this Mac", of: mounts.filter { !$0.readOnlyRuntime })
                     try StorageTransfer.copy(mount.mountPoint, to: stage, fromImage: true)
+                    if let note = StorageTransfer.growthNote(mount.id, source: mount.mountPoint, copy: stage) { plans.append(note) }
                 }
                 try requireRestorable()
                 _ = try verifiedMountedIDs(mounts: mounts)

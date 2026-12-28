@@ -190,6 +190,10 @@ public enum Components {
                 volumeName: "XcodeDeviceSupport", defaultSize: "200g", requiredOwner: "user", requiredMode: "0755"
             )]
         },
+        otherDeviceSupport("watchos", "watchOS", "Watch", "an Apple Watch"),
+        otherDeviceSupport("tvos", "tvOS", "TV", "an Apple TV"),
+        otherDeviceSupport("visionos", "visionOS", "Vision", "an Apple Vision Pro"),
+        otherDeviceSupport("macos", "macOS", "Mac", "another Mac"),
         Component(
             id: "previews",
             title: "SwiftUI preview data",
@@ -252,6 +256,50 @@ public enum Components {
     /// Not pnpm, which can use more space on this Mac than before.
     public static let optionalForSetup = ["rustup", "jetbrains", "npm", "uv-python", "mise", "nvm", "android-sdk", "android-avd",
                                           "playwright", "huggingface", "ollama", "colima"]
+
+    /// Like `device-support`. Xcode keeps a folder for each platform that it can debug on a device.
+    private static func otherDeviceSupport(_ id: String, _ platform: String, _ name: String, _ device: String) -> Component {
+        Component(id: "device-support-" + id, title: platform + " device support files", tier: .standard,
+                  whenUnplugged: "Xcode cannot prepare \(device) for development until the disk is back", data: .rebuildable) { config in
+            [ManagedMount(id: "device-support-" + id, scope: .user,
+                imagePath: "\(config.xcodeRoot)/XcodeDefaults/\(platform)DeviceSupport.sparsebundle",
+                mountPoint: "\(config.home)/Library/Developer/Xcode/\(platform) DeviceSupport",
+                volumeName: "Xcode\(name)DeviceSupport", defaultSize: "200g", requiredOwner: "user", requiredMode: "0755")]
+        }
+    }
+
+    /// Parts that hold the disk of a virtual machine.
+    private static let virtualMachines = ["orbstack", "docker", "colima", "android-avd"]
+    /// Stores that link or clone their files into projects, which only works on one disk.
+    private static let sharedStores = ["uv", "bun", "pnpm"]
+
+    /// What to know before the component goes to the SSD.
+    public static func note(_ id: String) -> String? {
+        if virtualMachines.contains(id) {
+            return "One unplug while it runs can destroy its virtual disk and everything in it. Quit it before you unplug, and keep a backup on another disk."
+        }
+        guard sharedStores.contains(id) else { return nil }
+        return "Projects on this Mac get full copies of its files, because files cannot be shared between two disks. "
+            + "That can use more space here. To leave it out, add --except \(id)."
+    }
+
+    static func unplugNotice(_ ids: [String]) -> String? {
+        let machines = ids.filter(virtualMachines.contains)
+        guard !machines.isEmpty else { return nil }
+        return "One unplug while it runs can destroy the virtual disk of \(machines.joined(separator: " or ")) and everything in it. "
+            + "Quit it before you unplug, and keep a backup on another disk."
+    }
+
+    /// For the stores that are in use. The others have no project to copy to.
+    static func copiesNotice(_ ids: [String], home: String) -> String? {
+        let folders = ["uv": home + "/.cache/uv", "bun": home + "/.bun/install/cache"]
+        let used = ids.filter { id in
+            sharedStores.contains(id) && folders[id].map { FileManager.default.fileExists(atPath: $0) } != false
+        }
+        guard !used.isEmpty else { return nil }
+        return "Projects on this Mac get full copies of files from \(used.joined(separator: " and ")), because files cannot be shared between two disks. "
+            + "That can use more space here. To leave them out, add --except \(used.joined(separator: ","))"
+    }
 
     /// A folder of another tool, mounted at the place where that tool looks for it.
     private static func toolFolder(_ id: String, _ title: String, _ folder: String, image: String, size: String,
@@ -382,4 +430,5 @@ public struct ComponentStatus: Codable, Equatable, Sendable {
     public var testedMacOS: [Int] = []
     /// The user keeps it on this Mac.
     public var pinned: Bool = false
+    public var note: String?
 }
