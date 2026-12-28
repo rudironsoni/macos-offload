@@ -182,8 +182,10 @@ private func save(_ config: StorageConfig, _ ids: [String] = ["devices", "derive
 private let ownLookup = "xcrun_nocache=1"
 private let commandLineTools = ["DEVELOPER_DIR=/Library/Developer/CommandLineTools", ownLookup]
 
+private let hasCommandLineTools = FileManager.default.fileExists(atPath: "/Library/Developer/CommandLineTools")
+
 /// xcrun then takes the first simctl on PATH, which is the wrapper.
-@Test(arguments: ["no install", "disk away", "disk there"])
+@Test(.enabled(if: hasCommandLineTools), arguments: ["no install", "disk away", "disk there"])
 func simctlWithoutAnXcodeStopsAtOnce(_ state: String) throws {
     let (tool, c) = try lab()
     try install(c, tool)
@@ -199,7 +201,7 @@ func simctlWithoutAnXcodeStopsAtOnce(_ state: String) throws {
     }
 }
 
-@Test(arguments: [true, false])
+@Test(.enabled(if: hasCommandLineTools), arguments: [true, false])
 func scriptWrappersStopAtOnceToo(_ hasTool: Bool) throws {
     let (tool, c) = try lab()
     try FileManager.default.createDirectory(atPath: c.shimDirectory, withIntermediateDirectories: true)
@@ -229,6 +231,37 @@ func scriptWrappersStopAtOnceToo(_ hasTool: Bool) throws {
     }
     let result = try start(["simctl", "outer"], c, ["DEVELOPER_DIR=" + c.home + "/Fake.app/Contents/Developer", ownLookup])
     #expect(result.code == 5 && result.out == "real outer\nreal middle\nreal inner\n", "\(result)")
+}
+
+@Test func theLoopMessageFitsWhatSelectedTheFolder() {
+    for environment in [[:], ["DEVELOPER_DIR": ""]] {
+        let text = WrapperRunner.noSimctl(environment: environment)
+        #expect(text.contains("Select an Xcode: sudo xcode-select -s") && !text.contains("DEVELOPER_DIR"))
+    }
+}
+
+// MARK: - the Xcode apps on the disk
+
+@Test func theLinksNameTheXcodeOnTheDiskAndUseOneOnThisMac() throws {
+    let (tool, c) = try lab()
+    try install(c, tool)
+    try save(c, ["xcode-apps"])
+    // Always with DEVELOPER_DIR, so that the Xcode of this Mac never starts.
+    let away = try start(["xcodebuild", "-list"], c, ["DEVELOPER_DIR=" + c.root + "/Xcode.app/Contents/Developer"])
+    #expect(away.code == 69 && away.err.contains(c.root + "/Xcode.app") && away.err.contains("unset DEVELOPER_DIR"), "\(away)")
+    #expect(!away.err.contains("derivedDataPath"))
+    let here = c.home + "/Xcode.app/Contents/Developer"
+    try FileManager.default.createDirectory(atPath: here, withIntermediateDirectories: true)
+    let build = try start(["xcodebuild", "-scheme", "App", "-derivedDataPath", "/tmp/dd", "build"], c, ["XCODE_SHIM_DRY_RUN=1", "DEVELOPER_DIR=" + here])
+    #expect(build.code == 0 && build.out.contains("/usr/bin/xcodebuild -scheme App"), "\(build)")
+}
+
+@Test func theSelectedXcodeComesFromTheVariableOrTheLink() throws {
+    let link = try engineTemporaryDirectory() + "/link"
+    #expect(WrapperRunner.selectedXcode(environment: [:], link: link) == nil)
+    try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "/A.app/Contents/Developer")
+    #expect(WrapperRunner.selectedXcode(environment: ["DEVELOPER_DIR": ""], link: link) == "/A.app/Contents/Developer")
+    #expect(WrapperRunner.selectedXcode(environment: ["DEVELOPER_DIR": "/B.app"], link: link) == "/B.app")
 }
 
 // MARK: - install-shims without an install
