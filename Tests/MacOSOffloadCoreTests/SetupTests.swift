@@ -287,7 +287,7 @@ func setupMovesAndRestoresRealFolders() throws {
     try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: config.root, volumeUUID: "AAAA-1111", volumeRelativePath: "offload", components: ["pip"]),
                                   config: config, fileManager: .default)
     let runner = EngineRunner { executable, _ in
-        executable == "/usr/sbin/diskutil" ? ProcessResult(exitCode: 0, stdout: "   Volume UUID:   AAAA-1111\n   Mount Point:   \(volume)\n   File System Personality:  APFS\n", stderr: "") : nil
+        executable == "/usr/sbin/diskutil" ? diskInfo(["VolumeUUID": "AAAA-1111", "MountPoint": volume, "FilesystemType": "apfs"]) : nil
     }
     var options = Setup.Options(toolPath: "/tmp/macos-offload")
     options.dryRun = true

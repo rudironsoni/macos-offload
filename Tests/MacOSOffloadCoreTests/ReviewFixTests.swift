@@ -90,7 +90,7 @@ private func failedRepair(_ world: ComponentWorld, busy: Bool = false) throws ->
     let config = StorageConfig(root: "/Volumes/macos-offload-test-\(UUID().uuidString)", home: home)
     let runner = EngineRunner { executable, arguments in
         executable == "/usr/sbin/diskutil" && arguments.first == "info"
-            ? ProcessResult(exitCode: 0, stdout: "Volume UUID: SSD\nMount Point: \(current)\n", stderr: "") : nil
+            ? diskInfo(["VolumeUUID": "SSD", "MountPoint": current]) : nil
     }
     try FileManager.default.createDirectory(atPath: config.applicationSupportDirectory, withIntermediateDirectories: true)
     let mounts = Components.mounts(ids: ["archives"], config: config)
@@ -354,7 +354,7 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
         config: configured, fileManager: .default)
     let runner = EngineRunner { executable, arguments in
         executable == "/usr/sbin/diskutil" && arguments.first == "info"
-            ? ProcessResult(exitCode: 0, stdout: "Volume UUID: SSD\nMount Point: \(current.root)\n", stderr: "") : nil
+            ? diskInfo(["VolumeUUID": "SSD", "MountPoint": current.root]) : nil
     }
     let shims = StorageActions(runner: runner)
     // Links carry no root. Only a script in another folder does.

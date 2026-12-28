@@ -457,7 +457,7 @@ final class ComponentWorld: @unchecked Sendable {
                 return nil
             }
             if arguments.first == "info", let target = arguments.last, state.isMounted(at: target) {
-                return ProcessResult(exitCode: 0, stdout: "   File System Personality:   APFS\n   Owners:                    Enabled\n", stderr: "")
+                return diskInfo(["FilesystemType": "apfs"])
             }
             return nil
         }
@@ -730,7 +730,7 @@ final class LiveState: MountStateReading, @unchecked Sendable {
     world.detachAll()
     let runner = EngineRunner { executable, args in
         if executable == "/usr/sbin/diskutil", args.first == "info" {
-            return ProcessResult(exitCode: 0, stdout: "   Volume UUID:               OTHER-UUID\n", stderr: "")
+            return diskInfo(["VolumeUUID": "OTHER-UUID"])
         }
         return nil
     }
@@ -1377,7 +1377,7 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     let wrong = LockedBox(false)
     let world = try ComponentWorld { exe, args in
         guard wrong.value, exe == "/usr/sbin/diskutil", args.first == "info" else { return nil }
-        return ProcessResult(exitCode: 0, stdout: "   Volume UUID: 99B67790-5353-455E-9B72-2F6A2B0DC4C8\n", stderr: "")
+        return diskInfo(["VolumeUUID": "99B67790-5353-455E-9B72-2F6A2B0DC4C8"])
     }
     _ = try world.install(ComponentRequest(only: ["archives"]))
     let agent = world.lifecycle()
@@ -1447,9 +1447,9 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     let world = try ComponentWorld { exe, args in
         guard exe == "/usr/sbin/diskutil", args.first == "info" else { return nil }
         if args.last == id && locked.value {
-            return ProcessResult(exitCode: 0, stdout: "   Volume UUID: \(id)\n   Locked: Yes\n   Mounted: No\n", stderr: "")
+            return diskInfo(["VolumeUUID": id, "Locked": true])
         }
-        return ProcessResult(exitCode: 0, stdout: "   Volume UUID: \(id)\n", stderr: "")
+        return diskInfo(["VolumeUUID": id])
     }
     _ = try world.install(ComponentRequest(only: ["archives"]))
     let agent = world.lifecycle()
@@ -1469,7 +1469,7 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     #expect(world.attached.isEmpty)
     #expect(try enginePermissions(path) == 0o555)
     #expect(!world.runner.commands.contains { $0.lowercased().contains("unlockvolume") })
-    #expect(world.runner.commands.contains { $0.hasSuffix("info \(id)") })
+    #expect(world.runner.commands.contains { $0.hasSuffix("info -plist \(id)") })
     locked.update { $0 = false }
     try FileManager.default.moveItem(atPath: offline, toPath: world.config.root)
     try agent.reconcile()

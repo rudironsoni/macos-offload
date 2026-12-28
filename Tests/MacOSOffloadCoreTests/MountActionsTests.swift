@@ -76,11 +76,7 @@ import Testing
             stdout: mountHdiutilOutput(config: config, only: ["devices"]),
             stderr: ""
         ),
-        "/usr/sbin/diskutil": ProcessResult(
-            exitCode: 0,
-            stdout: "File System Personality:  APFS\nOwners: Enabled\n",
-            stderr: ""
-        )
+        "/usr/sbin/diskutil": diskInfo(["FilesystemType": "apfs"])
     ])
 
     let report = MountActions(runner: runner).status(config: config, scope: .user)
@@ -103,16 +99,7 @@ import Testing
             stderr: ""
         ),
         "/usr/bin/hdiutil": ProcessResult(exitCode: 0, stdout: "", stderr: ""),
-        "/usr/sbin/diskutil": ProcessResult(
-            exitCode: 0,
-            stdout: """
-            File System Personality: APFS
-            Owners: Enabled
-            Protocol: USB
-            Device Location: External
-            """,
-            stderr: ""
-        )
+        "/usr/sbin/diskutil": diskInfo(["FilesystemType": "apfs", "BusProtocol": "USB", "Internal": false])
     ])
 
     let report = MountActions(runner: runner).status(config: config, scope: .user)
@@ -138,16 +125,7 @@ import Testing
             stderr: ""
         ),
         "/usr/bin/hdiutil": ProcessResult(exitCode: 0, stdout: "", stderr: ""),
-        "/usr/sbin/diskutil": ProcessResult(
-            exitCode: 0,
-            stdout: """
-            File System Personality: APFS
-            Owners: Enabled
-            Protocol: Disk Image
-            Device Location: External
-            """,
-            stderr: ""
-        )
+        "/usr/sbin/diskutil": diskInfo(["FilesystemType": "apfs", "BusProtocol": "Disk Image", "Internal": false])
     ])
 
     let report = MountActions(runner: runner).status(config: config, scope: .user)

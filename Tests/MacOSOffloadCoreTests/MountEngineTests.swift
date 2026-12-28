@@ -207,7 +207,7 @@ import Testing
         // Like the real tool: a plain folder is not a disk, a device node or mount point is.
         return target == config.root
             ? ProcessResult(exitCode: 1, stdout: "", stderr: "Could not find disk: \(target)")
-            : ProcessResult(exitCode: 0, stdout: "   Volume UUID:               REAL-UUID\n", stderr: "")
+            : diskInfo(["VolumeUUID": "REAL-UUID"])
     }
 
     #expect(throws: CommandError.self) {   // still fails later: nothing really mounts

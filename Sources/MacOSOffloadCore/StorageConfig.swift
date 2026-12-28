@@ -196,9 +196,7 @@ public enum RootResolver {
 
         if let volumeUUID,
            !volumeUUID.isEmpty,
-           let result = try? runner.run("/usr/sbin/diskutil", arguments: ["info", volumeUUID], environment: [:]),
-           result.succeeded,
-           let mountPoint = TextParsers.volumeMountPoint(fromDiskutilInfo: result.stdout),
+           let mountPoint = (try? VolumeInfo.read(volumeUUID, runner: runner))?.MountPoint,
            !mountPoint.isEmpty {
             return mountPoint
         }

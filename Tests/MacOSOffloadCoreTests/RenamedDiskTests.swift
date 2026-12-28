@@ -25,8 +25,7 @@ private struct RenamedWorld {
         runner = EngineRunner { executable, arguments in
             guard executable == "/usr/sbin/diskutil", let target = arguments.last else { return nil }
             if arguments.first == "info" {
-                let mountPoint = target == "AAAA-1111" ? "   Mount Point:               \(place.value)\n" : ""
-                return ProcessResult(exitCode: 0, stdout: "   Volume UUID:               AAAA-1111\n" + mountPoint, stderr: "")
+                return diskInfo(["VolumeUUID": "AAAA-1111", "MountPoint": target == "AAAA-1111" ? place.value : "/"])
             }
             let all = configs.flatMap { ManagedMounts.catalogue(config: $0) }
             if arguments.starts(with: ["image", "attach"]) { all.filter { $0.imagePath == target }.forEach(state.attach) }

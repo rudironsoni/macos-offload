@@ -76,44 +76,6 @@ public enum TextParsers {
             }
     }
 
-    public static func volumeName(fromDiskutilInfo output: String) -> String? {
-        value(forDiskutilKey: "Volume Name", in: output)
-    }
-
-    public static func volumeMountPoint(fromDiskutilInfo output: String) -> String? {
-        value(forDiskutilKey: "Mount Point", in: output)
-    }
-
-    static func volumeLocked(fromDiskutilInfo output: String) -> Bool {
-        value(forDiskutilKey: "Locked", in: output) == "Yes"
-            || value(forDiskutilKey: "FileVault", in: output)?.contains("(Locked)") == true
-    }
-
-    public static func volumeUUID(fromDiskutilInfo output: String) -> String? {
-        value(forDiskutilKey: "Volume UUID", in: output)
-    }
-
-    public static func fileSystemPersonality(fromDiskutilInfo output: String) -> String? {
-        value(forDiskutilKey: "File System Personality", in: output)
-            ?? value(forDiskutilKey: "Type (Bundle)", in: output)
-            ?? value(forDiskutilKey: "File System", in: output)
-    }
-
-    public static func isAPFS(fromDiskutilInfo output: String) -> Bool {
-        guard let value = fileSystemPersonality(fromDiskutilInfo: output) else {
-            return false
-        }
-        return value.localizedCaseInsensitiveContains("apfs")
-    }
-
-    public static func diskProtocol(fromDiskutilInfo output: String) -> String? {
-        value(forDiskutilKey: "Protocol", in: output)
-    }
-
-    public static func deviceLocation(fromDiskutilInfo output: String) -> String? {
-        value(forDiskutilKey: "Device Location", in: output)
-    }
-
     public static func hdiutilInfoContains(imagePath: String, mountPoint: String, in output: String) -> Bool {
         output
             .components(separatedBy: "================================================")

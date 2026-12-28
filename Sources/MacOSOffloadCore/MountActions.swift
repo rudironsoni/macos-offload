@@ -1302,21 +1302,14 @@ public struct MountActions {
               let relative = saved.volumeRelativePath ?? Self.relativePath(belowVolumes: saved.rootPath) else {
             return nil
         }
-        let result = try runner.run(
-            "/usr/sbin/diskutil",
-            arguments: ["info", saved.volumeUUID],
-            environment: [:],
-            timeoutSeconds: 30
-        )
-        guard result.succeeded,
-              TextParsers.volumeUUID(fromDiskutilInfo: result.stdout)?.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame else {
+        guard let volume = try VolumeInfo.read(saved.volumeUUID, runner: runner),
+              volume.VolumeUUID?.caseInsensitiveCompare(saved.volumeUUID) == .orderedSame else {
             return nil
         }
-        if TextParsers.volumeLocked(fromDiskutilInfo: result.stdout) {
+        if volume.Locked == true {
             throw CommandError("\(Self.lockedVolume): unlock the encrypted SSD in Finder or Disk Utility", exitCode: 69)
         }
-        guard let mountPoint = TextParsers.volumeMountPoint(fromDiskutilInfo: result.stdout),
-              mountPoint.hasPrefix("/") else {
+        guard let mountPoint = volume.MountPoint, mountPoint.hasPrefix("/") else {
             return nil
         }
         return relative.isEmpty ? mountPoint : "\(mountPoint)/\(relative)"
@@ -1348,13 +1341,7 @@ public struct MountActions {
             $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
         }
 
-        let result = try runner.run(
-            "/usr/sbin/diskutil",
-            arguments: ["info", device],
-            environment: [:],
-            timeoutSeconds: 30
-        )
-        let detectedUUID = result.succeeded ? TextParsers.volumeUUID(fromDiskutilInfo: result.stdout) : nil
+        let detectedUUID = try VolumeInfo.read(device, runner: runner)?.VolumeUUID
         guard let uuid = detectedUUID ?? (path.hasPrefix("/Volumes/") ? nil : "local:\(path)"), !uuid.isEmpty else {
             throw CommandError("cannot determine external volume UUID for \(path) (device \(device))", exitCode: 69)
         }
@@ -1874,14 +1861,11 @@ public struct MountActions {
     }
 
     private func isPhysicalExternalAPFS(_ mountPoint: String) -> Bool {
-        guard let result = try? runner.run("/usr/sbin/diskutil", arguments: ["info", mountPoint], environment: [:]),
-              result.succeeded,
-              TextParsers.isAPFS(fromDiskutilInfo: result.stdout) else {
+        guard let volume = try? VolumeInfo.read(mountPoint, runner: runner), volume.isAPFS else {
             return false
         }
 
-        let diskProtocol = TextParsers.diskProtocol(fromDiskutilInfo: result.stdout) ?? ""
-        let deviceLocation = TextParsers.deviceLocation(fromDiskutilInfo: result.stdout) ?? ""
+        let diskProtocol = volume.BusProtocol ?? ""
 
         if diskProtocol.localizedCaseInsensitiveContains("Disk Image") {
             return false
@@ -1892,7 +1876,7 @@ public struct MountActions {
             return true
         }
 
-        return !diskProtocol.isEmpty && deviceLocation.localizedCaseInsensitiveContains("External")
+        return !diskProtocol.isEmpty && volume.Internal == false
     }
 
     private func pathExists(_ path: String, label: String) -> DoctorCheck {

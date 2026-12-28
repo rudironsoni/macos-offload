@@ -280,13 +280,6 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
 
 // MARK: - creating an image
 
-@Test func theDeviceOfANewImageIsTheFirstWholeDiskInTheAttachOutput() {
-    #expect(DiskImageTool.firstDevice(in: "/dev/disk14          \tGUID_partition_scheme\n/dev/disk14s1\tApple_APFS\n") == "/dev/disk14")
-    #expect(DiskImageTool.firstDevice(in: "warning: something\n/dev/disk7\n") == "/dev/disk7")
-    #expect(DiskImageTool.firstDevice(in: "/dev/disk14s1\tApple_APFS\n") == nil)
-    #expect(DiskImageTool.firstDevice(in: "") == nil)
-}
-
 @Test func aFailedFormatReleasesTheDeviceAndRemovesTheHalfMadeImage() throws {
     let image = try engineTemporaryDirectory() + "/New.sparsebundle"
     let released = LockedBox(false)
@@ -353,9 +346,9 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
             return nil
         }
         // By UUID: where the volume is mounted. By device: the volume that holds the folder.
-        return arguments == ["info", "AAAA-1111"]
-            ? ProcessResult(exitCode: 0, stdout: "   Volume UUID:               aaaa-1111\n   Mount Point:               \(volume)\n", stderr: "")
-            : ProcessResult(exitCode: 0, stdout: "   Volume UUID:               AAAA-1111\n", stderr: "")
+        return arguments == ["info", "-plist", "AAAA-1111"]
+            ? diskInfo(["VolumeUUID": "aaaa-1111", "MountPoint": volume])
+            : diskInfo(["VolumeUUID": "AAAA-1111"])
     }
     let actions = MountActions(runner: runner, state: FakeMountState())
 
@@ -386,7 +379,7 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
         guard executable == "/usr/sbin/diskutil", arguments.first == "info" else {
             return nil
         }
-        return ProcessResult(exitCode: 0, stdout: "   Volume UUID:               BBBB-2222\n   Mount Point:               \(volume)\n", stderr: "")
+        return diskInfo(["VolumeUUID": "BBBB-2222", "MountPoint": volume])
     }
     let actions = MountActions(runner: runner, state: FakeMountState())
 
@@ -411,10 +404,10 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
         fileManager: .default
     )
     let runner = EngineRunner { executable, arguments in
-        guard executable == "/usr/sbin/diskutil", arguments == ["info", "AAAA-1111"] else {
+        guard executable == "/usr/sbin/diskutil", arguments == ["info", "-plist", "AAAA-1111"] else {
             return nil
         }
-        return ProcessResult(exitCode: 0, stdout: "   Volume UUID:               AAAA-1111\n   Mount Point:               \(volume)\n", stderr: "")
+        return diskInfo(["VolumeUUID": "AAAA-1111", "MountPoint": volume])
     }
 
     let error = #expect(throws: CommandError.self) {
@@ -454,9 +447,9 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
         guard executable == "/usr/sbin/diskutil", arguments.first == "info" else {
             return nil
         }
-        return arguments == ["info", "AAAA-1111"]
-            ? ProcessResult(exitCode: 0, stdout: "   Volume UUID:               AAAA-1111\n   Mount Point:               \(volume)\n", stderr: "")
-            : ProcessResult(exitCode: 0, stdout: "   Volume UUID:               AAAA-1111\n", stderr: "")
+        return arguments == ["info", "-plist", "AAAA-1111"]
+            ? diskInfo(["VolumeUUID": "AAAA-1111", "MountPoint": volume])
+            : diskInfo(["VolumeUUID": "AAAA-1111"])
     }
     let config = StorageConfig(root: givenRoot, home: home)
 
@@ -539,9 +532,9 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
         guard executable == "/usr/sbin/diskutil", arguments.first == "info" else {
             return nil
         }
-        return arguments == ["info", "AAAA-1111"]
-            ? ProcessResult(exitCode: 0, stdout: "   Volume UUID:               AAAA-1111\n   Mount Point:               \(volume)\n", stderr: "")
-            : ProcessResult(exitCode: 0, stdout: "   Volume UUID:               CCCC-3333\n", stderr: "")
+        return arguments == ["info", "-plist", "AAAA-1111"]
+            ? diskInfo(["VolumeUUID": "AAAA-1111", "MountPoint": volume])
+            : diskInfo(["VolumeUUID": "CCCC-3333"])
     }
 
     let error = #expect(throws: CommandError.self) {
@@ -565,7 +558,7 @@ final class RecordingSyncer: VolumeSyncing, @unchecked Sendable {
     )
     let runner = EngineRunner { executable, arguments in
         executable == "/usr/sbin/diskutil" && arguments.first == "info"
-            ? ProcessResult(exitCode: 0, stdout: "   Volume UUID:               AAAA-1111\n   Mount Point:               \(volume)\n", stderr: "") : nil
+            ? diskInfo(["VolumeUUID": "AAAA-1111", "MountPoint": volume]) : nil
     }
     let actions = MountActions(runner: runner, state: FakeMountState())
     let other = try engineTemporaryDirectory()

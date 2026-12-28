@@ -74,11 +74,7 @@ import Testing
 
     let runner = ReliabilityHandlerRunner { executable, _, _ in
         if executable == "/usr/sbin/diskutil" {
-            return ProcessResult(
-                exitCode: 0,
-                stdout: "Volume UUID: ACTUAL-UUID\n",
-                stderr: ""
-            )
+            return diskInfo(["VolumeUUID": "ACTUAL-UUID"])
         }
         return ProcessResult(exitCode: 0, stdout: "", stderr: "")
     }
@@ -104,7 +100,7 @@ import Testing
 
     let runner = ReliabilityHandlerRunner { executable, _, _ in
         if executable == "/usr/sbin/diskutil" {
-            return ProcessResult(exitCode: 0, stdout: "Volume UUID: SAME-UUID\n", stderr: "")
+            return diskInfo(["VolumeUUID": "SAME-UUID"])
         }
         return ProcessResult(exitCode: 0, stdout: "", stderr: "")
     }
