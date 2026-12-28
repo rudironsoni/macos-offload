@@ -84,7 +84,7 @@ public struct MountActions {
             try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
             let plan = try componentPlan(request, config: config)
             try Components.requireSupported(plan.target)
-            let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
+            let selection = Selection(ids: plan.target, profile: request.profile?.rawValue, pinned: request.except)
             let scripted = try scriptConfig(config)
             let agent = MountLaunchdTemplates(config: scripted, toolPath: toolPath).userAgentPlist
             let launchers = ToolLaunchers(config: scripted, ids: plan.target,
@@ -188,22 +188,30 @@ public struct MountActions {
         if current.contains("runtime-image"), request.only == nil {
             requested.removeAll { $0 == "runtimes" }
         }
+        let onDisk = request.except.filter(current.contains)
+        let moveBack = onDisk.isEmpty ? [] : [
+            "\(onDisk.joined(separator: ", ")) is already on the SSD. To move it back: macos-offload mounts restore --only \(onDisk.joined(separator: ","))"
+        ]
         if request.profile == nil, request.only == nil {
-            return (current, ["--except alone leaves an existing install unchanged. Use --profile default to add components."])
+            return (current, ["--except alone leaves an existing install unchanged. Use --profile default to add components."] + moveBack)
         }
+        // A profile is not a request for something that the user keeps on this Mac.
+        let pinned = request.only == nil ? requested.filter { saved.pinned?.contains($0) == true && !current.contains($0) } : []
+        requested.removeAll(where: pinned.contains)
         let target = Components.all.map(\.id).filter { current.contains($0) || requested.contains($0) }
         try Components.validateVariants(target)
         let kept = current.filter { !requested.contains($0) }
         let notes = kept.isEmpty ? [] : [
             "\(kept.joined(separator: ", ")) stays installed. To remove it: macos-offload mounts uninstall --only \(kept.joined(separator: ","))"
         ]
-        return (target, notes)
+        return (target, notes + moveBack + (pinned.isEmpty ? [] : ["Kept on this Mac, as you chose: " + Components.toAdd(pinned)]))
     }
 
     /// The components of one reconcile, and the profile name to save with them.
     struct Selection {
         let ids: [String]
         let profile: String?
+        var pinned: [String] = []
     }
 
     public func reconcile(
@@ -289,7 +297,7 @@ public struct MountActions {
             if let selection, let saved {
                 let current = try Components.installedIDs(saved: saved)
                 let additions = Set(ids).subtracting(current)
-                let updated = saved.with(components: ids, profile: selection.profile)
+                let updated = saved.with(components: ids, profile: selection.profile).with(pinned: (saved.pinned ?? []) + selection.pinned)
                 if updated != saved {
                     // Record the full set before changing any folder. Even an interrupted
                     // rollback must leave the agent able to find a busy image.
@@ -638,7 +646,7 @@ public struct MountActions {
             if !dryRun, !removed.isEmpty {
                 let remaining = installed.filter { !removed.contains($0) }
                 try MountLifecycleFiles.write(
-                    configuration: saved.with(components: remaining, profile: nil),
+                    configuration: saved.with(components: remaining, profile: nil).with(pinned: (saved.pinned ?? []) + removed),
                     config: given,
                     fileManager: fileManager
                 )
@@ -893,7 +901,8 @@ public struct MountActions {
                 whenUnplugged: component.whenUnplugged,
                 mountPoints: mounts.map(\.mountPoint),
                 minimumMacOS: component.minimumMacOS,
-                supported: component.minimumMacOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+                supported: component.minimumMacOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                pinned: saved?.pinned?.contains(component.id) == true
             )
         }
     }
@@ -1150,7 +1159,7 @@ public struct MountActions {
                     volumeRelativePath: detected.relativePath,
                     components: initialSelection?.ids,
                     profile: initialSelection?.profile
-                ),
+                ).with(pinned: initialSelection?.pinned ?? []),
                 config: config,
                 fileManager: fileManager
             )

@@ -293,4 +293,6 @@ public struct ComponentStatus: Codable, Equatable, Sendable {
     public let mountPoints: [String]
     public var minimumMacOS: Int = 13
     public var supported: Bool = true
+    /// The user keeps it on this Mac.
+    public var pinned: Bool = false
 }

@@ -284,7 +284,7 @@ extension MountActions {
                     if ids.contains("xcode-apps") {
                         plans += try XcodesSettings(config: config, runner: runner).remove(dryRun: false)
                     }
-                    try MountLifecycleFiles.write(configuration: saved.with(components: remaining, profile: nil), config: config, fileManager: fileManager)
+                    try MountLifecycleFiles.write(configuration: saved.with(components: remaining, profile: nil).with(pinned: (saved.pinned ?? []) + ids), config: config, fileManager: fileManager)
                     let verified = try verifiedMountedIDs(mounts: Components.mounts(ids: remaining, config: config))
                     try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: .ready, rootPath: config.root,
                         volumeUUID: saved.volumeUUID, mountedIDs: verified), config: config)
