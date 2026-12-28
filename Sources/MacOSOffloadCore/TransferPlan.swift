@@ -13,8 +13,14 @@ extension Components {
     static func lossNotice(_ ids: [String]) -> [String] {
         let yours = all.filter { ids.contains($0.id) && $0.data == .yours }
         guard !yours.isEmpty else { return [] }
-        return ["These files are then only on the SSD:"] + yours.map { "  \($0.title) (\($0.id)): \($0.dataNote ?? $0.data.note)" }
-            + ["  " + unplugRisk, "  A backup that macos-offload makes is on the same SSD."]
+        var lines: [String] = ["These files are then only on the SSD:"]
+        for component in yours {
+            let note: String = component.dataNote ?? component.data.note
+            lines.append("  \(component.title) (\(component.id)): \(note)")
+        }
+        lines.append("  " + unplugRisk)
+        lines.append("  A backup that macos-offload makes is on the same SSD.")
+        return lines
     }
 
     static let severalNamesNotice = "Some files have several names (hard links; pnpm, uv and bun use them). They become separate copies and need more space."

@@ -344,7 +344,9 @@ extension MountActions {
         if !usable.isEmpty {
             // One folder with files stops the whole command.
             let filled = usable.filter { !localFolderIsEmpty($0, config) }
-            lines.append("To use them again: " + Components.installCommand(usable) + (filled.isEmpty ? "" : " --backup-only") + " --load" + place)
+            let policy: String = filled.isEmpty ? "" : " --backup-only"
+            let command: String = Components.installCommand(usable) + policy + " --load" + place
+            lines.append("To use them again: " + command)
             if !filled.isEmpty {
                 lines.append("  The folder on this Mac also has files for: \(filled.joined(separator: ", ")). That command moves them to \(config.mountUserBackupRoot).")
             }
