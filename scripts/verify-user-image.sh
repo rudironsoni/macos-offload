@@ -1,6 +1,8 @@
 #!/bin/bash
 # Exercise user mounts only, including the real disk image backend and cleanup.
 set -euo pipefail
+# storagekitd of macOS can stop answering, and diskutil would then wait forever.
+diskutil() { perl -e 'alarm shift; exec @ARGV or die' 120 /usr/sbin/diskutil "$@"; }
 bin="$PWD/.build/debug/macos-offload"
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/offload-ci.XXXXXXXX")
 work=$(cd "$work" && pwd -P)

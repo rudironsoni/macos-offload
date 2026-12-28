@@ -58,6 +58,7 @@ public struct MountActions {
     var ejectPatience: TimeInterval = 10
     /// Other volumes on the disk of this device. Only tests set it.
     var diskSiblings: @Sendable (String, [MountEntry]) -> [MountEntry] = { DiskFamily.siblings(of: $0, in: $1) }
+    var diskExit: DiskExiting
     /// Where this Mac has its Xcodes.
     var xcodes = XcodePlaces()
     /// Called for each mount that was cut off by force because its disk is gone.
@@ -84,6 +85,7 @@ public struct MountActions {
         self.releaser = releaser
         self.release = ManagedRelease(state: state, releaser: releaser, probe: probe)
         self.reserve = reserve
+        diskExit = DiskExitFactory.matching(runner)
     }
 
     public func install(
@@ -1610,7 +1612,9 @@ public struct MountActions {
         let command = images.attachCommand(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime)
         actions.append(command.map(\.shellQuoted).joined(separator: " "))
         if !dryRun {
-            try runOrThrow(command)
+            try images.attach(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime) {
+                try state.attachments().contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)
+            }
             if managedMount.readOnlyRuntime {
                 do { _ = try verifiedMountedIDs(mounts: [managedMount]) }
                 catch {

@@ -11,22 +11,35 @@ public struct DiskImageTool: Sendable {
 
     private let runner: CommandRunning
     private let cache = BackendCache()
+    private let now: @Sendable () -> TimeInterval
 
     public init(runner: CommandRunning) {
-        self.runner = runner
+        self.init(runner: runner, now: { ProcessInfo.processInfo.systemUptime })
     }
 
+    init(runner: CommandRunning, now: @escaping @Sendable () -> TimeInterval) {
+        self.runner = runner
+        self.now = now
+    }
+
+    /// The macOS service behind `diskutil image` can stop answering until the next restart, while
+    /// hdiutil still works. So a good answer counts for one round of mounts and not for the life of
+    /// the agent. Without the feature the answer never changes.
     public var backend: Backend {
-        cache.value {
+        cache.value(now: now()) {
             // macOS 15 recognizes "image" but lacks --fs None. Check the option
             // before creating anything so the plan and all operations use one backend.
             guard let help = try? runner.run("/usr/sbin/diskutil", arguments: ["image", "create", "blank", "--help"],
-                                             environment: [:], timeoutSeconds: 30),
-                  help.succeeded else { return .hdiutil }
+                                             environment: [:], timeoutSeconds: 10),
+                  help.exitCode != Self.timedOut else { return (.hdiutil, Self.retryAfter) }
             let options = (help.stdout + "\n" + help.stderr).split { $0.isWhitespace || $0 == "[" || $0 == "]" }
-            return options.contains("--fs") ? .diskutil : .hdiutil
+            return help.succeeded && options.contains("--fs") ? (.diskutil, Self.trustedFor) : (.hdiutil, .infinity)
         }
     }
+
+    private static let timedOut: Int32 = 124
+    private static let trustedFor: TimeInterval = 10
+    private static let retryAfter: TimeInterval = 300
 
     // MARK: attach / eject
 
@@ -42,6 +55,21 @@ public struct DiskImageTool: Sendable {
         case .hdiutil:
             ["/usr/bin/hdiutil", "attach", imagePath, "-mountpoint", mountPoint, "-nobrowse", "-owners", "on"] + (readOnly ? ["-readonly"] : [])
         }
+    }
+
+    /// `isAttached` tells whether the image is there after all.
+    func attach(imagePath: String, mountPoint: String, readOnly: Bool = false, isAttached: () throws -> Bool) throws {
+        let command = attachCommand(imagePath: imagePath, mountPoint: mountPoint, readOnly: readOnly)
+        let mayHang = command[0] == "/usr/sbin/diskutil"
+        try PowerWindow.check()
+        let result = try runner.run(command[0], arguments: Array(command.dropFirst()), environment: [:],
+                                    timeoutSeconds: mayHang ? 60 : 300)
+        guard mayHang, result.exitCode == Self.timedOut else { return try Self.require(result, of: command) }
+        // The time of a sleep or an eject can be over too, and then nothing more may start.
+        try PowerWindow.check()
+        cache.set(.hdiutil, until: now() + Self.retryAfter)
+        guard try !isAttached() else { return }
+        try attach(imagePath: imagePath, mountPoint: mountPoint, readOnly: readOnly, isAttached: isAttached)
     }
 
     /// `target` is a mount point or a device node. Ejecting releases the whole image.
@@ -140,31 +168,35 @@ public struct DiskImageTool: Sendable {
     @discardableResult
     private func run(_ command: [String]) throws -> ProcessResult {
         let result = try runner.run(command[0], arguments: Array(command.dropFirst()), environment: [:])
-        guard result.succeeded else {
-            let detail = [result.stderr, result.stdout]
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n")
-            throw CommandError(detail.isEmpty ? "command failed: \(command.joined(separator: " "))" : detail)
-        }
+        try Self.require(result, of: command)
         return result
+    }
+
+    private static func require(_ result: ProcessResult, of command: [String]) throws {
+        guard !result.succeeded else { return }
+        let detail = [result.stderr, result.stdout]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        throw CommandError(detail.isEmpty ? "command failed: \(command.joined(separator: " "))" : detail)
     }
 }
 
 private final class BackendCache: @unchecked Sendable {
     private let lock = NSLock()
-    private var cached: DiskImageTool.Backend?
+    private var cached: (backend: DiskImageTool.Backend, until: TimeInterval)?
 
-    func value(_ compute: () -> DiskImageTool.Backend) -> DiskImageTool.Backend {
-        lock.lock()
-        defer { lock.unlock() }
-        if let cached {
-            return cached
+    /// `compute` also says for how many seconds its answer counts.
+    func value(now: TimeInterval, _ compute: () -> (DiskImageTool.Backend, TimeInterval)) -> DiskImageTool.Backend {
+        lock.withLock {
+            if let cached, now < cached.until { return cached.backend }
+            let (backend, seconds) = compute()
+            cached = (backend, now + seconds)
+            return backend
         }
-        let computed = compute()
-        cached = computed
-        return computed
     }
+
+    func set(_ backend: DiskImageTool.Backend, until: TimeInterval) { lock.withLock { cached = (backend, until) } }
 }
 
 private extension String {

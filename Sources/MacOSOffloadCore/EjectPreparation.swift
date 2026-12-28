@@ -352,12 +352,7 @@ extension MountActions {
     }
 
     private func confirmEjection(_ volume: ExternalVolume) throws {
-        struct Inventory: Decodable { let AllDisks: [String] }
-        let result = try runner.run("/usr/sbin/diskutil", arguments: ["list", "-plist"],
-                                    environment: [:], timeoutSeconds: 10)
-        guard result.succeeded,
-              let disks = try? PropertyListDecoder().decode(Inventory.self, from: Data(result.stdout.utf8)).AllDisks,
-              !disks.isEmpty, try volume.devicesToConfirm().isDisjoint(with: disks),
+        guard try !volume.devicesToConfirm().contains(where: diskExit.isConnected),
               try !state.mounts().contains(where: {
                   $0.device == volume.DeviceNode || PathMatching.same($0.mountPoint, volume.MountPoint)
               }) else {
@@ -369,12 +364,12 @@ extension MountActions {
     private func ejectWhenIdle(_ volume: ExternalVolume, uuid: String, prep: EjectPreparation) throws {
         let deadline = Date() + ejectPatience
         while true {
-            do { return try runOrThrow(["/usr/sbin/diskutil", "eject", volume.DeviceNode]) } catch {
-                guard Date() < deadline else {
-                    let inUse = prep.advice(prep.holders(on: [volume.MountPoint], ignoring: []))
-                    guard !inUse.isEmpty else { throw CommandError(describe(error), exitCode: 75) }
-                    throw CommandError("The SSD is in use. To continue:\n\(inUse)\n\(describe(error))", exitCode: 75)
-                }
+            try PowerWindow.check()
+            guard let refusal = try diskExit.eject(volume.DeviceNode) else { return }
+            guard Date() < deadline else {
+                let inUse = prep.advice(prep.holders(on: [volume.MountPoint], ignoring: []))
+                guard !inUse.isEmpty else { throw CommandError(refusal, exitCode: 75) }
+                throw CommandError("The SSD is in use. To continue:\n\(inUse)\n\(refusal)", exitCode: 75)
             }
             usleep(500_000)
             // Another disk can get the number meanwhile.
