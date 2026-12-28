@@ -7,6 +7,8 @@
 - Move Rust, Python and Node toolchains, the pnpm store, the Android SDK and virtual devices, Playwright browsers, Hugging Face and Ollama models, Colima and JetBrains caches as disk images at their normal paths. They work from every terminal, editor and the Dock.
 - Show an unplugged SSD as `OFFLINE` with exit code 69 in `mounts status` and `doctor`, and notify once when it disconnects.
 - Name the programs that keep the SSD in use before `eject` stops anything.
+- Let `eject` go on while Docker or OrbStack run with their data on the Mac.
+- Answer `mounts status` in about 2 seconds with every component installed. It took 5 or more.
 - Keep components on the Mac with `setup --except`, and remember it.
 - Show a plan with sizes before data moves, progress during copies, and the free space before and after.
 - Shut down simulators that macOS 26 keeps running after their disk was pulled. Their apps lost what they saved after the reconnect.

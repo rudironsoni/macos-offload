@@ -245,7 +245,7 @@ Set `MACOS_OFFLOAD_ROOT` or pass `--root PATH` before the command separator. App
 
 Review whole tool homes before copying. Cargo and Gradle homes may contain credentials, settings and executable scripts. Use only a trusted disk.
 
-Use the product's storage controls to relocate virtual disks. Stop the product before adopting its existing directory. Docker Desktop and OrbStack require their configured directory and a nonempty `Docker.raw` or `data.img.raw` there before a managed command starts. Docker Desktop and OrbStack stores support adoption only. The eject command checks for running VM processes and asks you to stop them. Launching a GUI directly bypasses the command checks.
+Use the product's storage controls to relocate virtual disks. Stop the product before adopting its existing directory. Docker Desktop and OrbStack require their configured directory and a nonempty `Docker.raw` or `data.img.raw` there before a managed command starts. Docker Desktop and OrbStack stores support adoption only. To move the data back, choose the original folder in the product, start it once to check your containers, then run `macos-offload mounts uninstall --only docker` or `--only orbstack`. The eject command asks you to quit them only while their disk is on the SSD. Launching a GUI directly bypasses the command checks.
 
 ### When the external disk is unplugged
 
