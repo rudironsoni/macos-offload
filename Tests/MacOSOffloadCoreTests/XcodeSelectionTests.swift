@@ -193,15 +193,15 @@ private func developer(_ app: String) -> String { app + "/Contents/Developer" }
 // MARK: - 2. the other source of runtimes
 
 /// Setup prints the way before it adds the components, and the user runs it after.
-@Test(arguments: [[], ["test-devices"]])
-func theWayToTheOtherRuntimesKeepsWhatWasAddedMeanwhile(_ added: [String]) throws {
+@Test(arguments: [([], false), (["test-devices"], false), (["test-devices"], true)] as [([String], Bool)])
+func theWayToTheOtherRuntimesKeepsWhatWasAddedMeanwhile(_ added: [String], _ installersStayHere: Bool) throws {
     let world = try ComponentWorld()
     let c = world.config
     let image = c.runtimeInstallers + "/Runtime.dmg"
     try FileManager.default.removeItem(atPath: image)
     try "image".write(toFile: image, atomically: true, encoding: .utf8)
     _ = try world.install(ComponentRequest(profile: .yolo, only: ["runtimes"]))
-    let pins = ["archives", "previews", "derived-data", "runtime-image"]
+    let pins = ["archives", "previews", "derived-data", "runtime-image"] + (installersStayHere ? ["runtime-installers"] : [])
     try MountLifecycleFiles.write(configuration: try #require(world.saved()).with(pinned: pins), config: c, fileManager: .default)
     let notes = world.actions.pinnedNotes(["runtime-image"], config: c, saved: world.saved()).joined(separator: "\n")
     let line = try #require(notes.split(separator: "\n").first { $0.contains("To move runtime-image to the SSD: ") })
@@ -209,7 +209,7 @@ func theWayToTheOtherRuntimesKeepsWhatWasAddedMeanwhile(_ added: [String]) throw
 
     let steps = try #require(line.components(separatedBy: "to the SSD: ").last).components(separatedBy: ", then ")
     #expect(!line.contains("--unload"), "\(line)")
-    for (index, step) in steps.enumerated() {
+    for step in steps {
         var words = step.split(separator: " ").map { $0.trimmingCharacters(in: ["'"]) }
         try #require(words.prefix(2) == ["macos-offload", "mounts"] && words.count > 2, "\(step)")
         func value(_ option: String) -> String? { words.firstIndex(of: option).map { words[$0 + 1] } }
@@ -220,7 +220,7 @@ func theWayToTheOtherRuntimesKeepsWhatWasAddedMeanwhile(_ added: [String]) throw
             _ = try world.actions.uninstall(config: c, scope: .user, unload: true, dryRun: false)
         } else if words[0] == "uninstall" {
             _ = try world.actions.uninstall(components: request, config: c, dryRun: false)
-        } else if index < steps.count - 1 {
+        } else if !step.contains("--only runtime-image") {
             _ = try world.install(request)
         } else {
             // A mount in memory is not read-only, and only that stops the last step here.
@@ -233,6 +233,9 @@ func theWayToTheOtherRuntimesKeepsWhatWasAddedMeanwhile(_ added: [String]) throw
         #expect(["archives", "previews", "derived-data"].allSatisfy(kept.contains), "\(step)")
     }
     #expect(world.attached == added)
+    // The user kept the installers on this Mac before, so the last step puts that back.
+    #expect(world.saved()?.components?.contains("runtime-installers") == !installersStayHere)
+    #expect(world.saved()?.pinned?.contains("runtime-installers") == installersStayHere)
 }
 
 // MARK: - 3 and 11. the login value

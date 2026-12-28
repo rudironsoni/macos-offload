@@ -486,8 +486,8 @@ enum LocalXcode {
     /// The selected folder, or Xcode.app on this Mac when nothing is selected or the selection
     /// is gone. Nil when neither is there.
     static func inUse(_ selected: String?, applications: String) -> String? {
-        [selected, applications + "/Xcode.app/Contents/Developer"].compactMap { $0 }
-            .first { FileManager.default.fileExists(atPath: $0) }
+        let folders: [String?] = [selected, applications + "/Xcode.app/Contents/Developer"]
+        return folders.compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0) }
     }
 
     /// Why a command of this tool did not start. For callers of `developerFolder` that get nil.
@@ -510,8 +510,9 @@ enum LocalXcode {
     static func developerFolder(config: StorageConfig, runner: CommandRunning,
                                 environment: [String: String] = ProcessInfo.processInfo.environment,
                                 places: XcodePlaces = XcodePlaces()) -> String? {
-        let named = [environment["DEVELOPER_DIR"]] + places.links.map { try? FileManager.default.destinationOfSymbolicLink(atPath: $0) }
-        let first = named.compactMap { $0 }.filter { !$0.isEmpty } + [places.applications + "/Xcode.app"]
+        var first: [String] = places.links.compactMap { try? FileManager.default.destinationOfSymbolicLink(atPath: $0) }
+        if let folder = environment["DEVELOPER_DIR"], !folder.isEmpty { first.insert(folder, at: 0) }
+        first.append(places.applications + "/Xcode.app")
         if let folder = first.lazy.compactMap(withSimctl).first { return folder }
         let local = find(in: places.applications).filter { ($0 as NSString).lastPathComponent.hasPrefix("Xcode") }
         if let folder = newestFirst(local).lazy.compactMap(withSimctl).first { return folder }

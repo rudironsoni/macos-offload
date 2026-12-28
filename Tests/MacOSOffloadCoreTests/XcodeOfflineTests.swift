@@ -7,7 +7,7 @@ private let away = CommandError("\(MountActions.rootUnavailable): /Volumes/Exter
 
 private func planAway(_ arguments: [String], ids: [String] = ["devices", "derived-data", "archives"], custom: String? = nil) -> WrapperPlan {
     WrapperRunner.plan(.xcodebuild, arguments: arguments, config: config, environment: [:], mounts: Components.mounts(ids: ids, config: config),
-                       customDerivedData: { custom }) { throw away }
+                       customDerivedData: { custom }, applications: "/nowhere") { throw away }
 }
 
 private func warning(_ plan: WrapperPlan) -> String? {

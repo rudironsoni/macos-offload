@@ -106,7 +106,8 @@ extension XcodesCompatibilityActions {
         if apple == nil, findExecutable("aria2c") == nil {
             warning = "Without aria2, xcodes keeps the running download on the internal disk in \(cache). To download straight to the SSD: brew install aria2"
         }
-        let notes = [warning, runtime ? "Xcode may also install the runtime on this Mac, which needs space on the internal disk." : nil].compactMap { $0 }
+        var notes: [String] = warning.map { [$0] } ?? []
+        if runtime { notes.append("Xcode may also install the runtime on this Mac, which needs space on the internal disk.") }
         if !notes.isEmpty {
             let (free, needed) = (try freeBytes(cache), Int64(16) * 1024 * 1024 * 1024)
             guard free >= needed else {
@@ -171,17 +172,21 @@ extension XcodesCompatibilityActions {
         }
         let others = files.filter { !images.contains($0) }
         guard !images.isEmpty else {
-            let found = files.isEmpty ? "The folder is empty and was removed." : "It wrote \(files.joined(separator: ", ")), which this tool cannot import. "
-                + "Delete the folder if you do not need it."
-            if files.isEmpty { rmdir(target) }
+            var found = "The folder is empty and was removed."
+            if files.isEmpty { rmdir(target) } else {
+                found = "It wrote \(files.joined(separator: ", ")), which this tool cannot import. Delete the folder if you do not need it."
+            }
             throw CommandError("the download of \(version) ended, but there is no installer (.dmg) in \(target). \(found) "
                 + "Look in Xcode > Settings > Components: the runtime can be installed on this Mac already, or you can install it there.", exitCode: 65)
         }
         let prefix = LocalXcode.commandPrefix(config: config, runner: runner, environment: environment, places: places)
-        return ["Runtime installer downloaded to \(target)"]
-            + images.map { "To install it on the internal disk: \(prefix)xcodebuild -importPlatform \((target + "/" + $0).shellQuoted)" }
-            + (others.isEmpty ? [] : ["Also written there, and not an installer that this tool can import: " + others.joined(separator: ", ")])
-            + internalRuntimes(config)
+        var lines: [String] = ["Runtime installer downloaded to \(target)"]
+        for name in images {
+            let path = (target + "/" + name).shellQuoted
+            lines.append("To install it on the internal disk: \(prefix)xcodebuild -importPlatform \(path)")
+        }
+        if !others.isEmpty { lines.append("Also written there, and not an installer that this tool can import: " + others.joined(separator: ", ")) }
+        return lines + internalRuntimes(config)
     }
 
     /// Printed, never run: the first launch can ask for an administrator, and a delete is final.

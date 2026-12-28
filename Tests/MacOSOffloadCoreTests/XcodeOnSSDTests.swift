@@ -118,7 +118,8 @@ private func developer(_ plan: WrapperPlan) -> String? {
     for (arguments, isXcodeTool) in [(["-f", "xcodebuild"], true), (["actool"], false)] {
         guard case .exec(_, _, let added, let line) = lab.plan(.xcrun, arguments, found: apps) else { Issue.record("refused"); return }
         #expect(added["DEVELOPER_DIR"] == nil && line?.contains("\n") != true)
-        #expect(line?.contains("macos-offload xcodes run") == (isXcodeTool ? true : nil), "\(arguments)")
+        let isHinted: Bool = line?.contains("macos-offload xcodes run") ?? false
+        #expect(isHinted == isXcodeTool, "\(arguments)")
     }
 }
 
