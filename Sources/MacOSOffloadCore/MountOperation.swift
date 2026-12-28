@@ -93,15 +93,12 @@ struct MountOperation: Codable {
     }
 
     func save(_ config: StorageConfig) throws {
-        let url = URL(fileURLWithPath: Self.path(config))
-        try JSONEncoder().encode(self).write(to: url, options: .atomic)
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { throw CommandError("cannot open operation journal") }
-        defer { close(fd) }
-        guard fsync(fd) == 0 else { throw CommandError("cannot sync operation journal") }
+        try MountLifecycleFiles.writeDurably(JSONEncoder().encode(self), to: Self.path(config))
     }
 
+    /// The journal goes last: what the operation wrote or removed next to it is on the disk first.
     func finish(_ config: StorageConfig) throws {
+        try MountLifecycleFiles.syncFolder(of: Self.path(config))
         guard unlink(Self.path(config)) == 0 else { throw CommandError("cannot clear operation journal: \(Self.path(config))") }
     }
 }

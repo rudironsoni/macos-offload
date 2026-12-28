@@ -98,3 +98,73 @@ private func namesBoth(_ text: String?) -> Bool {
     _ = try? world.install()
     #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == before)
 }
+
+// MARK: - what survives a power loss
+
+/// The name of each file that was synced, and whether the journal was still there.
+private final class SyncLog: @unchecked Sendable {
+    let seen = LockedBox<[(name: String, journal: Bool)]>([])
+    let failing = LockedBox<(String) -> Bool>({ _ in false })
+
+    func run<T>(_ config: StorageConfig, _ work: () throws -> T) rethrows -> T {
+        try MountLifecycleFiles.$sync.withValue({ [seen, failing] fd in
+            var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fcntl(fd, F_GETPATH, &buffer) == 0 else { return -1 }
+            let path = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let name = (path as NSString).lastPathComponent
+            let journal = FileManager.default.fileExists(atPath: MountOperation.path(config))
+            seen.update { $0.append((name, journal)) }
+            return failing.value(name) ? -1 : 0
+        }, operation: work)
+    }
+}
+
+@Test func theListIsSyncedAndRenamedBeforeTheJournalGoes() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    let log = SyncLog()
+    try log.run(world.config) {
+        _ = try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: world.config, dryRun: false)
+    }
+    let names = log.seen.value
+    let list = try #require(names.lastIndex { $0.name.hasPrefix("mounts.json") })
+    let folder = try #require(names.lastIndex { $0.name == "macos-offload" })
+    #expect(names[list].journal && names[folder].journal && list < folder)
+    // Synced under another name, so a stop halfway leaves the old list.
+    #expect(names[list].name != "mounts.json")
+    #expect(world.saved()?.components == ["previews"])
+    #expect(!FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: world.config.applicationSupportDirectory).allSatisfy { !$0.contains(".new") })
+}
+
+@Test func aFailedSyncOfTheListKeepsTheOldListAndTheJournal() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    let before = try Data(contentsOf: URL(fileURLWithPath: world.config.mountConfigurationPath))
+    let log = SyncLog()
+    log.failing.update { $0 = { $0.hasPrefix("mounts.json") } }
+    #expect(throws: CommandError.self) {
+        try log.run(world.config) {
+            try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: world.config, dryRun: false)
+        }
+    }
+    #expect(try Data(contentsOf: URL(fileURLWithPath: world.config.mountConfigurationPath)) == before)
+    #expect(FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+    _ = try world.actions.recover(config: world.config, dryRun: false)
+    #expect(world.attached == ["archives", "previews"])
+}
+
+@Test func theJournalOutlivesAFolderThatCannotBeSynced() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let log = SyncLog()
+    log.run(world.config) {
+        // Only the last sync, after the list was removed.
+        let list = world.config.mountConfigurationPath
+        log.failing.update { $0 = { $0 == "macos-offload" && !FileManager.default.fileExists(atPath: list) } }
+        #expect(throws: CommandError.self) {
+            try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+        }
+    }
+    #expect(FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+}
