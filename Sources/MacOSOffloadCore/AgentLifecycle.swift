@@ -62,9 +62,11 @@ final class AgentLifecycle {
             guard !sets.isEmpty else { return }
             let current = try actions.resolvedConfig(config)
             let deviceSets = try ManagedMounts.installed(config: current).filter(\.isDeviceSet)
-            for mount in deviceSets where before.entry(at: mount.mountPoint) == nil {
+            let now = try actions.state.mounts()
+            for mount in deviceSets where before.entry(at: mount.mountPoint) != now.entry(at: mount.mountPoint) {
                 // A fresh attach already refreshes CoreSimulator's view.
                 forget(mount.id)
+                stopOutlivedSimulators(mount, profiles: mounts.profileArguments(current))
             }
             try checkRuntimes(deviceSets, current: current, saved: saved)
         }
@@ -259,6 +261,16 @@ final class AgentLifecycle {
     func wake() throws {
         sleeping = false
         try reconcile()
+    }
+
+    /// macOS 26 keeps a simulator running after its disk was pulled. It still writes to the dead disk,
+    /// so what its apps save would be lost. Right after an attach, every running one is such a leftover.
+    private func stopOutlivedSimulators(_ mount: ManagedMount, profiles: [String]) {
+        guard FileManager.default.fileExists(atPath: mount.mountPoint + "/device_set.plist") else { return }
+        do { try EjectPreparation(runner: actions.runner, profiles: profiles).stopSimulators(at: mount.mountPoint) }
+        catch {
+            logger.error("cannot stop simulators from before the disconnection: \(self.actions.describe(error), privacy: .public)")
+        }
     }
 
     private func forget(_ id: String) {

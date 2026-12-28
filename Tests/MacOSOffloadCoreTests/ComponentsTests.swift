@@ -412,6 +412,11 @@ final class ComponentWorld: @unchecked Sendable {
     }
     private let box = LockedBox((failAttach: Set<String>(), failEject: Set<String>()))
     private(set) var runner: EngineRunner!
+    var onAttach: () -> Void {
+        get { attachHook.value }
+        set { attachHook.update { $0 = newValue } }
+    }
+    private let attachHook = LockedBox<() -> Void>({})
 
     init(extra: @escaping EngineRunner.Handler = { _, _ in nil }) throws {
         let root = try engineTemporaryDirectory()
@@ -424,6 +429,7 @@ final class ComponentWorld: @unchecked Sendable {
         }
         let state = self.state
         let box = self.box
+        let attachHook = self.attachHook
         runner = EngineRunner { executable, arguments in
             if let result = extra(executable, arguments) { return result }
             guard executable == "/usr/sbin/diskutil" else {
@@ -435,6 +441,7 @@ final class ComponentWorld: @unchecked Sendable {
                     return ProcessResult(exitCode: 1, stdout: "", stderr: "attach failed for \(mount.id)")
                 }
                 state.attach(mount)
+                attachHook.value()
                 return nil
             }
             if arguments.first == "eject", let target = arguments.last, let mount = all.first(where: { $0.mountPoint == target }) {
@@ -1046,6 +1053,41 @@ private extension ComponentWorld {
     #expect(world.runner.commands.filter { $0.hasPrefix("/usr/bin/xcrun") }.allSatisfy {
         $0.contains("simctl --set \(world.config.deviceMount) ")
     })
+}
+
+/// macOS 26 keeps a simulator running after its disk was pulled. It then writes to a dead disk, and
+/// the data that apps save after the return is lost.
+@Test func aSimulatorThatOutlivedItsDiskIsShutDownWhenTheDiskReturns() throws {
+    let booted = LockedBox(true)
+    let world = try ComponentWorld { exe, args in
+        guard exe == "/usr/bin/xcrun" else { return nil }
+        if args.contains("shutdown") { booted.update { $0 = false } }
+        if args.contains("runtimes") { return ProcessResult(exitCode: 0, stdout: #"{"runtimes":[]}"#, stderr: "") }
+        let state = booted.value ? "Booted" : "Shutdown"
+        return ProcessResult(exitCode: 0, stdout: #"{"devices":{"ios1":[{"udid":"A","state":"\#(state)"}]}}"#, stderr: "")
+    }
+    _ = try world.install(ComponentRequest(only: ["devices"]))
+    try world.makeDeviceSet()
+    let agent = world.lifecycle()
+    func shutdowns() -> [String] { world.runner.commands.filter { $0.contains(" shutdown ") } }
+
+    try agent.reconcile()
+    #expect(shutdowns().isEmpty, "a simulator on a healthy disk keeps running")
+
+    // The fake mount shares the bare directory, which must be empty before a new attach.
+    let plist = world.config.deviceMount + "/device_set.plist"
+    world.detachAll()
+    try FileManager.default.moveItem(atPath: plist, toPath: world.config.root + "/plist")
+    world.onAttach = {
+        // The bare folder is locked until something is mounted on it.
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: world.config.deviceMount)
+        try? FileManager.default.moveItem(atPath: world.config.root + "/plist", toPath: plist)
+    }
+    try agent.reconcile()
+    #expect(shutdowns() == ["/usr/bin/xcrun simctl --set \(world.config.deviceMount) shutdown A"])
+    #expect(world.attached == ["devices"])
+    try agent.reconcile()
+    #expect(shutdowns().count == 1)
 }
 
 @Test func phaseSixPowerEventsAcknowledgeOnlySleepAndWaitUntilWakeCompletes() throws {

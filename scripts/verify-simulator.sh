@@ -138,6 +138,9 @@ wait_for 180 "the simulator folder did not come back" mounted
 listed() { xcrun simctl list devices 2>/dev/null | grep -Fq "$udid"; }
 wait_for 60 "the simulator is not listed after reconnecting" listed
 wait_for 60 "status is not ready" "$bin" mounts status
+# macOS 26 keeps the simulator running on the dead disk, where its data is lost. The agent stops it.
+stopped() { xcrun simctl list devices 2>/dev/null | grep -F "$udid" | grep -Fq "(Shutdown)"; }
+wait_for 90 "the simulator from before the unplug still runs" stopped
 xcrun simctl bootstatus "$udid" -b
 xcrun simctl launch "$udid" "$bundle"
 wait_for 60 "the app lost its data" launches 2
