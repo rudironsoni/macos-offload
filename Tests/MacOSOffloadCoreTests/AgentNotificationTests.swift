@@ -144,6 +144,8 @@ private extension ComponentWorld {
     // The folder became a link, which this tool never follows.
     world.detachAll()
     let path = world.config.mountArchivesMount
+    // macOS 15 does not move a locked folder.
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
     try FileManager.default.moveItem(atPath: path, toPath: path + ".old")
     try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: path + ".old")
     let error = #expect(throws: CommandError.self) { try agent.reconcile() }

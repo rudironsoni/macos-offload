@@ -16,10 +16,14 @@ public struct SystemVolumeSyncer: VolumeSyncing {
         }
         defer { close(descriptor) }
         // Full sync: asks the drive itself to write its cache, and waits for it.
-        guard fsync_volume_np(descriptor, SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT) == 0 else {
-            throw CommandError("cannot flush \(mountPoint): \(String(cString: strerror(errno)))", exitCode: 74)
+        let result = fsync_volume_np(descriptor, SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT)
+        guard result == 0 else {
+            throw CommandError("cannot flush \(mountPoint): \(Self.reason(result))", exitCode: 74)
         }
     }
+
+    /// The call returns the error itself and does not set errno.
+    static func reason(_ result: Int32) -> String { String(cString: strerror(result > 0 ? result : errno)) }
 }
 
 public struct FlushOutcome: Equatable, Sendable {

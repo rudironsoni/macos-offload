@@ -3,7 +3,8 @@ import Foundation
 
 /// Space in use on this Mac, not the length of the files. A virtual disk can be far longer.
 enum DiskUsage {
-    static func bytes(_ path: String) -> Int64 {
+    /// With a deadline the sum can be too small.
+    static func bytes(_ path: String, until deadline: ContinuousClock.Instant? = nil) -> Int64 {
         guard let root = strdup(path) else { return 0 }
         defer { free(root) }
         var paths: [UnsafeMutablePointer<CChar>?] = [root, nil]
@@ -11,6 +12,7 @@ enum DiskUsage {
         defer { fts_close(walk) }
         var total: Int64 = 0
         while let entry = fts_read(walk) {
+            if let deadline, ContinuousClock.now >= deadline { break }
             let kind = Int32(entry.pointee.fts_info)
             if [FTS_F, FTS_D, FTS_SL, FTS_DEFAULT].contains(kind), let node = entry.pointee.fts_statp { total += Int64(node.pointee.st_blocks) * 512 }
         }

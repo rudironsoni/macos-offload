@@ -161,7 +161,8 @@ struct QuietRunner: CommandRunning {
     let before = try [config.root, config.home].map { try FileManager.default.subpathsOfDirectory(atPath: $0).sorted() }
     var options = Setup.Options(toolPath: "/tmp/macos-offload")
     let said = LockedBox([String]())
-    let setup = Setup(runner: QuietRunner(), ask: { $0.hasPrefix("Start?") ? "n" : $0.hasPrefix("Keep any") ? "" : "y" }, say: { line in said.update { $0.append(line) } })
+    var setup = Setup(runner: QuietRunner(), ask: { $0.hasPrefix("Start?") ? "n" : $0.hasPrefix("Keep any") ? "" : "y" }, say: { line in said.update { $0.append(line) } })
+    setup.applications = try engineTemporaryDirectory()
     #expect(throws: CommandError.self) { try setup.run(config: config, options: options) }
     options.dryRun = true
     options.cleanCaches = true
@@ -198,6 +199,7 @@ func setupMovesAndRestoresRealFolders() throws {
     options.shell = true
     let said = LockedBox([String]())
     var setup = Setup(runner: QuietRunner(), ask: { _ in Issue.record("asked a question"); return nil }, say: { line in said.update { $0.append(line) } })
+    setup.applications = try engineTemporaryDirectory()
     setup.reporter = StepReporter { line in said.update { $0.append(line) } }
     try setup.run(config: config, options: options)
     let copy = try #require(said.value.firstIndex { $0.hasPrefix("Copy Rust toolchains to the SSD (") }, "\(said.value)")
@@ -290,7 +292,9 @@ func setupMovesAndRestoresRealFolders() throws {
     var options = Setup.Options(toolPath: "/tmp/macos-offload")
     options.dryRun = true
     let said = LockedBox([String]())
-    try Setup(runner: runner, ask: { _ in nil }, say: { line in said.update { $0.append(line) } }).run(config: config, options: options)
+    var setup = Setup(runner: runner, ask: { _ in nil }, say: { line in said.update { $0.append(line) } })
+    setup.applications = try engineTemporaryDirectory()
+    try setup.run(config: config, options: options)
     #expect(said.value.contains { $0.hasPrefix("SSD: \(volume)/offload") }, "\(said.value)")
 }
 
@@ -299,7 +303,8 @@ func setupMovesAndRestoresRealFolders() throws {
     let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
     try write(String(repeating: "x", count: 60_000_000), to: config.home + "/.npm/_cacache/file")
     let asked = LockedBox([String]())
-    let setup = Setup(runner: QuietRunner(), ask: { question in asked.update { $0.append(question) }; return "n" }, say: { _ in })
+    var setup = Setup(runner: QuietRunner(), ask: { question in asked.update { $0.append(question) }; return "n" }, say: { _ in })
+    setup.applications = try engineTemporaryDirectory()
     #expect(throws: CommandError.self) { try setup.run(config: config, options: Setup.Options(toolPath: "/tmp/macos-offload")) }
     let npm = asked.value.first { $0.contains("npm") }
     #expect(npm?.contains("move") == false && npm?.contains("starts empty") == true, "\(asked.value)")

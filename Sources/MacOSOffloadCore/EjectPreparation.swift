@@ -5,6 +5,7 @@ struct EjectPreparation {
     let runner: CommandRunning
     var timeout: TimeInterval = 60
     var profiles: [String] = []
+    var parent: @Sendable (pid_t) -> pid_t? = { EjectPreparation.parent(of: $0) }
 
     struct Tool: Equatable {
         let uid: uid_t
@@ -208,10 +209,30 @@ extension EjectPreparation {
             default: break
             }
         }
+        let simulators = Set(running.filter { $0.path.contains("launchd_sim") }.map(\.pid))
         return running.filter { tool in
             used[tool.pid] != nil && tool.uid == getuid() && tool.pid != getpid() && !Self.leavesByItself(tool)
+                && !isBelow(simulators, tool.pid)
                 && !toolFolders.contains { PathMatching.isDescendant(tool.path, of: $0) }
         }.map { Holder(pid: $0.pid, name: $0.name, isInFolder: used[$0.pid] == true, path: $0.path) }
+    }
+
+    /// Every program of a simulator comes from its launchd_sim. The path in `ps` does not always tell.
+    private func isBelow(_ ancestors: Set<pid_t>, _ pid: pid_t) -> Bool {
+        var current = pid
+        for _ in 0..<32 {
+            guard !ancestors.isEmpty, let next = parent(current), next > 1 else { return false }
+            if ancestors.contains(next) { return true }
+            current = next
+        }
+        return false
+    }
+
+    static func parent(of pid: pid_t) -> pid_t? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return pid_t(info.pbi_ppid)
     }
 
     /// Parts of macOS, simulators and this tool. They let go when asked.

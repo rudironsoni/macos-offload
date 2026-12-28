@@ -27,6 +27,8 @@ public struct Setup {
     let say: (String) -> Void
     var actions: MountActions?
     var applications = "/Applications"
+    /// For all Xcodes together. One has hundreds of thousands of files, and some Macs have many.
+    var measuringTime: Duration = .seconds(10)
     public var reporter: StepReporter?
 
     public init(runner: CommandRunning = SystemCommandRunner(), ask: @escaping (String) -> String?, say: @escaping (String) -> Void) {
@@ -149,6 +151,7 @@ public struct Setup {
     /// Xcode is never moved by setup. These are the steps that also free the space.
     func xcodeAdvice(config: StorageConfig) -> [String] {
         let names = ((try? FileManager.default.contentsOfDirectory(atPath: applications)) ?? []).sorted()
+        let deadline = ContinuousClock.now + measuringTime
         return names.filter { $0.hasPrefix("Xcode") && $0.hasSuffix(".app") }.flatMap { name -> [String] in
             let path = applications + "/" + name
             // A link has nothing to move, and Xcodes.app is another program.
@@ -157,7 +160,10 @@ public struct Setup {
             let folder = (try? config.appsDirectory()) ?? config.xcodeRoot
             let tools = "/Library/Developer/CommandLineTools"
             let missing = FileManager.default.fileExists(atPath: tools + "/usr/bin/git") ? [] : ["xcode-select --install, and wait until it is done"]
-            return ["\(name) uses \(DiskUsage.text(DiskUsage.bytes(path))) in \(applications). Setup does not move it. To move it after setup:"]
+            let bytes = DiskUsage.bytes(path, until: deadline)
+            let size = ContinuousClock.now < deadline ? " uses \(DiskUsage.text(bytes))"
+                : bytes >= 1_000_000_000 ? " uses more than \(DiskUsage.text(bytes))" : " is"
+            return ["\(name)\(size) in \(applications). Setup does not move it. To move it after setup:"]
                 + Self.numbered(missing + [
                     "sudo xcode-select --switch \(tools) (git and clang then work without the SSD)",
                     "macos-offload xcodes adopt \(path.shellQuoted) (copies and checks it, then asks before the old one goes to the Trash)",

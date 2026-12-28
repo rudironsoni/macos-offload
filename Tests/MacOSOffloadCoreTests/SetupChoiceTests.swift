@@ -224,3 +224,15 @@ private final class Conversation {
     _ = talk.stopped()
     #expect(talk.said.contains { $0.hasPrefix("Archives cannot be made again") })
 }
+
+/// GitHub's Macs have many Xcodes, and counting all their files took setup more than ten minutes.
+@Test func setupStopsMeasuringXcodesInTime() throws {
+    var setup = Setup(runner: EngineRunner(), ask: { _ in nil }, say: { _ in })
+    setup.applications = try engineTemporaryDirectory()
+    for name in ["Xcode-1.app", "Xcode-2.app"] { try fill(setup.applications + "/" + name + "/Contents/Developer") }
+    let config = StorageConfig(root: "/Volumes/SSD", home: try engineTemporaryDirectory())
+    #expect(setup.xcodeAdvice(config: config).filter { $0.contains(".app uses ") }.count == 2)
+    setup.measuringTime = .zero
+    let late = setup.xcodeAdvice(config: config).joined(separator: "\n")
+    #expect(late.contains("Xcode-1.app is in ") && late.contains("Xcode-2.app is in ") && !late.contains(" uses "), "\(late)")
+}

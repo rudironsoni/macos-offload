@@ -250,3 +250,30 @@ func aRealDiskWithAShellInItIsEjectedAfterTheShellLeaves() throws {
     #expect(try actions.state.mounts().entry(at: folder) == nil)
     #expect(try actions.state.attachments().attachments(of: disk).isEmpty)
 }
+
+/// Seen on macOS 15: a program of a running simulator, whose path in `ps` does not show it. The
+/// eject shuts that simulator down itself, and nobody can quit `assetsd` by hand.
+@Test func programsOfARunningSimulatorDoNotStopAnEject() {
+    struct Fixed: CommandRunning {
+        func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
+            let processes = ["\(getuid()) 50 launchd_sim /data/bootstrap.plist", "\(getuid()) 51 assetsd", "\(getuid()) 52 assetsd-helper", "\(getuid()) 53 /opt/editor"]
+            let files = [51, 52, 53].map { "p\($0)\nf5\nG0x1;0x0\nn/disk/file" }
+            return ProcessResult(exitCode: 0, stdout: (executable == "/bin/ps" ? processes : files).joined(separator: "\n"), stderr: "")
+        }
+    }
+    var prep = EjectPreparation(runner: Fixed())
+    prep.parent = { [51: 50, 52: 51, 53: 1][$0] }
+    #expect(prep.holders(on: ["/disk"], ignoring: []).map(\.pid) == [53])
+}
+
+@Test func theParentOfAProcessIsRead() {
+    #expect(EjectPreparation.parent(of: getpid()) == getppid())
+    #expect(EjectPreparation.parent(of: -1) == nil)
+}
+
+/// The call returns the error and leaves errno alone, so the log said "Undefined error: 0".
+@Test func aFailedFlushNamesItsReason() {
+    #expect(SystemVolumeSyncer.reason(EIO) == String(cString: strerror(EIO)))
+    errno = EBUSY
+    #expect(SystemVolumeSyncer.reason(-1) == String(cString: strerror(EBUSY)))
+}
