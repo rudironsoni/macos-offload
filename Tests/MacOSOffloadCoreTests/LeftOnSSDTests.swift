@@ -390,7 +390,7 @@ func theWayBackToRuntimesTakesTheOtherSourceOutFirst(_ installed: [String]) thro
     let lines = try world.setup({ _ in }, answer: { $0.hasPrefix("Start?") ? "n" : "" })
     let question = try #require(lines.firstIndex { $0.hasPrefix("ASK Keep any") })
     let standard = Components.all.filter { $0.tier == .standard }
-    for component in standard where !Components.isUnused(component.id, config: world.config) { #expect(lines[..<question].contains { $0.contains("(\(component.id))") }, "\(component.id)") }
+    for component in standard where Components.leftOut(component.id, config: world.config) == nil { #expect(lines[..<question].contains { $0.contains("(\(component.id))") }, "\(component.id)") }
     #expect(lines.contains { $0.contains("(pip)") && $0.hasSuffix("3 MB") })
     #expect(lines.contains { $0.contains("(go)") && !$0.contains("MB") })
 }

@@ -430,6 +430,37 @@ private struct SelectRunner: CommandRunning {
     #expect(text.contains("unset DEVELOPER_DIR"))
 }
 
+/// The selected Xcode is in the image, which the wrapper itself mounts.
+@Test func theSelectedXcodeServesWhenTheWrapperMountsIt() throws {
+    let commands: [(WrapperKind, [String])] = [(.xcodebuild, ["-list"]), (.xcodebuild, ["-scheme", "A", "build"]),
+                                               (.xcrun, ["xcodebuild", "-list"]), (.simctl, ["list"])]
+    for hasLocal in [true, false] {
+        for (kind, arguments) in commands {
+            for fails in [false, true] {
+                let mac = try Mac()
+                let c = mac.config
+                if hasLocal { try xcode(mac.apps + "/Xcode.app") }
+                let selected = c.appMount + "/Xcode-27.app"
+                let plan = WrapperRunner.plan(
+                    kind, arguments: arguments, config: c, environment: [:], mounts: Components.mounts(ids: ["xcode-apps", "devices"], config: c),
+                    selectedXcode: { developer(selected) }, managedXcodes: { _ in [c.appMount + "/Xcode-26.app", selected] }, applications: mac.apps
+                ) {
+                    try xcode(selected)
+                    // Another image of the same install.
+                    if fails { throw CommandError("archives is busy", exitCode: 75) }
+                    return c
+                }
+                if case .refuse(_, 75) = plan, fails { continue }
+                guard case .exec(_, _, let added, _) = plan else {
+                    Issue.record("refused \(arguments), local \(hasLocal), fails \(fails): \(plan)")
+                    continue
+                }
+                #expect(added["DEVELOPER_DIR"] == nil, "\(arguments), local \(hasLocal), fails \(fails)")
+            }
+        }
+    }
+}
+
 // MARK: - 7 and 9. runtime-download
 
 private func downloading(_ mac: Mac, writes names: [String], free: @escaping (String) -> Int64 = { _ in .max }, dryRun: Bool = false,

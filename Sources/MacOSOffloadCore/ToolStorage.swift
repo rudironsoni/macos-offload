@@ -77,7 +77,10 @@ struct ToolStorage: Sendable {
 
     /// Two more places where the user can choose the cache of CocoaPods. CP_CACHE_DIR would win over both.
     private static func hasOtherPodCache(_ current: [String: String], home: String) -> Bool {
-        if current["CP_HOME_DIR"]?.isEmpty == false { return true }
+        current["CP_HOME_DIR"]?.isEmpty == false || podSettingsNameCache(home: home)
+    }
+
+    static func podSettingsNameCache(home: String) -> Bool {
         let settings = try? String(contentsOfFile: home + "/.cocoapods/config.yaml", encoding: .utf8)
         return settings?.split(whereSeparator: \.isNewline).contains { $0.contains(#/^[:"']*cache_root\b/#) } == true
     }
@@ -389,6 +392,9 @@ extension MountActions {
                 let path = try tool.directory(config, saved)
                 try tool.verify(path, config)
                 try tool.checkVM(path, config, saved)
+                if tool.id == "orbstack", let problem = VMData.orbStackProblem(home: config.home) {
+                    FileHandle.standardError.write(Data("macos-offload: warning: \(problem.detail)\n".utf8))
+                }
                 if tool.id == "homebrew" { tool.warnAboutHomebrewOverride(config, path: path) }
                 try tool.apply(path, home: config.home, command: &args, env: &env)
                 for child in env.values where child.hasPrefix(path + "/") {
@@ -488,13 +494,18 @@ extension MountActions {
                 try EjectPreparation(runner: runner).requireStoppedVMs([id])
                 guard action == "adopt" else { throw CommandError("use the product to move virtual disks, then adopt the folder", exitCode: 78) }
             }
-            if !exporting && !PathMatching.same(requested, current), try StorageTransfer.info(current) != nil,
+            let layout = action == "import" ? CacheLayout.all[id] : nil
+            if layout == nil, !exporting && !PathMatching.same(requested, current), try StorageTransfer.info(current) != nil,
                try !StorageTransfer.entries(current).isEmpty {
                 throw CommandError("refusing to replace occupied \(id) storage", exitCode: 78)
             }
             let source = exporting ? current : requested
             guard let node = try StorageTransfer.info(source), node.st_mode & S_IFMT == S_IFDIR else {
                 throw CommandError("expected an existing directory: \(source)", exitCode: 78)
+            }
+            if let layout {
+                let parts = try CacheLayout.parts(layout, in: source, tool: id, home: config.home)
+                return try importCaches(parts, from: source, of: tool, to: current, config: config, dryRun: dryRun)
             }
             let target: String
             if action == "adopt" {

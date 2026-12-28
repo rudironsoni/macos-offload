@@ -103,6 +103,86 @@ func anOrbStackWithoutAReadableVersionIsNamed(info: String?) throws {
     #expect(!checks(world).contains { $0.label.contains("OrbStack") })
 }
 
+/// The same words as in doctor, before the data goes to the disk.
+@Test func installAndSetupNameAnOldOrbStack() throws {
+    for (version, isOld) in [("2.2.3", true), ("2.2.4", false)] {
+        let (world, place) = try orbStackWorld(plist(version))
+        let text = checks(world).first { $0.label.contains("OrbStack") }?.detail
+        #expect((text != nil) == isOld)
+        func setup() throws -> [String] {
+            let said = LockedBox([String]())
+            var setup = Setup(runner: world.runner, ask: { _ in nil }, say: { line in said.update { $0.append(line) } })
+            setup.actions = world.actions
+            setup.applications = try engineTemporaryDirectory()
+            var options = Setup.Options(toolPath: "/tmp/macos-offload")
+            (options.load, options.shell, options.yes, options.dryRun) = (false, false, true, true)
+            try setup.run(config: world.config, options: options)
+            return said.value
+        }
+        func check(_ lines: [String], _ place: String) {
+            let found = lines.filter { $0.contains("replace a disconnected data drive") }
+            #expect(found == (text.map { ["Warning: " + $0] } ?? []), "\(place) \(version): \(lines)")
+        }
+        check(try setup(), "setup, with the data on the disk")
+        check(world.actions.installPlan(config: world.config, request: .none, policy: .requireChoice).lines, "repair")
+        // Setup also names it with the steps that move the data from this Mac.
+        let local = world.config.home + "/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img.raw"
+        try write("", to: local)
+        try Data(repeating: 7, count: 101_000_000).write(to: URL(fileURLWithPath: local))
+        check(try setup(), "setup, with data on both")
+        _ = try world.install(ComponentRequest(only: ["pip"]))
+        _ = try world.actions.uninstall(components: ComponentRequest(only: ["orbstack"]), config: world.config, dryRun: false)
+        try fm.removeItem(atPath: world.config.home + "/.orbstack")
+        try fm.removeItem(atPath: place)
+        check(try setup(), "setup, with the data on this Mac")
+        check(world.actions.installPlan(config: world.config, request: yolo("orbstack"), policy: .requireChoice).lines, "install")
+        #expect(!world.actions.installPlan(config: world.config, request: .none, policy: .requireChoice).lines.contains { $0.contains("OrbStack") })
+    }
+}
+
+@Test func toolsRunNamesAnOldOrbStack() throws {
+    let tool = try #require(builtTool())
+    for (version, isOld) in [("2.2.3", true), ("2.2.4", false)] {
+        let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+        try fm.createDirectory(atPath: config.xcodeRoot, withIntermediateDirectories: true)
+        // Without this file an install allocates 2 GiB.
+        try Data([0]).write(to: URL(fileURLWithPath: config.spaceReservePath))
+        let place = ["--root", config.root, "--home", config.home]
+        func run(_ words: [String]) throws -> ProcessResult {
+            try SystemCommandRunner().run(tool, arguments: words, environment: ["HOME": config.home], timeoutSeconds: 60)
+        }
+        let install = try run(["mounts", "install", "--profile", "yolo", "--only", "orbstack", "--scope", "user"] + place)
+        try #require(install.exitCode == 0, "\(install)")
+        try write(plist(version), to: config.home + "/Applications/OrbStack.app/Contents/Info.plist")
+        try write("data", to: config.root + "/Tools/orbstack/data.img.raw")
+        try write(#"{"data_dir":"\#(config.root)/Tools/orbstack"}"#, to: config.home + "/.orbstack/vmconfig.json")
+        let result = try run(["tools", "run", "orbstack"] + place + ["--", "/bin/echo", "started"])
+        #expect(result.exitCode == 0 && result.stdout == "started\n", "\(result)")
+        let text = VMData.orbStackProblem(home: config.home).map { "macos-offload: warning: \($0.detail)\n" }
+        #expect(result.stderr == (text ?? "") && (text != nil) == isOld, "\(result)")
+    }
+}
+
+/// A failed mount explains itself in one line. What is wrong with this Mac still needs its own.
+@Test func plainStatusShowsProblemsOfThisMacWhileAMountHasFailed() throws {
+    let (world, _) = try orbStackWorld(plist("2.2.3"))
+    _ = try world.install(ComponentRequest(profile: .yolo, only: ["archives", "ollama"]))
+    world.state.detach(try #require(Components.mounts(ids: ["archives"], config: world.config).first))
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: world.config.mountArchivesMount)
+    try write("x", to: world.config.mountArchivesMount + "/New.xcarchive")
+    var actions = world.actions
+    actions.environment = ["HOME": world.config.home, "OLLAMA_MODELS": "/elsewhere"]
+    let report = actions.status(config: world.config, scope: .user)
+    #expect(report.lifecycle?.state == .failed && !report.isOffline)
+    let lines = MountStatusFormatter.messages(for: report)
+    #expect(lines.first?.hasPrefix("FAIL mount lifecycle failed") == true, "\(lines)")
+    for text in ["OrbStack 2.2.3", "OLLAMA_MODELS is set to /elsewhere", "WARN Local files in archives", "WARN Mount agent is running"] {
+        #expect(lines.contains { $0.contains(text) }, "\(text): \(lines)")
+    }
+    // The line about the mount says it already.
+    #expect(!lines.contains { $0.contains("Mount archives is mounted at") }, "\(lines)")
+}
+
 // MARK: - Ollama with another folder
 
 @Test func anOllamaThatReadsAnotherFolderIsNamed() throws {
@@ -140,9 +220,13 @@ func anOrbStackWithoutAReadableVersionIsNamed(info: String?) throws {
     #expect(try found().isEmpty)
     try sql("UPDATE settings SET models = '\(world.config.home)/.ollama/models'")
     #expect(try found().isEmpty)
-    try sql("UPDATE settings SET models = '/elsewhere'")
+    // The app ignores a folder that is not there, and Ollama uses the usual one.
+    try sql("UPDATE settings SET models = '/no/such/folder'")
+    #expect(try found().isEmpty)
+    let elsewhere = try engineTemporaryDirectory(), new = try engineTemporaryDirectory()
+    try sql("UPDATE settings SET models = '\(elsewhere)'")
     let named = try found()
-    #expect(named.count == 1 && named.first?.status == .warn && named.first?.detail?.contains("/elsewhere") == true, "\(named)")
+    #expect(named.count == 1 && named.first?.status == .warn && named.first?.detail?.contains(elsewhere) == true, "\(named)")
     #expect(named.first?.detail?.contains(world.config.home + "/.ollama/models") == true)
 
     // The app is open, and its last change is only in the log of the database.
@@ -151,13 +235,13 @@ func anOrbStackWithoutAReadableVersionIsNamed(info: String?) throws {
     app.arguments = [file]
     (app.standardInput, app.standardOutput) = (input, output)
     try app.run()
-    try input.fileHandleForWriting.write(contentsOf: Data("UPDATE settings SET models = '/new'; SELECT 'done';\n".utf8))
+    try input.fileHandleForWriting.write(contentsOf: Data("UPDATE settings SET models = '\(new)'; SELECT 'done';\n".utf8))
     _ = output.fileHandleForReading.availableData
-    #expect(try found().first?.detail?.contains("/new") == true)
+    #expect(try found().first?.detail?.contains(new) == true)
     // It crashed, and its log stays.
     kill(app.processIdentifier, SIGKILL)
     app.waitUntilExit()
-    #expect(try found().first?.detail?.contains("/new") == true)
+    #expect(try found().first?.detail?.contains(new) == true)
 }
 
 @Test func aBrokenDatabaseOfTheOllamaAppIsNoAnswer() throws {

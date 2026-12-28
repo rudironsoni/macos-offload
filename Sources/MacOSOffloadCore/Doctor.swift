@@ -13,6 +13,11 @@ public struct DoctorCheck: Codable, Equatable, Sendable {
     public let status: CheckStatus
     public let label: String
     public let detail: String?
+    /// True for something on this Mac, which no other check explains. It shows also while a mount
+    /// has failed. Not part of the JSON.
+    var isAboutThisMac = false
+
+    private enum CodingKeys: CodingKey { case status, label, detail }
 
     public init(_ status: CheckStatus, _ label: String, detail: String? = nil) {
         self.status = status

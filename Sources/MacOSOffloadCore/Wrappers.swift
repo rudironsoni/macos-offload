@@ -168,15 +168,19 @@ public struct WrapperRunner {
 
         // xcodebuild holds its output back when it is piped. Keep it live, as before, unless
         // the user decided otherwise.
-        var added = local
+        var added: [String: String] = [:]
         if xcodebuildArguments != nil, environment["NSUnbufferedIO"] == nil {
             added["NSUnbufferedIO"] = "YES"
         }
 
+        // Preparing the disk can mount the image with the selected Xcode, also when it then fails.
+        func hasSelected() -> Bool { isOpen && selected.map { FileManager.default.fileExists(atPath: $0) } == true }
         let ready: StorageConfig
         do {
             ready = try prepare()
+            if !hasSelected() { added.merge(local) { $1 } }
         } catch {
+            if !hasSelected() { added.merge(local) { $1 } }
             let message = (error as? CommandError)?.message ?? error.localizedDescription
             let reason = message.split(separator: "\n").first.map(String.init) ?? "unknown"
             var custom: String?
@@ -216,7 +220,8 @@ public struct WrapperRunner {
         }
 
         // Only now is the image of the Xcode apps mounted.
-        let found = hasNoXcode ? managedXcodes(ready) : []
+        let isMissing = hasNoXcode && (!hasSelected() || selected.map(LocalXcode.isTools) == true)
+        let found = isMissing ? managedXcodes(ready) : []
         if found.count > 1 { return severalXcodes(found, tool: tool, kind, arguments, config) }
         if found.count == 1 { added.merge(developerDir(found[0])) { $1 } }
 

@@ -142,10 +142,6 @@ public struct StorageActions {
         return ["Nothing is installed yet, so the wrappers run the real tools without the disk. They do not use --root. To use the disk run: macos-offload setup"]
     }
 
-    static func hasShims(config: StorageConfig) -> Bool {
-        ["xcrun", "simctl", "xcodebuild"].contains { (try? isOurs($0, config: config)) == true }
-    }
-
     /// Nil when there is nothing at the path.
     private static func isOurs(_ name: String, config: StorageConfig) throws -> Bool? {
         let path = config.shimDirectory + "/" + name
@@ -157,13 +153,13 @@ public struct StorageActions {
     }
 
     /// Removes the wrappers in the shim folder, links and scripts. Says what it left.
-    static func removeShims(config: StorageConfig) -> [String] {
+    static func removeShims(config: StorageConfig, dryRun: Bool = false) -> [String] {
         ["xcrun", "simctl", "xcodebuild"].compactMap { name in
             let path = config.shimDirectory + "/" + name
             do {
                 guard let ours = try isOurs(name, config: config) else { return nil }
                 guard ours else { return "Kept \(path), which is not from macos-offload" }
-                guard unlink(path) == 0 else { throw CommandError(String(cString: strerror(errno))) }
+                guard dryRun || unlink(path) == 0 else { throw CommandError(String(cString: strerror(errno))) }
                 return "Remove the \(name) wrapper"
             } catch { return "Kept \(path): \((error as? CommandError)?.message ?? error.localizedDescription)" }
         }

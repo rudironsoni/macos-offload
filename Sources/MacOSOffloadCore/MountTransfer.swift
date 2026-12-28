@@ -258,7 +258,10 @@ extension MountActions {
             }
             try StorageTransfer.checkSpace(needed: required, available: freeBytes(config.home), path: config.home)
             plans.insert("Restore requires \(required) bytes including headroom", at: 0)
-            if dryRun { return plans }
+            if dryRun {
+                let gone = removeCommands(ids, whole: remaining.isEmpty, config: given, dryRun: true)
+                return plans + gone.lines + gone.advice
+            }
             var journal = try MountOperation(kind: .restore, config: config, uuid: saved.volumeUUID,
                                              previous: saved, mounts: mounts, table: table, components: ids)
             try journal.save(config)
@@ -308,8 +311,8 @@ extension MountActions {
                         volumeUUID: saved.volumeUUID, mountedIDs: verified), config: config)
                 }
                 try journal.finish(config)
-                plans += ToolLaunchers(config: given, ids: ids).remove()
-                if remaining.isEmpty { plans += StorageActions.removeShims(config: given) + ShellSettings.remove(config: given, runner: runner) }
+                let gone = removeCommands(ids, whole: remaining.isEmpty, config: given, dryRun: false)
+                plans += gone.lines + gone.advice
             } catch {
                 try failAndUndo(error, journal, config)
             }
