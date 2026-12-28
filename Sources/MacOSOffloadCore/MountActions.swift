@@ -948,7 +948,8 @@ public struct MountActions {
                 supported: component.minimumMacOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
                 data: component.data,
                 testedMacOS: component.testedMacOS,
-                pinned: saved?.pinned?.contains(component.id) == true
+                pinned: saved?.pinned?.contains(component.id) == true,
+                note: Components.note(component.id)
             )
         }
     }

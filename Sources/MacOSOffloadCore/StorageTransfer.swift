@@ -92,6 +92,12 @@ enum StorageTransfer {
 
     /// The space a copy needs, and the paths below `path` that `copy` leaves out.
     static func measure(_ path: String, image: Bool = false) throws -> (bytes: Int64, skipped: [String]) {
+        var links: Set<FileID> = []
+        return try measure(path, image: image) { links.insert(FileID($0)).inserted }
+    }
+
+    /// `isNew` is false for a file that already counted under another name.
+    private static func measure(_ path: String, image: Bool, isNew: (stat) -> Bool) throws -> (bytes: Int64, skipped: [String]) {
         var total: Int64 = 4096
         var skipped: [String] = []
         for name in try entries(path, image: image) {
@@ -99,9 +105,10 @@ enum StorageTransfer {
             guard let node = try info(file) else { throw CommandError("file disappeared: \(file)") }
             switch node.st_mode & S_IFMT {
             case S_IFDIR:
-                let inner = try measure(file)
+                let inner = try measure(file, image: false, isNew: isNew)
                 total += inner.bytes
                 skipped += inner.skipped.map { name + "/" + $0 }
+            case S_IFREG where node.st_nlink > 1 && !isNew(node): break
             case S_IFLNK, S_IFREG: total += max(4096, isSparse(node) ? Int64(node.st_blocks) * 512 : node.st_size)
             case S_IFSOCK, S_IFIFO: skipped.append(name)
             default: throw CommandError("unsupported special file: \(file)")
@@ -114,9 +121,9 @@ enum StorageTransfer {
         skipped.isEmpty ? [] : ["Skip in \(name) (sockets and pipes hold no data): \(skipped.joined(separator: ", "))"]
     }
 
-    /// For copies that must be complete, such as an app bundle.
+    /// For copies that must be complete, such as an app bundle. `copyItem` makes a file of every name.
     static func bytes(_ path: String) throws -> Int64 {
-        let size = try measure(path)
+        let size = try measure(path, image: false) { _ in true }
         if let special = size.skipped.first { throw CommandError("unsupported special file: \(path)/\(special)") }
         return size.bytes
     }
@@ -128,12 +135,30 @@ enum StorageTransfer {
 
     private final class CopyDelegate: NSObject, FileManagerDelegate {
         var failure: CommandError?
+        /// Where the first name of a file went.
+        private var links: [FileID: String] = [:]
+        private var large: (path: String, bytes: Int64, start: UInt64)?
+        private var bytes: Int64 = 0
+        private var nanoseconds: UInt64 = 0
+        var speed: CopySpeed { CopySpeed(bytes: bytes, seconds: Double(nanoseconds) / 1e9) }
 
         func fileManager(_ fileManager: FileManager, shouldCopyItemAtPath source: String, toPath destination: String) -> Bool {
+            finishLarge()
             guard failure == nil else { return false }
             // An unreadable item is not skipped: the copy itself reports the error.
             guard (try? holdsNoData(source)) != true else { return false }
-            guard let node = try? info(source), isSparse(node) else { return true }
+            guard let node = try? info(source), node.st_mode & S_IFMT == S_IFREG else { return true }
+            if node.st_nlink > 1 {
+                if let first = links[FileID(node)] {
+                    failure = Self.addName(destination, to: first)
+                    return false
+                }
+                links[FileID(node)] = destination
+            }
+            // Small files say little about the disk.
+            let used = Int64(node.st_blocks) * 512
+            if used >= 8_000_000 { large = (destination, used, DispatchTime.now().uptimeNanoseconds) }
+            guard isSparse(node) else { return true }
             // FileManager fills the holes of a file that goes to another volume.
             let flags = COPYFILE_ALL | COPYFILE_DATA_SPARSE | COPYFILE_EXCL | COPYFILE_NOFOLLOW
             if copyfile(source, destination, nil, copyfile_flags_t(flags)) != 0 {
@@ -141,9 +166,36 @@ enum StorageTransfer {
             }
             return false
         }
+
+        /// The time until the disk has the file, not only the memory.
+        func finishLarge() {
+            guard let file = large else { return }
+            large = nil
+            let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW)
+            guard descriptor >= 0 else { return }
+            defer { close(descriptor) }
+            guard fsync(descriptor) == 0 else { return }
+            bytes += file.bytes
+            nanoseconds += DispatchTime.now().uptimeNanoseconds - file.start
+        }
+
+        private static func addName(_ path: String, to first: String) -> CommandError? {
+            if link(first, path) == 0 { return nil }
+            var reason = errno
+            // The copy of a locked file is locked too, and then takes no other name.
+            let locks = UInt32(UF_IMMUTABLE | UF_APPEND)
+            if reason == EPERM, let node = try? info(first), node.st_flags & locks != 0, lchflags(first, node.st_flags & ~locks) == 0 {
+                let linked = link(first, path) == 0
+                reason = errno
+                _ = lchflags(first, node.st_flags)
+                if linked { return nil }
+            }
+            return CommandError("cannot link \(path): \(String(cString: strerror(reason)))")
+        }
     }
 
-    static func copy(_ source: String, to destination: String, fromImage: Bool = false, intoImage: Bool = false) throws {
+    @discardableResult
+    static func copy(_ source: String, to destination: String, fromImage: Bool = false, intoImage: Bool = false) throws -> CopySpeed {
         let names = try dataEntries(source, image: fromImage)
         guard try entries(destination, image: intoImage).isEmpty,
               !intoImage || names.isDisjoint(with: metadata) else {
@@ -159,13 +211,50 @@ enum StorageTransfer {
             try copier.copyItem(atPath: source + "/" + name, toPath: destination + "/" + name)
             if let failure = delegate.failure { throw failure }
         }
+        delegate.finishLarge()
         try fm.setAttributes([.posixPermissions: Int(sourceMode & 0o777)], ofItemAtPath: destination)
-        try verify(source, destination, fromImage: fromImage, intoImage: intoImage)
+        try verify(source, destination, fromImage: fromImage, intoImage: intoImage, links: true)
+        return delegate.speed
+    }
+
+    /// Nil unless a copy is clearly larger than its source.
+    static func growthNote(_ id: String, from: Int64, to: Int64, clones: Bool = true) -> String? {
+        guard to - from >= 100_000_000, to > from + from / 4 else { return nil }
+        return "The copy of \(id) uses \(DiskUsage.text(to)) instead of \(DiskUsage.text(from))"
+            + (clones ? ", because files that shared space (APFS clones) are separate in a copy" : "")
+    }
+
+    static func growthNote(_ id: String, source: String, copy: String) -> String? {
+        let from = DiskUsage.bytes(source, clonesOnce: true), to = DiskUsage.bytes(copy, clonesOnce: true)
+        let shared = DiskUsage.bytes(source) - from
+        return growthNote(id, from: from, to: to, clones: shared >= (to - from) / 2)
+    }
+
+    /// Every name of a file in the source has to be a name of one file in the copy, and the other way round.
+    private struct LinkMap {
+        private var copies: [FileID: FileID] = [:]
+        private var sources: [FileID: FileID] = [:]
+
+        mutating func matches(_ a: stat, _ b: stat) -> Bool {
+            guard a.st_nlink > 1 || b.st_nlink > 1 else { return true }
+            let left = FileID(a), right = FileID(b)
+            if copies[left] == nil, sources[right] == nil {
+                copies[left] = right
+                sources[right] = left
+            }
+            return copies[left] == right && sources[right] == left
+        }
     }
 
     // Compare every filename, type, link target and regular file byte without following links.
     // Sockets and pipes are left out on both sides, as in `copy`.
-    static func verify(_ source: String, _ destination: String, fromImage: Bool = false, intoImage: Bool = false) throws {
+    // With `links`, files with several names must have them in the copy too.
+    static func verify(_ source: String, _ destination: String, fromImage: Bool = false, intoImage: Bool = false, links: Bool = false) throws {
+        var map = links ? LinkMap() : nil
+        try verify(source, destination, fromImage: fromImage, intoImage: intoImage, links: &map)
+    }
+
+    private static func verify(_ source: String, _ destination: String, fromImage: Bool, intoImage: Bool, links: inout LinkMap?) throws {
         let names = try dataEntries(source, image: fromImage)
         guard try dataEntries(destination, image: intoImage) == names,
               let a = try info(source), let b = try info(destination), a.st_mode & 0o777 == b.st_mode & 0o777 else {
@@ -177,10 +266,11 @@ enum StorageTransfer {
             let failure = CommandError("copy verification failed: \(right)")
             guard let a = try info(left), let b = try info(right), a.st_mode == b.st_mode else { throw failure }
             switch a.st_mode & S_IFMT {
-            case S_IFDIR: try verify(left, right)
+            case S_IFDIR: try verify(left, right, fromImage: false, intoImage: false, links: &links)
             case S_IFLNK:
                 guard try fm.destinationOfSymbolicLink(atPath: left) == fm.destinationOfSymbolicLink(atPath: right) else { throw failure }
             case S_IFREG:
+                guard links?.matches(a, b) != false else { throw failure }
                 guard try sameContents(left, a, right, b) else { throw failure }
             default: throw failure
             }
@@ -349,5 +439,23 @@ enum StorageTransfer {
             throw CommandError("refusing to replace occupied or busy folder \(target). Staged copy: \(source)")
         }
         try renameExclusive(source, target)
+    }
+}
+
+/// Of the large files in a copy. Reading the source is part of it.
+struct CopySpeed: Equatable {
+    /// Less than this can be over before a disk shows how fast it is.
+    static let minimumBytes: Int64 = 1_000_000_000
+    var bytes: Int64 = 0
+    var seconds: Double = 0
+
+    static func + (a: CopySpeed, b: CopySpeed) -> CopySpeed { CopySpeed(bytes: a.bytes + b.bytes, seconds: a.seconds + b.seconds) }
+
+    var line: String? {
+        guard bytes >= Self.minimumBytes, seconds > 0 else { return nil }
+        let speed = Int64(Double(bytes) / seconds / 1e6)
+        let text = "Copied to the SSD at \(speed) MB/s"
+        guard speed < 100 else { return text }
+        return text + ". That is slow, so builds and simulators can be slow too. Try another cable or port, and connect the SSD without a hub."
     }
 }

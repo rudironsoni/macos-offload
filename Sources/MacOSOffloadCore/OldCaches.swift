@@ -3,20 +3,45 @@ import Foundation
 
 /// Space in use on this Mac, not the length of the files. A virtual disk can be far longer.
 enum DiskUsage {
+    /// With `clonesOnce`, blocks that files share as APFS clones also count once.
     /// With a deadline the sum can be too small.
-    static func bytes(_ path: String, until deadline: ContinuousClock.Instant? = nil) -> Int64 {
+    static func bytes(_ path: String, clonesOnce: Bool = false, until deadline: ContinuousClock.Instant? = nil) -> Int64 {
         guard let root = strdup(path) else { return 0 }
         defer { free(root) }
         var paths: [UnsafeMutablePointer<CChar>?] = [root, nil]
         guard let walk = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return 0 }
         defer { fts_close(walk) }
         var total: Int64 = 0
+        var links: Set<FileID> = []
+        var clones: Set<UInt64> = []
         while let entry = fts_read(walk) {
             if let deadline, ContinuousClock.now >= deadline { break }
             let kind = Int32(entry.pointee.fts_info)
-            if [FTS_F, FTS_D, FTS_SL, FTS_DEFAULT].contains(kind), let node = entry.pointee.fts_statp { total += Int64(node.pointee.st_blocks) * 512 }
+            guard [FTS_F, FTS_D, FTS_SL, FTS_DEFAULT].contains(kind), let node = entry.pointee.fts_statp?.pointee else { continue }
+            // A file with several names uses its blocks once.
+            if kind != FTS_D, node.st_nlink > 1, !links.insert(FileID(node)).inserted { continue }
+            if clonesOnce, kind == FTS_F, let clone = clone(entry.pointee.fts_accpath), !clones.insert(clone.id).inserted {
+                total += clone.ownBytes
+            } else { total += Int64(node.st_blocks) * 512 }
         }
         return total
+    }
+
+    /// What a file and its clones have in common, and the bytes that only this one uses.
+    private static func clone(_ path: UnsafePointer<CChar>) -> (id: UInt64, ownBytes: Int64)? {
+        var wanted = attrlist()
+        wanted.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        wanted.forkattr = attrgroup_t(ATTR_CMNEXT_PRIVATESIZE) | attrgroup_t(ATTR_CMNEXT_CLONEID)
+        var answer = [UInt8](repeating: 0, count: 20)
+        let options = UInt32(FSOPT_ATTR_CMN_EXTENDED) | UInt32(FSOPT_NOFOLLOW)
+        guard getattrlist(path, &wanted, &answer, answer.count, options) == 0 else { return nil }
+        // A 4 byte length, then the two numbers.
+        return answer.withUnsafeBytes { bytes -> (id: UInt64, ownBytes: Int64)? in
+            guard bytes.loadUnaligned(as: UInt32.self) == 20 else { return nil }
+            let own = bytes.loadUnaligned(fromByteOffset: 4, as: Int64.self)
+            let id = bytes.loadUnaligned(fromByteOffset: 12, as: UInt64.self)
+            return id == 0 ? nil : (id: id, ownBytes: own)
+        }
     }
 
     static func text(_ bytes: Int64) -> String {
@@ -24,10 +49,30 @@ enum DiskUsage {
     }
 }
 
+/// The same for every name of a file.
+struct FileID: Hashable {
+    let device: dev_t
+    let inode: ino_t
+    init(_ node: stat) { device = node.st_dev; inode = node.st_ino }
+}
+
 /// What tools left in their usual folders before their storage moved. Every tool downloads or
 /// builds it again.
 struct OldCaches {
-    struct Folder: Equatable { let id: String; let path: String; let bytes: Int64 }
+    struct Folder: Equatable {
+        let id: String
+        let path: String
+        let bytes: Int64
+        /// uv and bun put clones of their files into projects, which keep the blocks.
+        var isShared: Bool { ["uv", "bun"].contains(id) }
+        var note: String { isShared ? ", can free less because projects can share its files" : "" }
+        var name: String { "\(id) cache at \(path) (\(DiskUsage.text(bytes))\(note))" }
+    }
+
+    static func total(_ folders: [Folder]) -> String {
+        let size = DiskUsage.text(folders.reduce(Int64(0)) { $0 + $1.bytes })
+        return folders.contains(where: \.isShared) ? "up to " + size : size
+    }
 
     let config: StorageConfig
     var actions = MountActions()
@@ -75,8 +120,10 @@ struct OldCaches {
     ]
 
     /// Only for tools whose storage on the disk is in use. Without that, deleting saves nothing.
-    func clean(dryRun: Bool) throws -> [String] {
-        func work() throws -> [String] {
+    /// `confirm` sees the list first. Only what it accepted is deleted.
+    func clean(dryRun: Bool, confirm: (([String]) -> Bool)? = nil) throws -> [String] {
+        var found: [Folder] = []
+        func work(_ dryRun: Bool, _ accepted: Set<String>? = nil) throws -> [String] {
             try MountOperation.requireClear(config)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) else {
                 throw CommandError("no disk is set up. Run macos-offload setup first", exitCode: 78)
@@ -86,10 +133,10 @@ struct OldCaches {
                 saved.components?.contains(tool.id) == true && (try? tool.verify(tool.directory(current, saved), current)) != nil
             }
             var lines: [String] = []
-            for folder in find(ready.map(\.id)) {
-                let what = "\(folder.id) cache at \(folder.path) (\(DiskUsage.text(folder.bytes)))"
+            for folder in find(ready.map(\.id)) where accepted?.contains(folder.path) != false {
+                let what = folder.name
                 if let reason = try reasonToKeep(folder) { lines.append("Keep the \(what): \(reason)"); continue }
-                if dryRun { lines.append("Delete the old " + what); continue }
+                if dryRun { lines.append("Delete the old " + what); found.append(folder); continue }
                 do {
                     try StorageTransfer.checkPath(folder.path, below: config.home)
                     try StorageTransfer.removeTree(folder.path)
@@ -98,13 +145,21 @@ struct OldCaches {
             }
             return lines.isEmpty ? ["No old caches to delete"] : lines
         }
-        return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: .default, operation: work)
+        guard !dryRun, let confirm else {
+            return try dryRun ? work(true) : MountLifecycleFiles.withLock(config: config, fileManager: .default) { try work(false) }
+        }
+        // The user can take a long time to answer, so nothing is locked here.
+        let lines = try work(true)
+        guard !found.isEmpty else { return lines }
+        guard confirm(lines) else { return ["Nothing was deleted"] }
+        let accepted = Set(found.map(\.path))
+        return try MountLifecycleFiles.withLock(config: config, fileManager: .default) { try work(false, accepted) }
     }
 }
 
 extension MountActions {
-    public func cleanToolCaches(config: StorageConfig, dryRun: Bool) throws -> [String] {
-        try OldCaches(config: config, actions: self).clean(dryRun: dryRun)
+    public func cleanToolCaches(config: StorageConfig, dryRun: Bool, confirm: (([String]) -> Bool)? = nil) throws -> [String] {
+        try OldCaches(config: config, actions: self).clean(dryRun: dryRun, confirm: confirm)
     }
 }
 

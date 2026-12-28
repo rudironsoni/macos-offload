@@ -5,17 +5,23 @@ import MacOSOffloadCore
 @main
 enum Main {
     static func main() {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        var log: OperationLog?
         do {
-            let arguments = Array(CommandLine.arguments.dropFirst())
             if let wrapper = WrapperCall() { try wrapper.run(arguments) }
             if let launcher = LauncherCall() { try launcher.run(arguments) }
-            try CLI().run(arguments)
+            log = OperationLog(arguments: arguments)
+            try CLI(log: log).run(arguments)
+            log?.finish(exitCode: 0)
         } catch let exit as ExitRequested {
+            log?.finish(exitCode: exit.code)
             Foundation.exit(exit.code)
         } catch let error as CommandError {
+            log?.finish(exitCode: error.exitCode, error: error.message)
             FileHandle.standardError.write(Data((error.message + "\n").utf8))
             Foundation.exit(error.exitCode)
         } catch {
+            log?.finish(exitCode: 1, error: error.localizedDescription)
             FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
             Foundation.exit(1)
         }
@@ -23,6 +29,8 @@ enum Main {
 }
 
 struct CLI {
+    let log: OperationLog?
+
     func run(_ rawArguments: [String]) throws {
         var arguments = Arguments(rawArguments)
         let command = arguments.popCommand() ?? "help"
@@ -101,7 +109,10 @@ struct CLI {
             print(question, terminator: "")
             fflush(stdout)
             return readLine()
-        }, say: { print($0) })
+        }, say: { line in
+            print(line)
+            if line.hasPrefix("==> ") { log?.record([String(line.dropFirst(4))]) }
+        })
         setup.reporter = reporter()
         let config = StorageConfig(root: try setup.chooseRoot(home: home, explicit: root, interactive: terminal && !options.yes), home: home)
         try setup.run(config: config, options: options)
@@ -126,6 +137,7 @@ struct CLI {
                 print(check.humanLine)
             }
             report.space?.lines.forEach { print($0) }
+            report.runtimes?.lines.forEach { print($0) }
 
             if report.passed {
                 print("OK xcode external storage doctor passed")
@@ -246,6 +258,8 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
+        // Asked first, because the uninstall deletes the saved list.
+        let left = scope == .system ? [] : MountActions().leftAfterUninstall(config: config)
         let actions = try MountActions().uninstall(
             config: config,
             scope: scope,
@@ -254,6 +268,7 @@ struct CLI {
             dryRun: dryRun
         )
         printActions(actions, verbose: verbose)
+        left.forEach { print($0) }
     }
 
     private func daemon(arguments: inout Arguments) throws {
@@ -306,7 +321,7 @@ struct CLI {
             let detach = arguments.popFlag("--detach")
             let config = try makeConfig(arguments: &arguments)
             try arguments.rejectUnknown()
-            for line in try MountActions().compact(config: config, only: only, dryRun: dryRun, detach: detach) { print(line) }
+            show(try MountActions().compact(config: config, only: only, dryRun: dryRun, detach: detach))
         case "flush":
             try mountsFlush(arguments: &arguments)
         case "reserve":
@@ -412,6 +427,8 @@ struct CLI {
             return
         }
 
+        // Asked first, because the uninstall deletes the saved list.
+        let left = scope == .system ? [] : MountActions().leftAfterUninstall(config: config)
         let actions = try MountActions().uninstall(
             config: config,
             scope: scope,
@@ -420,6 +437,7 @@ struct CLI {
             dryRun: dryRun
         )
         printActions(actions, verbose: verbose)
+        left.forEach { print($0) }
     }
 
     /// Lists what can be moved to the disk, and what this install has.
@@ -444,6 +462,7 @@ struct CLI {
             print("    Requires macOS \(status.minimumMacOS) or later\(status.supported ? "" : " (unsupported)")")
             print("    Disk unplugged: \(status.whenUnplugged)")
             print("    Data: \(status.dataNote)")
+            if let note = status.note { print("    Note: \(note)") }
             let versions = status.testedMacOS.map(String.init).joined(separator: ", ")
             print("    \(versions.isEmpty ? "Not tested with a real disk" : "Tested with a real disk on macOS " + versions)")
         }
@@ -502,7 +521,7 @@ struct CLI {
 
         let reserve = SpaceReserve()
         if release {
-            try reserve.release(config: config, dryRun: dryRun).forEach { print($0) }
+            show(try reserve.release(config: config, dryRun: dryRun))
         } else if restore {
             guard FileManager.default.fileExists(atPath: config.root) else {
                 throw CommandError("configured external root is not available: \(config.root)", exitCode: 69)
@@ -511,7 +530,7 @@ struct CLI {
             let inPlace = sizeValue == nil
                 ? "the free-space reserve is already in place"
                 : "the free-space reserve is already in place and keeps its size. To change it: mounts reserve --release, then --restore --size-mb N"
-            (actions.isEmpty ? [inPlace] : actions).forEach { print($0) }
+            show(actions.isEmpty ? [inPlace] : actions)
         }
         let check = reserve.check(config: config)
         print(check.humanLine)
@@ -606,9 +625,21 @@ struct CLI {
         let action = arguments.popCommand()
         if action == "clean" {
             let dryRun = arguments.popFlag("--dry-run")
+            let yes = arguments.popFlag("--yes")
             let config = try makeConfig(arguments: &arguments)
             try arguments.rejectUnknown()
-            try MountActions().cleanToolCaches(config: config, dryRun: dryRun).forEach { print($0) }
+            guard yes || dryRun || isatty(STDIN_FILENO) == 1 else {
+                throw CommandError("tools clean asks before it deletes. Run it in a terminal, or add --yes, or preview with --dry-run.", exitCode: 64)
+            }
+            show(try MountActions().cleanToolCaches(config: config, dryRun: dryRun, confirm: yes ? nil : { lines in
+                lines.forEach { print($0) }
+                print("Delete them? The tools download or build them again. [y/N] ", terminator: "")
+                fflush(stdout)
+                let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+                let accepted = ["y", "yes"].contains(answer)
+                if !accepted { log?.cancel() }
+                return accepted
+            }))
             return
         }
         if action == "env" {
@@ -640,7 +671,7 @@ struct CLI {
         let dryRun = arguments.popFlag("--dry-run")
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
-        print(try storage.transferTool(id, action: action, path: path, config: config, dryRun: dryRun))
+        show([try storage.transferTool(id, action: action, path: path, config: config, dryRun: dryRun)])
     }
 
     private func xcodes(arguments: inout Arguments) throws {
@@ -829,7 +860,7 @@ struct CLI {
                 boot: boot,
                 bootTimeoutSeconds: timeout
             )
-            actions.forEach { print($0) }
+            show(actions)
         case "reset":
             let name = try arguments.requireOption("--name")
             let deviceType = try arguments.requireOption("--device-type")
@@ -849,7 +880,7 @@ struct CLI {
                 bootTimeoutSeconds: timeout,
                 screenshotPath: screenshot
             )
-            actions.forEach { print($0) }
+            show(actions)
         case "verify":
             let name = arguments.popOption("--name")
             let udid = arguments.popOption("--udid")
@@ -916,8 +947,14 @@ struct CLI {
         return result
     }
 
+    private func show(_ lines: [String]) {
+        lines.forEach { print($0) }
+        log?.record(lines)
+    }
+
     private func printActions(_ actions: [String], verbose: Bool) {
         let messages = ActionLogFormatter.messages(for: actions)
+        log?.record(messages)
         if messages.isEmpty {
             print("OK no changes needed")
         } else {
@@ -1027,7 +1064,7 @@ struct CLI {
               macos-offload components [--home PATH] [--json]
               macos-offload tools run ID[,ID] [--root PATH] [--home PATH] -- COMMAND [ARGUMENTS]
               macos-offload tools env [--root PATH] [--home PATH]
-              macos-offload tools clean [--root PATH] [--home PATH] [--dry-run]
+              macos-offload tools clean [--root PATH] [--home PATH] [--yes] [--dry-run]
               macos-offload tools adopt|import|export ID PATH [--root PATH] [--home PATH] [--dry-run]
               macos-offload xcodes install VERSION [--root PATH] [--home PATH] [--dry-run]
               macos-offload xcodes adopt PATH [--root PATH] [--home PATH] [--dry-run]
@@ -1046,6 +1083,8 @@ struct CLI {
               macos-offload sim reset --name NAME --device-type TYPE --runtime RUNTIME [--boot] [--verify] [--boot-timeout SECONDS] [--screenshot PATH]
               macos-offload sim verify (--name NAME | --udid UDID) [--boot-timeout SECONDS] [--screenshot PATH]
               macos-offload sim open (--name NAME | --udid UDID) [--boot-timeout SECONDS]
+
+            Commands that change something are logged in ~/Library/Logs/macos-offload.log.
             """
         )
     }

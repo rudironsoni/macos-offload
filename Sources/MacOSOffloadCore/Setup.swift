@@ -29,6 +29,7 @@ public struct Setup {
     var applications = "/Applications"
     /// For all Xcodes together. One has hundreds of thousands of files, and some Macs have many.
     var measuringTime: Duration = .seconds(10)
+    var runtimeFolders = SimulatorRuntimeSpace.systemFolders
     public var reporter: StepReporter?
 
     public init(runner: CommandRunning = SystemCommandRunner(), ask: @escaping (String) -> String?, say: @escaping (String) -> Void) {
@@ -144,7 +145,7 @@ public struct Setup {
                     + ["In \(place), choose \(folder)",
                        "Quit \(name). Then run macos-offload tools adopt \(id) \(folder.shellQuoted) (or the folder in it that now holds \(image))"]
                 return ["\(name) uses \(DiskUsage.text(bytes)) and moves its own data. After setup:"] + numbered(steps)
-                    + ["  Quit \(name) each time before you unplug the SSD."]
+                    + ["  Quit \(name) each time before you unplug the SSD. One unplug while it runs can destroy this disk, so keep a backup on another disk."]
             }
     }
 
@@ -302,8 +303,10 @@ public struct Setup {
         }
         if !old.isEmpty {
             say("New downloads and caches go to the SSD. These old ones can be deleted:")
-            old.forEach { say(Self.row($0.path.replacingOccurrences(of: config.home, with: "~"), $0.bytes)) }
+            old.forEach { say(Self.row($0.path.replacingOccurrences(of: config.home, with: "~"), $0.bytes) + $0.note) }
         }
+        let coming = (first ? base : missing) + named.filter { !installed.contains($0) }
+        if let notice = Components.copiesNotice(coming, home: config.home) { say(notice) }
         if !missing.isEmpty {
             say("Not on the SSD yet: \(missing.joined(separator: ", "))")
             Self.usage(missing, config: config).filter { $0.bytes > 0 }.forEach { say(Self.row($0.title, $0.bytes)) }
@@ -318,6 +321,10 @@ public struct Setup {
                 say(Self.row(extra.count == 1 ? title : "\(index + 1). \(title)", item.bytes))
             }
         }
+        let optional = Components.optionalForSetup.filter { id in coming.contains(id) || extra.contains { $0.id == id } }
+        if let notice = Components.unplugNotice(optional) { say(notice) }
+        XcodeLocations.places(base + missing, config: config, runner: runner).forEach(say)
+        SimulatorRuntimeSpace.read(runner, folders: runtimeFolders)?.lines.forEach(say)
         Self.productAdvice(home: config.home, root: root, installed: installed).forEach(say)
         xcodeAdvice(config: config.replacingRoot(root)).forEach(say)
 
@@ -340,7 +347,7 @@ public struct Setup {
         let moving = Self.usage(base + added, config: config).filter(\.moves)
         let notice = Components.backupNotice(first ? base + added : added + moving.filter { $0.bytes > 0 }.map(\.id))
         let deletable = caches.find(base + added)
-        let size = DiskUsage.text(deletable.reduce(0) { $0 + $1.bytes })
+        let size = OldCaches.total(deletable)
         var clean = options.cleanCaches ?? false
         if options.cleanCaches == nil, interactive, !deletable.isEmpty {
             clean = yes("Delete the old caches (\(size)) when everything is on the SSD?", otherwise: false)
@@ -379,8 +386,8 @@ public struct Setup {
         if clean {
             if options.dryRun {
                 try deletable.forEach { folder in
-                    let what = "\(folder.id) cache at \(folder.path) (\(DiskUsage.text(folder.bytes)))"
-                    say("==> " + (try caches.reasonToKeep(folder).map { "Keep the \(what): \($0)" } ?? "Delete the old " + what))
+                    let reason = try caches.reasonToKeep(folder)
+                    say("==> " + (reason.map { "Keep the \(folder.name): \($0)" } ?? "Delete the old " + folder.name))
                 }
             }
             else { try caches.clean(dryRun: false).forEach { say("==> " + $0) } }

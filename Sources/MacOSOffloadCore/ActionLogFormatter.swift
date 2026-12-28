@@ -154,6 +154,10 @@ public enum ActionLogFormatter {
         if normalized.contains("iOS DeviceSupport") || normalized.contains("iOSDeviceSupport.sparsebundle") {
             return "iOS device support files"
         }
+        for platform in ["watchOS", "tvOS", "visionOS", "macOS"]
+        where normalized.contains(platform + " DeviceSupport") || normalized.contains(platform + "DeviceSupport.sparsebundle") {
+            return platform + " device support files"
+        }
         if normalized.contains("UserData/Previews") || normalized.contains("Previews.sparsebundle") {
             return "SwiftUI preview data"
         }

@@ -305,3 +305,56 @@ public struct StorageActions {
         }
     }
 }
+
+extension MountActions {
+    /// What a full uninstall leaves on the SSD, and the commands that bring it back. Ask before
+    /// the uninstall, which deletes the saved list. The commands name the disk for the same reason.
+    public func leftAfterUninstall(config given: StorageConfig) -> [String] {
+        guard let saved = (try? MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager)).flatMap({ $0 }),
+              let installed = try? Components.installedIDs(saved: saved) else { return [] }
+        var config = effectiveConfig(given)
+        let away = !fileManager.fileExists(atPath: config.root)
+        if away { config = config.replacingRoot(saved.rootPath) }
+
+        // A component that was switched off earlier can have files there too.
+        let earlier = saved.leftOnSSD ?? [:]
+        var left = leftBehind(installed, config, saved)
+        for (id, relative) in earlier where left[id] == nil && (away || fileManager.fileExists(atPath: config.root + "/" + relative)) {
+            left[id] = relative
+        }
+        let ids = Components.all.map(\.id).filter { left[$0] != nil }
+        var lines = ids.compactMap { id -> String? in
+            guard let component = Components.component(id), let relative = left[id] else { return nil }
+            return "  \(component.title) (\(id)): \(config.root)/\(relative)"
+        }
+        let names = (try? fileManager.contentsOfDirectory(atPath: config.xcodeRoot)) ?? []
+        lines += names.filter { $0.hasSuffix(".app") }.sorted().map { "  \($0): \(config.xcodeRoot)/\($0)" }
+        if (try? StorageTransfer.entries(config.mountUserBackupRoot))?.isEmpty == false {
+            lines.append("  Backups of your folders: \(config.mountUserBackupRoot). Delete them yourself when you no longer need them.")
+        }
+        let reserve = (try? StorageTransfer.info(config.spaceReservePath)).flatMap { $0 }
+        if let reserve { lines.append("  Reserve file (\(DiskUsage.text(reserve.st_size)), holds no data): \(config.spaceReservePath)") }
+        guard !lines.isEmpty else { return [] }
+
+        let place = " --root " + config.root.shellQuoted + (PathMatching.same(config.home, NSHomeDirectory()) ? "" : " --home " + config.home.shellQuoted)
+        lines.insert(away ? "The SSD is not connected. Your files stay on it, and these commands need it:" : "Your files are still on the SSD:", at: 0)
+        // Both fill the same place on this Mac.
+        let usable = ids.filter { $0 != "runtime-image" || !ids.contains("runtimes") }
+        if !usable.isEmpty {
+            lines.append("To use them again: " + Components.installCommand(usable) + " --load" + place)
+        }
+        for tool in ToolStorage.all {
+            // A folder that the user adopted has to be named again.
+            guard let relative = left[tool.id], !["Tools/" + tool.id, "Tools/" + tool.id + ".noindex"].contains(relative) else { continue }
+            let folder = (config.root + "/" + relative).shellQuoted
+            lines.append("  Then for \(tool.id): macos-offload tools adopt \(tool.id) \(folder)" + place)
+        }
+        let images = usable.filter { id in Components.mounts(ids: [id], config: config).contains { !$0.readOnlyRuntime } }
+        if !images.isEmpty {
+            let choice = images == usable ? " --unload" : " --only " + images.joined(separator: ",")
+            lines.append("To move \(images.joined(separator: ", ")) back to this Mac: run that first, then macos-offload mounts restore" + choice + place)
+        }
+        if reserve != nil { lines.append("To delete the reserve file: macos-offload mounts reserve --release" + place) }
+        return lines
+    }
+}

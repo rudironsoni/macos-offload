@@ -92,7 +92,7 @@ private final class Conversation {
     let talk = try Conversation(world, ["Keep any": "devices", "Add everything": "y"])
     try talk.run()
     #expect(world.saved()?.pinned == ["devices"])
-    #expect(world.attached == ["derived-data", "archives", "device-support", "previews", "test-devices"])
+    #expect(world.attached == ["derived-data", "archives", "device-support", "device-support-watchos", "device-support-tvos", "device-support-visionos", "device-support-macos", "previews", "test-devices"])
 }
 
 @Test func aNameThatIsNotInTheListIsAskedForAgain() throws {

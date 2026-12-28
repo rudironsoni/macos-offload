@@ -1221,7 +1221,7 @@ private func cache(_ folder: String) throws -> String {
 
     let clean = ["tools", "clean", "--home", c.home]
     let settings = env.merging(["GOMODCACHE": modules]) { $1 }
-    for arguments in [clean + ["--dry-run"], clean] {
+    for arguments in [clean + ["--dry-run"], clean + ["--yes"]] {
         let result = try run(tool, arguments, environment: settings)
         #expect(result.exitCode == 0 && result.stdout.contains("GOMODCACHE") && result.stdout.contains("PID \(server.processIdentifier)"), "\(result)")
         #expect(result.stdout.contains("relative paths") && !result.stdout.contains("secret"), "\(result)")
@@ -1230,7 +1230,7 @@ private func cache(_ folder: String) throws -> String {
     // Another test can run a pip3 or go at this moment, and then the cache stays.
     func cleanAgain(_ folder: String, _ environment: [String: String]) throws {
         for _ in 0..<20 where FileManager.default.fileExists(atPath: folder) {
-            #expect(try run(tool, clean, environment: environment).exitCode == 0)
+            #expect(try run(tool, clean + ["--yes"], environment: environment).exitCode == 0)
         }
     }
     try cleanAgain(pip, settings)
@@ -1273,7 +1273,7 @@ private func cache(_ folder: String) throws -> String {
     let records = try JSONDecoder().decode([ComponentStatus].self, from: Data(json.stdout.utf8))
     func ids(_ data: ComponentData) -> Set<String> { Set(records.filter { $0.data == data }.map(\.id)) }
     #expect(ids(.yours) == ["devices", "archives", "jetbrains", "android-avd", "ollama", "colima", "orbstack", "docker"])
-    #expect(ids(.rebuildable) == ["derived-data", "device-support", "previews", "test-devices"])
+    #expect(ids(.rebuildable) == ["derived-data", "device-support", "device-support-watchos", "device-support-tvos", "device-support-visionos", "device-support-macos", "previews", "test-devices"])
     #expect(records.first { $0.id == "archives" }?.testedMacOS == [15, 27])
     #expect(records.first { $0.id == "docker" }?.testedMacOS == [])
     let text = try run(tool, ["components", "--home", home]).stdout
