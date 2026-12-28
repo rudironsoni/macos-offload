@@ -90,8 +90,8 @@ extension MountActions {
         let rest = target.filter { !moved.contains($0) }
         let new = rest.filter { !installed.contains($0) }
         let old = rest.filter(installed.contains)
-        let check = old.isEmpty ? "" : " Check \(old.joined(separator: ", "))."
-        if moved.isEmpty { plan.lines.append("  Nothing to copy." + check) }
+        if moved.isEmpty { plan.lines.append("  Nothing to copy") }
+        if !old.isEmpty { plan.lines.append("  Already set up, only checked: \(old.joined(separator: ", "))") }
         if !new.isEmpty { plan.lines.append("  Start empty on the SSD: \(new.joined(separator: ", "))") }
         guard !moved.isEmpty, policy != .requireChoice else { return plan }
         plan.lines.append(Self.effort(plan.bytes))
@@ -113,7 +113,7 @@ extension MountActions {
             plan.bytes += bytes
             plan.lines.append(Setup.row("\(component.title) (\(id))", bytes) + ", copy to this Mac")
         }
-        if plan.bytes == 0 { plan.lines.append("  Nothing to copy.") }
+        if plan.bytes == 0 { plan.lines.append("  Nothing to copy") }
         if !dryRun {
             let whole = Set(installed).isSubset(of: ids)
             let stays = (try? staysOnSSD(ids, config: config, saved: saved, whole: whole, accepted: true, dryRun: true)) ?? []

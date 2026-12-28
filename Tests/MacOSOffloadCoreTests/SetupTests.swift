@@ -196,8 +196,14 @@ func setupMovesAndRestoresRealFolders() throws {
     options.add = ["rustup", "jetbrains"]
     options.cleanCaches = true
     options.shell = true
-    let setup = Setup(runner: QuietRunner(), ask: { _ in Issue.record("asked a question"); return nil }, say: { _ in })
+    let said = LockedBox([String]())
+    var setup = Setup(runner: QuietRunner(), ask: { _ in Issue.record("asked a question"); return nil }, say: { line in said.update { $0.append(line) } })
+    setup.reporter = StepReporter { line in said.update { $0.append(line) } }
     try setup.run(config: config, options: options)
+    let copy = try #require(said.value.firstIndex { $0.hasPrefix("Copy Rust toolchains to the SSD (") }, "\(said.value)")
+    let done = try #require(said.value.firstIndex { $0.hasPrefix("==> ") })
+    let free = try #require(said.value.firstIndex { $0.hasPrefix("This Mac now has ") })
+    #expect(copy < done && done < free && said.value.last?.hasPrefix("Ready.") == true)
 
     for path in [rust, editor, build] { #expect(try String(contentsOfFile: path, encoding: .utf8) == "keep " + path) }
     for id in ["rustup", "jetbrains", "derived-data"] {

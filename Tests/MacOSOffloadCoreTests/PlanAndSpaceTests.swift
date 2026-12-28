@@ -31,7 +31,7 @@ private func fill(_ path: String, megabytes: Int) throws {
     let world = try ComponentWorld()
     _ = try world.install(ComponentRequest(only: ["archives"]))
     let plan = world.actions.installPlan(config: world.config, request: .none, policy: .requireChoice)
-    #expect(plan == TransferPlan(lines: ["Plan:", "  Nothing to copy. Check archives."], bytes: 0))
+    #expect(plan == TransferPlan(lines: ["Plan:", "  Nothing to copy", "  Already set up, only checked: archives"], bytes: 0))
 }
 
 @Test func theRestorePlanShowsWhatComesBack() throws {

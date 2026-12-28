@@ -53,6 +53,7 @@ private final class Conversation {
     #expect(talk.said("(archives)"), "the names to type are shown")
     #expect(world.saved()?.pinned == ["archives", "previews"])
     #expect(!world.attached.contains("archives") && world.attached.contains("devices"))
+    #expect(talk.said.suffix(2).first?.hasPrefix("This Mac now has ") == true && talk.said.last?.hasPrefix("Ready.") == true)
 
     // The next run neither offers them nor asks again.
     try talk.run()
