@@ -86,7 +86,7 @@ struct QuietRunner: CommandRunning {
 
     #expect(throws: CommandError.self) { try world.actions.cleanToolCaches(config: world.config, dryRun: false) }
     _ = try world.install(ComponentRequest(only: ["pip", "go"]))
-    #expect(try world.actions.cleanToolCaches(config: world.config, dryRun: true).count == 2)
+    #expect(try world.actions.cleanToolCaches(config: world.config, dryRun: true).filter { $0.hasPrefix("Delete the old ") }.count == 2)
     #expect(FileManager.default.fileExists(atPath: pip) && FileManager.default.fileExists(atPath: go))
 
     // The storage of go is away, so its old files may be the only ones.
@@ -111,7 +111,9 @@ struct QuietRunner: CommandRunning {
     try FileManager.default.createDirectory(atPath: world.config.home + "/Library", withIntermediateDirectories: true)
     try FileManager.default.createSymbolicLink(atPath: world.config.home + "/Library/Caches", withDestinationPath: elsewhere)
     _ = try world.install(ComponentRequest(only: ["pip"]))
-    #expect(try world.actions.cleanToolCaches(config: world.config, dryRun: false) == ["No old caches to delete"])
+    let caches = world.config.home + "/Library/Caches"
+    #expect(try world.actions.cleanToolCaches(config: world.config, dryRun: false)
+        == ["Keep the pip cache at \(caches)/pip: \(caches) is a link to \(elsewhere), so it is left as it is"])
     #expect(FileManager.default.fileExists(atPath: elsewhere + "/pip/file"))
 }
 

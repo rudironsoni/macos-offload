@@ -8,6 +8,8 @@ public struct MountStatusReport: Codable, Equatable, Sendable {
     /// Every component of this version, with whether this install has it.
     public let components: [ComponentStatus]?
     public internal(set) var space: StorageSpace?
+    /// Only in a detailed report.
+    public internal(set) var usage: SSDUsage?
 
     public var isOffline: Bool {
         checks.contains { $0.status == .offline }
@@ -896,7 +898,7 @@ public struct MountActions {
         return actions
     }
 
-    public func status(config: StorageConfig, scope: LaunchdScope) -> MountStatusReport {
+    public func status(config: StorageConfig, scope: LaunchdScope, detailed: Bool = false) -> MountStatusReport {
         do {
             try MountOperation.requireClear(config)
             let statuses = try componentStatuses(config: config)
@@ -925,6 +927,7 @@ public struct MountActions {
             }
             var report = MountStatusReport(checks: checks, lifecycle: lifecycle, components: statuses)
             report.space = space(config: current, unavailable: unavailable)
+            if detailed { report.usage = ssdUsage(config: current, unavailable: unavailable) }
             return report
         } catch {
             return MountStatusReport(checks: [DoctorCheck(.fail, "Saved configuration is usable", detail: describe(error))])
@@ -937,6 +940,7 @@ public struct MountActions {
         let installed = try saved.map { try Components.installedIDs(saved: $0) } ?? []
         return Components.all.map { component in
             let mounts = component.mounts(config: config)
+            let isUnused = !installed.contains(component.id) && Components.isUnused(component.id, config: config)
             return ComponentStatus(
                 id: component.id,
                 title: component.title,
@@ -949,7 +953,7 @@ public struct MountActions {
                 data: component.data,
                 testedMacOS: component.testedMacOS,
                 pinned: saved?.pinned?.contains(component.id) == true,
-                note: Components.note(component.id)
+                note: isUnused ? Components.unusedNote(component.id) : Components.note(component.id)
             )
         }
     }

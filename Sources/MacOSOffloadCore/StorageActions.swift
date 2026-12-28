@@ -330,7 +330,8 @@ extension MountActions {
         let names = (try? fileManager.contentsOfDirectory(atPath: config.xcodeRoot)) ?? []
         lines += names.filter { $0.hasSuffix(".app") }.sorted().map { "  \($0): \(config.xcodeRoot)/\($0)" }
         if (try? StorageTransfer.entries(config.mountUserBackupRoot))?.isEmpty == false {
-            lines.append("  Backups of your folders: \(config.mountUserBackupRoot). Delete them yourself when you no longer need them.")
+            let size = DiskUsage.measure(config.mountUserBackupRoot, until: ContinuousClock.now + .seconds(10))
+            lines.append("  Backups of your folders (\(size.text)): \(config.mountUserBackupRoot). Delete them yourself when you no longer need them.")
         }
         let reserve = (try? StorageTransfer.info(config.spaceReservePath)).flatMap { $0 }
         if let reserve { lines.append("  Reserve file (\(DiskUsage.text(reserve.st_size)), holds no data): \(config.spaceReservePath)") }
@@ -341,7 +342,12 @@ extension MountActions {
         // Both fill the same place on this Mac.
         let usable = ids.filter { $0 != "runtime-image" || !ids.contains("runtimes") }
         if !usable.isEmpty {
-            lines.append("To use them again: " + Components.installCommand(usable) + " --load" + place)
+            // One folder with files stops the whole command.
+            let filled = usable.filter { !localFolderIsEmpty($0, config) }
+            lines.append("To use them again: " + Components.installCommand(usable) + (filled.isEmpty ? "" : " --backup-only") + " --load" + place)
+            if !filled.isEmpty {
+                lines.append("  The folder on this Mac also has files for: \(filled.joined(separator: ", ")). That command moves them to \(config.mountUserBackupRoot).")
+            }
         }
         for tool in ToolStorage.all {
             // A folder that the user adopted has to be named again.

@@ -81,6 +81,30 @@ private func commands(_ lines: [String], after start: String) -> [String] {
     }
 }
 
+/// The part that was switched off earlier has new files on this Mac. It must not block the others.
+@Test func theCommandAfterAFullUninstallWorksWithNewLocalFiles() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews", "pip"]))
+    for id in ["archives", "previews"] { try put(try world.image(id) + "/bands/0") }
+    try put(world.config.root + "/Tools/pip.noindex/file")
+    func command(_ lines: [String]) throws -> String {
+        let line = try #require(lines.first { $0.hasPrefix("To use them again: ") })
+        return String(line.dropFirst("To use them again: ".count))
+    }
+    #expect(try !command(world.actions.leftAfterUninstall(config: world.config)).contains("--backup-only"))
+    _ = try world.remove(["archives"])
+    try put(world.config.mountArchivesMount + "/New.xcarchive", "new")
+
+    let lines = world.actions.leftAfterUninstall(config: world.config)
+    _ = try world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: false)
+    #expect(world.saved() == nil)
+    try world.runInstall(command(lines))
+    #expect(world.attached == ["archives", "previews"] && world.saved()?.components?.contains("pip") == true)
+    #expect(lines.contains { $0.contains("archives") && $0.contains("UserBackups") && $0.contains("this Mac") }, "\(lines)")
+    let backups = try FileManager.default.subpathsOfDirectory(atPath: world.config.mountUserBackupRoot)
+    #expect(backups.contains { $0.hasSuffix("/archives/New.xcarchive") }, "\(backups)")
+}
+
 @Test func anAdoptedFolderIsNamedWithTheStepThatUsesItAgain() throws {
     let world = try ComponentWorld()
     _ = try world.install(ComponentRequest(only: ["archives", "gradle"]))
@@ -364,7 +388,7 @@ func theWayBackToRuntimesTakesTheOtherSourceOutFirst(_ installed: [String]) thro
     let lines = try world.setup({ _ in }, answer: { $0.hasPrefix("Start?") ? "n" : "" })
     let question = try #require(lines.firstIndex { $0.hasPrefix("ASK Keep any") })
     let standard = Components.all.filter { $0.tier == .standard }
-    for component in standard { #expect(lines[..<question].contains { $0.contains("(\(component.id))") }, "\(component.id)") }
+    for component in standard where !Components.isUnused(component.id, config: world.config) { #expect(lines[..<question].contains { $0.contains("(\(component.id))") }, "\(component.id)") }
     #expect(lines.contains { $0.contains("(pip)") && $0.hasSuffix("3 MB") })
     #expect(lines.contains { $0.contains("(go)") && !$0.contains("MB") })
 }

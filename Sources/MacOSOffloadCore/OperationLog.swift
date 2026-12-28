@@ -1,23 +1,29 @@
 import Darwin
 import Foundation
 
-/// One line in ~/Library/Logs for each command that changed something, or tried to. A log that
-/// cannot be written never stops a command.
+/// Two lines in ~/Library/Logs for each command that changed something, or tried to: one before the
+/// first change and one at the end, with the same id. Without the second one the command was
+/// stopped. A log that cannot be written never stops a command.
 public final class OperationLog {
     /// After this many bytes the file gets the suffix .1 and replaces the previous one.
     static let limit = 1_000_000
 
     private struct Entry: Encodable {
+        let id: String
+        let event: String
         let time: String
         let version: String
         let command: String
         let components: [String]
-        let result: String
-        let exitCode: Int32
-        let error: String?
-        let backups: [String]
-        let actions: [String]
+        var result: String?
+        var exitCode: Int32?
+        var error: String?
+        var backups: [String]?
+        var actions: [String]?
     }
+
+    private let id = UUID().uuidString
+    private var isStarted = false
 
     private let home: String
     private let command: String
@@ -52,20 +58,34 @@ public final class OperationLog {
     /// For a question that the user answered with no.
     public func cancel() { isCancelled = true }
 
+    /// Before the first change. A command that is refused earlier leaves nothing in the log.
+    public func start() {
+        guard !isStarted else { return }
+        isStarted = true
+        write(entry("start", installed: before))
+    }
+
     public func finish(exitCode: Int32, error: String? = nil) {
         // 64 is a wrong command line, which starts nothing.
-        guard !isCancelled, exitCode != 64, error?.contains("Nothing was changed") != true else { return }
+        guard isStarted || !isCancelled && exitCode != 64 && error?.contains("Nothing was changed") != true else { return }
         let after = Self.installed(home)
-        var ids = Set(named).union(Set(before).symmetricDifference(after))
-        if ids.isEmpty, usesComponents { ids = Set(after.isEmpty ? before : after) }
+        var entry = entry("end", installed: after.isEmpty ? before : after, changed: Set(before).symmetricDifference(after))
+        entry.result = exitCode == 0 ? "ok" : "failed"
+        entry.exitCode = exitCode
+        entry.error = keepsError ? error.map { Self.short($0) } : nil
+        entry.backups = Self.backups(in: actions + (error?.components(separatedBy: "\n") ?? []))
+        entry.actions = actions.prefix(100).map { Self.short($0) }
+        write(entry)
+    }
+
+    private func entry(_ event: String, installed: [String], changed: Set<String> = []) -> Entry {
+        var ids = Set(named).union(changed)
+        if ids.isEmpty, usesComponents { ids = Set(installed) }
         let known = Components.all.map(\.id).filter(ids.contains)
-        let entry = Entry(
-            time: Date().formatted(.iso8601), version: Version.current.version, command: command, components: known,
-            result: exitCode == 0 ? "ok" : "failed", exitCode: exitCode,
-            error: keepsError ? error.map { Self.short($0) } : nil,
-            backups: Self.backups(in: actions + (error?.components(separatedBy: "\n") ?? [])),
-            actions: actions.prefix(100).map { Self.short($0) }
-        )
+        return Entry(id: id, event: event, time: Date().formatted(.iso8601), version: Version.current.version, command: command, components: known)
+    }
+
+    private func write(_ entry: Entry) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let line = try? encoder.encode(entry) else { return }

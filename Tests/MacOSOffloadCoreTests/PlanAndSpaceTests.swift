@@ -18,7 +18,7 @@ private func fill(_ path: String, megabytes: Int) throws {
     #expect((120_000_000...121_000_000).contains(plan.bytes))
     #expect(plan.lines.contains { $0.contains("Xcode Archives (archives)") && $0.contains("120 MB") && $0.contains("copy to the SSD") }, "\(plan.lines)")
     #expect(plan.lines.contains { $0.contains("Start empty on the SSD: derived-data") })
-    #expect(plan.lines.contains { $0.hasPrefix("Archives cannot be made again") })
+    #expect(plan.lines.contains { $0.contains("(archives): yours, cannot be made again") })
     #expect(plan.lines.contains { $0.contains("Keep the SSD connected") })
     #expect(!plan.lines.contains { $0.contains(".sparsebundle") })
     #expect(world.saved() == nil && world.runner.commands.allSatisfy { !$0.contains("attach") })
@@ -151,7 +151,18 @@ func theNumbersAreRightWithRealImages() throws {
     #expect((150_000_000...400_000_000).contains(archives.bytes), "\(archives)")
     #expect(try #require(space.components.last).bytes < 150_000_000)
 
-    #expect(actions.restorePlan(config: config, only: ["archives"]).bytes == archives.bytes)
+    let usage = try #require(actions.status(config: config, scope: .user, detailed: true).usage)
+    let image = try #require(usage.images.first)
+    #expect(usage.images.map(\.id) == ["archives", "previews"] && usage.images.allSatisfy { $0.isComplete && $0.emptyBytes != nil }, "\(usage)")
+    #expect(image.bytes >= 150_000_000 && (150_000_000...160_000_000).contains(usage.backups?.bytes ?? 0), "\(usage)")
+    // Deleted files leave empty blocks in the image.
+    try FileManager.default.removeItem(atPath: config.mountArchivesMount + "/file")
+    try SystemVolumeSyncer().sync(mountPoint: config.mountArchivesMount)
+    let empty = actions.status(config: config, scope: .user, detailed: true).usage?.images.first?.emptyBytes ?? 0
+    #expect(empty >= (image.emptyBytes ?? 0) + 140_000_000, "\(empty) after \(image)")
+    try fill(config.mountArchivesMount, megabytes: 150)
+
+    #expect(actions.restorePlan(config: config, only: ["archives"]).bytes >= 150_000_000)
     _ = try actions.restore(config: config, only: ["archives"], dryRun: false)
     #expect(steps.value.suffix(2) == ["Copy Xcode Archives to this Mac (1 of 1)", "Compare Xcode Archives with its copy (1 of 1)"])
     let later = actions.status(config: config, scope: .user)
