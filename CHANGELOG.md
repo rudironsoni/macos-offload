@@ -8,6 +8,7 @@
 - Mount the images again when the SSD returns under another name before macOS let go of the old ones.
 - Move Rust, Python and Node toolchains, the pnpm store, the Android SDK and virtual devices, Playwright browsers, Hugging Face and Ollama models, Colima and JetBrains caches as disk images at their normal paths. They work from every terminal, editor and the Dock.
 - Show an unplugged SSD as `OFFLINE` with exit code 69 in `mounts status` and `doctor`, and notify once when it disconnects.
+- Eject the SSD from Finder or Disk Utility. The agent saves and closes the images first, or says which program is in the way.
 - Name the programs that keep the SSD in use before `eject` stops anything.
 - Let `eject` go on while Docker or OrbStack run with their data on the Mac.
 - Answer `mounts status` in about 2 seconds with every component installed. It took 5 or more.

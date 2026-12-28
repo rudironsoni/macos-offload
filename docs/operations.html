@@ -71,7 +71,7 @@ macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope 
 
         <h2>Unplug the external disk</h2>
         <p>
-          Use <code>macos-offload eject</code> before unplugging. The tool is also built for a disk that disappears without warning.
+          Use <code>macos-offload eject</code> or the eject button in Finder before unplugging. The tool is also built for a disk that disappears without warning.
         </p>
         <ul>
           <li>While no image is mounted, each empty managed folder is read-only. A build that runs without the disk fails with a permission error and writes nothing to the internal disk.</li>
@@ -166,6 +166,7 @@ macos-offload mounts restore --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --unloa
 
         <h2>Eject the disk</h2>
         <p>Save your work. Eject first names the programs that use the disk, with what to do about each. While there are any it stops nothing. Then it waits for managed simulators to shut down and sends SIGTERM to your tools running from anywhere on this volume. It flushes and detaches the images, then ejects the disk. Leave the disk connected on failure.</p>
+        <p>The eject button in Finder works too while the agent runs. The agent saves and closes the images first. It stops nothing: if a program, a build or a simulator uses the SSD, the disk stays and a notification says what to close. If Finder says that the disk is in use while the agent is still saving, wait for the notification that you can unplug it.</p>
         <p>To request sleep after eject, close Xcode and preview the command below. Remove <code>--dry-run</code> to proceed. Active sessions, builds, tests or device operations can block the request. Sleep is requested only after the external APFS volume and its backing devices have disappeared. If the operation stops, check the disk before retrying. Tools may already have stopped.</p>
         <pre><code>macos-offload eject --sleep --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>
         <pre><code>macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --dry-run</code></pre>

@@ -126,6 +126,15 @@ After a successful migration the tool deletes the old local copy. If it cannot, 
 
 Save your work before running `macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"`. Preview with `--dry-run`. Eject first looks for programs that use the SSD. If it finds one, it stops nothing and says what to do, for example `cd out of it or close it: zsh (PID 123)` or `run gradle --stop: Gradle daemon (PID 456)`. Then it shuts down simulators in managed device sets, waits for shutdown and sends SIGTERM to your processes whose executables are on the external volume, including tools outside the storage root. It lists what it stopped. It flushes and detaches the images before ejecting the disk. If eject fails, leave the disk connected.
 
+You can also use the eject button in Finder, or Disk Utility. The agent saves and closes the images first, then lets macOS eject the SSD. It stops nothing:
+
+- If a program, a build or a simulator still uses the SSD, macOS keeps the disk and a notification says what to close. Shut down the simulators yourself, or use `macos-offload eject`, which does it for you. A simulator that keeps everything on the Mac is not in the way.
+- If closing the images takes longer than 7.5 seconds, Finder first says that the disk is in use. The agent goes on, ejects the disk itself and tells you when you can unplug it.
+- If a notification says "Do not unplug it yet", the images are closed but macOS did not let go of the disk. Eject it in Disk Utility.
+- A forced eject cannot be refused. The agent saves the data first if that takes less than 7.5 seconds.
+
+This needs the running agent. `mounts status` says whether it runs.
+
 ### Components and profiles
 
 Each managed folder is a component. `macos-offload components` lists them, says which are installed, and says what happens to each while the disk is unplugged.
@@ -252,7 +261,7 @@ Use the product's storage controls to relocate virtual disks. Stop the product b
 The tool is built for a disk that can disappear at any time. The Mac, git, the shell and the Command Line Tools keep working. What needs the SSD stops with a message:
 
 - `mounts status` and `doctor` print one line, `OFFLINE`, and exit with code 69. This is not a fault. A locked disk is named as locked.
-- You get one notification, `SSD disconnected`. There is none after `macos-offload eject` or during sleep.
+- You get one notification, `SSD disconnected`. There is none after an eject, with the command or in Finder, or during sleep.
 
 - While no image is mounted, each empty managed folder is read-only (mode 0555). A build or simulator that runs without the disk fails with "Permission denied" instead of quietly writing to the internal disk. `mounts uninstall` makes the folders writable again. A folder containing local data stays untouched until you choose a data policy.
 - The agent writes pending data in every mounted image to the disk every second. Data written in the last second or so before an unplug can still be lost, and up to about 6 seconds while big files are written without a break. `macos-offload mounts flush` does one flush now.
@@ -263,7 +272,7 @@ The tool is built for a disk that can disappear at any time. The Mac, git, the s
 
 In simulated pulls of a disk image during writes, three busy folders lost the last 0.3 to 0.7 seconds, and up to 5.5 seconds while big files were written without a break. A file that was being created at that moment can come back empty. In 24 such pulls every image opened again without errors. A plain external APFS disk lost up to 13 seconds in the same test. A real cable was not tested. A program that overwrites part of a file and forces it to the disk is safer on a plain disk: an image can lose the last moment of that too. To try it with your own cable, `scripts/try-unplug.sh` in the source uses throwaway files. Use a spare disk, because a pull can damage what other programs write to that disk.
 
-Use `macos-offload eject` before disconnecting. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
+Eject before disconnecting, with `macos-offload eject` or in Finder. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
 
 ### Xcodes and Xcode applications
 

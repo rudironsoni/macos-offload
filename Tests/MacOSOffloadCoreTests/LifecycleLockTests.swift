@@ -73,7 +73,8 @@ func aCopyOfTheDescriptorDoesNotKeepTheLock(_ reason: String) throws {
 }
 
 /// Another process: a lock on a descriptor of its own, and what its process writes into the file.
-final class OtherHolder {
+/// The descriptor never changes, and flock is safe from every thread.
+final class OtherHolder: Sendable {
     private let descriptor: Int32
 
     init(_ config: StorageConfig, shared: Bool = false, note: String = "") throws {
