@@ -174,8 +174,11 @@ smoke-cli:
 	require_output "xcodes profile dry-run" "==> Set XCODES_DIRECTORY for launchd sessions" "$$output"; \
 	reject_output "xcodes profile dry-run" "XcodeApps.sparsebundle" "$$output"; \
 	reject_output "xcodes profile dry-run" "/Applications/Xcodes" "$$output"; \
-	output="$$("$$bin" xcodes env install --directory /Applications/Xcodes --dry-run)"; \
-	require_output "xcodes env install dry-run" "export XCODES_DIRECTORY=/Applications/Xcodes" "$$output"; \
+	expect_failure "$$bin" xcodes env install --directory "$$tmp/Xcodes" --dry-run; \
+	grep -F "Create it first, or connect its disk" "$$tmp/stderr" >/dev/null; \
+	mkdir "$$tmp/Xcodes"; \
+	output="$$("$$bin" xcodes env install --directory "$$tmp/Xcodes" --dry-run)"; \
+	require_output "xcodes env install dry-run" "export XCODES_DIRECTORY=$$tmp/Xcodes" "$$output"; \
 	if "$$bin" doctor --root "$$tmp/missing-root" --skip-simctl --json >"$$tmp/doctor.json" 2>"$$tmp/doctor.err"; then \
 	  echo "expected doctor to fail for missing root" >&2; \
 	  exit 1; \
