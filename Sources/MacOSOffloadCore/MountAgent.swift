@@ -234,7 +234,7 @@ final class MountAgentContext: @unchecked Sendable {
     let lifecycle: AgentLifecycle
     private let diskIsPresent: () -> Bool
     let queue = DispatchQueue(label: "io.github.rudironsoni.macos-offload.mount-agent")
-    private let logger = Logger(
+    let logger = Logger(
         subsystem: "io.github.rudironsoni.macos-offload",
         category: "mount-agent"
     )

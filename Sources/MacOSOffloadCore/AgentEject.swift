@@ -105,7 +105,11 @@ extension MountAgentContext {
             // Without an action the result came in this moment, and its answer is on the way.
             if late.isEmpty { _ = answer.wait(until: .now() + 1) }
         }
-        return answer.text
+        let text = answer.text
+        let time = Double(DispatchTime.now().uptimeNanoseconds - answer.start.uptimeNanoseconds) / 1e9
+        // verify-agent.sh reads this line.
+        logger.notice("eject answer: \(text == nil ? "yes" : "no", privacy: .public) after \(String(format: "%.2f", time), privacy: .public) s")
+        return text
     }
 
     /// Nil when the disk is not the one with our root: another disk, or a copy with the same UUID.
