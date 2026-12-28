@@ -303,6 +303,13 @@ func setupMovesAndRestoresRealFolders() throws {
     #expect(throws: CommandError.self) { try setup.run(config: config, options: Setup.Options(toolPath: "/tmp/macos-offload")) }
     let npm = asked.value.first { $0.contains("npm") }
     #expect(npm?.contains("move") == false && npm?.contains("starts empty") == true, "\(asked.value)")
+
+    // An earlier install left its cache on the disk.
+    try write("x", to: config.root + "/Tools/npm/file")
+    asked.update { $0 = [] }
+    #expect(throws: CommandError.self) { try setup.run(config: config, options: Setup.Options(toolPath: "/tmp/macos-offload")) }
+    let again = asked.value.first { $0.contains("npm") }
+    #expect(again?.contains("already there") == true && again?.contains("starts empty") == false, "\(asked.value)")
 }
 
 // MARK: - a busy image

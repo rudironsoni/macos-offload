@@ -6,13 +6,17 @@ import Testing
 private final class Labels: @unchecked Sendable {
     let loaded = LockedBox<Set<String>>([])
     let refuses = LockedBox(false)
+    /// The files that launchd names for its jobs.
+    let paths = LockedBox<[String: String]>([:])
 
     func answer(_ executable: String, _ arguments: [String]) -> ProcessResult? {
         guard executable == "/bin/launchctl", let last = arguments.last else { return nil }
         let label = (last as NSString).lastPathComponent.replacingOccurrences(of: ".plist", with: "")
         let missing = ProcessResult(exitCode: 113, stdout: "", stderr: "Could not find service")
         switch arguments.first {
-        case "print": return loaded.value.contains(label) ? ProcessResult(exitCode: 0, stdout: "\tstate = running\n\tpid = 9\n", stderr: "") : missing
+        case "print":
+            let path = paths.value[label].map { "\tpath = \($0)\n" } ?? ""
+            return loaded.value.contains(label) ? ProcessResult(exitCode: 0, stdout: path + "\tstate = running\n\tpid = 9\n", stderr: "") : missing
         case "bootout":
             guard loaded.value.contains(label) else { return missing }
             loaded.update { $0.remove(label) }
@@ -127,4 +131,168 @@ private func repair(_ world: ComponentWorld, load: Bool = true, dryRun: Bool = f
     #expect(check.status == .warn)
     #expect(check.detail?.contains("sudo rm -f \(daemon)") == true && check.detail?.contains("restart") == true)
     #expect(FileManager.default.fileExists(atPath: daemon))
+}
+
+// MARK: - what counts as an old install
+
+private func writeOldFile(_ world: ComponentWorld, root: String, uuid: String) throws -> String {
+    let path = LegacyInstall.configurationPath(world.config)
+    try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    try #"{"schemaVersion":1,"rootPath":"\#(root)","volumeUUID":"\#(uuid)"}"#.write(toFile: path, atomically: true, encoding: .utf8)
+    return path
+}
+
+private extension ComponentWorld {
+    /// This Mac, as the check for an old install sees it.
+    func onThisMac<T>(_ work: () throws -> T) rethrows -> T {
+        try LegacyInstall.$mac.withValue(LegacyInstall.Mac(runner: runner, state: state), operation: work)
+    }
+}
+
+@Test func theFileOfARemovedOldInstallDoesNotBlockANewOne() throws {
+    let labels = Labels()
+    let world = try ComponentWorld { labels.answer($0, $1) }
+    let old = try writeOldFile(world, root: "/Volumes/OldDisk/dev", uuid: "11111111-0000-0000-0000-000000000000")
+    try world.onThisMac {
+        #expect(world.saved() == nil)
+        _ = try world.install(ComponentRequest(only: ["archives"]))
+        #expect(world.saved()?.rootPath == world.config.root)
+    }
+    #expect(FileManager.default.fileExists(atPath: old), "ignored, not deleted")
+}
+
+@Test func anOldInstallCountsWhileOneOfItsPartsIsLive() throws {
+    let labels = Labels()
+    let world = try ComponentWorld { labels.answer($0, $1) }
+    _ = try writeOldFile(world, root: world.config.root, uuid: "local:" + world.config.root)
+    func counts() -> Bool { world.onThisMac { world.saved() != nil } }
+    #expect(!counts())
+
+    // A job of this home whose file is gone. The same job of another user is not ours.
+    labels.loaded.update { $0.insert(offload) }
+    labels.paths.update { $0[offload] = "/Users/somebody/Library/LaunchAgents/\(offload).plist" }
+    #expect(!counts())
+    labels.paths.update { $0[offload] = file(offload, world) }
+    #expect(counts())
+    labels.loaded.update { $0.removeAll() }
+    #expect(!counts())
+
+    let archives = try #require(Components.mounts(ids: ["archives"], config: world.config).first)
+    world.state.attach(archives)
+    #expect(counts())
+    world.state.detach(archives)
+    let elsewhere = try ComponentWorld()
+    world.state.attach(try #require(Components.mounts(ids: ["archives"], config: elsewhere.config).first))
+    #expect(!counts(), "an image of another disk")
+}
+
+@Test func whatCannotBeAskedCountsAsLive() throws {
+    let world = try ComponentWorld { exe, _ in exe == "/bin/launchctl" ? ProcessResult(exitCode: 1, stdout: "", stderr: "no answer") : nil }
+    _ = try writeOldFile(world, root: world.config.root, uuid: "local:" + world.config.root)
+    #expect(world.onThisMac { world.saved() != nil })
+}
+
+@Test func anOldInstallWithTheDiskAwayIsStillAdopted() throws {
+    let (world, _) = try oldInstall()
+    try FileManager.default.moveItem(atPath: world.config.root, toPath: world.config.root + ".away")
+    #expect(world.onThisMac { world.saved()?.rootPath } == world.config.root)
+    try world.plugIn()
+    _ = try repair(world)
+    #expect(world.attached == ["devices", "derived-data", "archives"])
+}
+
+@Test func repairStopsAnOldJobWhoseFileIsGone() throws {
+    let (world, labels) = try oldInstall()
+    labels.paths.update { $0[offload] = file(offload, world) }
+    try FileManager.default.removeItem(atPath: file(offload, world))
+    _ = try world.onThisMac { try repair(world) }
+    #expect(labels.loaded.value == ["io.github.rudironsoni.macos-offload.mounts-user"])
+}
+
+// MARK: - restore, eject and compact while the old agent runs
+
+private func restoreAll(_ world: ComponentWorld, unload: Bool = true) throws -> [String] {
+    try world.actions.restore(config: world.config, unload: unload, dryRun: false, freeBytes: { _ in .max })
+}
+
+private func mountOldImages(_ world: ComponentWorld) throws {
+    for mount in Components.mounts(ids: Components.classicIDs, config: world.config) {
+        try FileManager.default.createDirectory(atPath: mount.mountPoint, withIntermediateDirectories: true)
+        world.state.attach(mount)
+    }
+}
+
+@Test func aFullRestoreRetiresTheOldAgentBeforeItCopies() throws {
+    for unload in [true, false] {
+        let (world, labels) = try oldInstall()
+        try mountOldImages(world)
+        _ = try restoreAll(world, unload: unload)
+        #expect(labels.loaded.value.isEmpty && world.saved() == nil)
+        #expect(try StorageTransfer.info(file(offload, world)) == nil)
+        let commands = world.runner.commands
+        let stop = try #require(commands.firstIndex { $0.contains("bootout") && $0.contains(offload) })
+        let detach = try #require(commands.firstIndex { $0.contains("diskutil eject") })
+        #expect(stop < detach)
+    }
+}
+
+@Test func aFailedRestoreStartsTheOldAgentAgain() throws {
+    let (world, labels) = try oldInstall()
+    try mountOldImages(world)
+    world.failEject = ["archives", "devices", "derived-data"]
+    #expect(throws: CommandError.self) { try restoreAll(world) }
+    #expect(labels.loaded.value == [offload])
+    #expect(try StorageTransfer.info(file(offload, world)) != nil)
+}
+
+/// The old agent knows only its own list, and would mount the component again.
+@Test func oneComponentCannotLeaveWhileTheOldAgentIsThere() throws {
+    let (world, labels) = try oldInstall()
+    try mountOldImages(world)
+    let tries: [() throws -> [String]] = [
+        { try world.actions.restore(config: world.config, only: ["archives"], dryRun: false, freeBytes: { _ in .max }) },
+        { try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: world.config, dryRun: false) }
+    ]
+    for work in tries {
+        let error = #expect(throws: CommandError.self) { try work() }
+        #expect(error?.exitCode == 78 && error?.message.contains("macos-offload mounts repair --load") == true)
+    }
+    #expect(world.attached == ["devices", "derived-data", "archives"] && labels.loaded.value == [offload])
+    // The printed step works.
+    _ = try repair(world)
+    for work in tries.prefix(1) { _ = try work() }
+    #expect(world.attached == ["devices", "derived-data"])
+}
+
+@Test func ejectAndCompactKeepTheOldAgentQuietMeanwhile() throws {
+    let place = LockedBox("")
+    let labels = Labels()
+    let world = try ComponentWorld { exe, args in
+        if args.starts(with: ["info", "-plist"]) {
+            let info: [String: Any] = ["Internal": false, "VolumeUUID": "local:" + place.value, "MountPoint": place.value, "DeviceNode": "/dev/disk987s1"]
+            let data = try? PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            return ProcessResult(exitCode: 0, stdout: String(decoding: data ?? Data(), as: UTF8.self), stderr: "")
+        }
+        return labels.answer(exe, args)
+    }
+    place.update { $0 = world.config.root }
+    _ = try writeOldFile(world, root: world.config.root, uuid: "local:" + world.config.root)
+    try writeAgent(offload, ["mounts", "agent"], world)
+    labels.loaded.update { $0.insert(offload) }
+    try mountOldImages(world)
+    let works: [() throws -> [String]] = [
+        { try world.actions.compact(config: world.config, only: ["archives"], dryRun: false, detach: true) },
+        { try world.actions.eject(config: world.config, dryRun: false) }
+    ]
+    for work in works {
+        let before = world.runner.commands.count
+        _ = try work()
+        let commands = Array(world.runner.commands.dropFirst(before))
+        let stop = try #require(commands.firstIndex { $0.contains("bootout") && $0.contains(offload) })
+        let detach = try #require(commands.firstIndex { $0.contains("diskutil eject") })
+        let start = try #require(commands.lastIndex { $0.contains("bootstrap") && $0.contains(offload) })
+        let last = try #require(commands.lastIndex { $0.contains("diskutil eject") || $0.contains("image attach") })
+        #expect(stop < detach && last < start)
+        #expect(labels.loaded.value == [offload])
+    }
 }

@@ -44,10 +44,11 @@ public struct MountActions {
     let state: MountStateReading
     private let images: DiskImageTool
     private let releaser: ImageReleasing
-    private let reserve: SpaceReserve
+    let reserve: SpaceReserve
     let probe: MountProbing
     /// The used bytes of the volume at a mount point. Nil when none is mounted there.
     var volumeUse: @Sendable (String) -> Int64? = VolumeUse.used
+    var writeProbe: @Sendable (MountEntry) throws -> Void = WriteProbe.run
     /// Called before each long copy.
     public var onStep: (@Sendable (String) -> Void)?
 
@@ -219,7 +220,7 @@ public struct MountActions {
         let notes = kept.isEmpty ? [] : [
             "\(kept.joined(separator: ", ")) stays installed. To remove it: macos-offload mounts uninstall --only \(kept.joined(separator: ","))"
         ]
-        return (target, notes + moveBack + (pinned.isEmpty ? [] : ["Kept on this Mac, as you chose: " + Components.toAdd(pinned)]))
+        return (target, notes + moveBack + pinnedNotes(pinned, config: config, saved: saved))
     }
 
     /// The components of one reconcile, and the profile name to save with them.
@@ -640,6 +641,7 @@ public struct MountActions {
                 )
             }
 
+            try requireNoLegacyAgents(given)
             let config = try uninstallConfig(given, dryRun: dryRun)
             if !dryRun, named.contains("xcode-apps") { try XcodesSettings(config: config, runner: runner).requireRemovable() }
             var journal = try beginRemoval(config: config, ids: named, dryRun: dryRun)
@@ -659,10 +661,12 @@ public struct MountActions {
                     firstFailure = firstFailure ?? error
                 }
             }
+            let left = leftBehind(removed, config, saved)
             if !dryRun, !removed.isEmpty {
                 let remaining = installed.filter { !removed.contains($0) }
                 try MountLifecycleFiles.write(
-                    configuration: saved.with(components: remaining, profile: nil).with(pinned: (saved.pinned ?? []) + removed),
+                    configuration: saved.with(components: remaining, profile: nil).with(pinned: (saved.pinned ?? []) + removed)
+                        .with(leftOnSSD: (saved.leftOnSSD ?? [:]).merging(left) { $1 }),
                     config: given,
                     fileManager: fileManager
                 )
@@ -685,7 +689,7 @@ public struct MountActions {
             }
             try journal?.finish(config)
             if !dryRun { actions += ToolLaunchers(config: given, ids: removed).remove() }
-            return actions
+            return actions + switchedOffNotes(removed, left: left, config: config, dryRun: dryRun)
         }
         // Under the lock, so that the agent does not mount a folder again while it is removed.
         return try dryRun ? work() : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)

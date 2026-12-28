@@ -1,10 +1,9 @@
 import Foundation
 
 extension Components {
-    /// "a, b. To add: macos-offload mounts install --only a,b"
-    static func toAdd(_ ids: [String]) -> String {
+    static func installCommand(_ ids: [String]) -> String {
         let risky = ids.contains { component($0)?.tier == .yolo }
-        return "\(ids.joined(separator: ", ")). To add: macos-offload mounts install\(risky ? " --profile yolo" : "") --only \(ids.joined(separator: ","))"
+        return "macos-offload mounts install\(risky ? " --profile yolo" : "") --only \(ids.joined(separator: ","))"
     }
 
     /// For data that nothing can download or build again.
@@ -15,6 +14,100 @@ extension Components {
         let title = first.prefix(1).uppercased() + first.dropFirst() + names.dropFirst().map { " and " + $0 }.joined()
         return title + " cannot be made again. The image and its backup are both on this one SSD, "
             + "and a backup of only this Mac no longer covers them. Keep another backup of the SSD."
+    }
+}
+
+/// What the SSD holds of a component that is not in use there.
+extension MountActions {
+    /// Where an install of the component finds its files. Nil for a path that must not be used.
+    private func place(_ id: String, _ config: StorageConfig, _ saved: MountConfiguration?) -> String? {
+        if let tool = ToolStorage.all.first(where: { $0.id == id }) {
+            guard let path = try? tool.directory(config, saved) else { return nil }
+            // A new cache gets this name when the usual one is free. See `ToolStorage.prepare`.
+            let cache = path + ".noindex"
+            return !fileManager.fileExists(atPath: path) && fileManager.fileExists(atPath: cache) ? cache : path
+        }
+        return id == "runtime-installers" ? config.runtimeInstallers : Components.component(id)?.mounts(config: config).first?.imagePath
+    }
+
+    private func holdsFiles(_ path: String, _ config: StorageConfig) -> Bool {
+        let parent = (path as NSString).deletingLastPathComponent
+        guard PathMatching.same(parent, config.root) || (try? StorageTransfer.checkPath(parent, below: config.root)) != nil,
+              let node = (try? StorageTransfer.info(path)).flatMap({ $0 }) else { return false }
+        if node.st_mode & S_IFMT == S_IFREG { return node.st_size > 0 }
+        return (try? StorageTransfer.entries(path))?.isEmpty == false
+    }
+
+    /// The path of the files that the SSD holds for a component, also while nothing uses them.
+    func filesOnSSD(_ id: String, _ config: StorageConfig, _ saved: MountConfiguration?) -> String? {
+        place(id, config, saved).flatMap { holdsFiles($0, config) ? $0 : nil }
+    }
+
+    /// What stays behind of the components that leave an install. Without the SSD that is
+    /// unknown, so everything counts.
+    func leftBehind(_ ids: [String], _ config: StorageConfig, _ saved: MountConfiguration) -> [String: String] {
+        let away = !fileManager.fileExists(atPath: config.root)
+        var left: [String: String] = [:]
+        for id in ids {
+            guard let path = away ? place(id, config, saved) : filesOnSSD(id, config, saved) else { continue }
+            left[id] = String(path.dropFirst(config.root.count + 1))
+        }
+        return left
+    }
+
+    private func localFolderIsEmpty(_ id: String, _ config: StorageConfig) -> Bool {
+        let mounts = Components.component(id)?.mounts(config: config) ?? []
+        return mounts.allSatisfy { ((try? StorageTransfer.entries($0.mountPoint)) ?? []).isEmpty }
+    }
+
+    /// The commands that bring back a component whose files are only on the SSD.
+    private func waysBack(_ id: String, _ relative: String, _ config: StorageConfig) -> [String] {
+        // A folder that the user adopted has to be named again.
+        let isOwnFolder = ToolStorage.all.contains { $0.id == id } && ![id, id + ".noindex"].contains { "Tools/" + $0 == relative }
+        let adopt = isOwnFolder ? ", then macos-offload tools adopt \(id) \((config.root + "/" + relative).shellQuoted)" : ""
+        // Local files cannot join the ones in the image. This keeps them as a backup on the SSD.
+        let backup = localFolderIsEmpty(id, config) ? "" : " --backup-only"
+        let again = "  To use them again: " + Components.installCommand([id]) + backup + adopt
+        let isImage = Components.component(id)?.mounts(config: config).contains { !$0.readOnlyRuntime } == true
+        return isImage ? [again, "  To move them to this Mac: run that first, then macos-offload mounts restore --only \(id)"] : [again]
+    }
+
+    /// What `uninstall --only` did, for each component. Call it while nothing is mounted any more,
+    /// or for a dry run.
+    func switchedOffNotes(_ ids: [String], left: [String: String], config: StorageConfig, dryRun: Bool) -> [String] {
+        ids.map { id in
+            guard let relative = left[id] else { return "Turn off \(id). It has no files on the SSD." }
+            let isImage = Components.component(id)?.mounts(config: config).isEmpty == false
+            let isEmpty = isImage && (dryRun || localFolderIsEmpty(id, config))
+            let first = "Turn off \(id). Its files stay on the SSD in \(config.root)/\(relative)"
+                + (isEmpty ? ", and its folder on this Mac is empty" : "")
+            return ([first] + waysBack(id, relative, config)).joined(separator: "\n")
+        }
+    }
+
+    /// The components that no profile adds, and how each one gets to the SSD. A component that
+    /// was switched off left its files there, so it is not called kept on this Mac.
+    func pinnedNotes(_ ids: [String], config given: StorageConfig, saved: MountConfiguration?) -> [String] {
+        guard !ids.isEmpty else { return [] }
+        let config = effectiveConfig(given)
+        let away = !fileManager.fileExists(atPath: config.root)
+        let left = (saved?.leftOnSSD ?? [:]).filter { ids.contains($0.key) && (away || holdsFiles(config.root + "/" + $0.value, config)) }
+        let kept = ids.filter { left[$0] == nil }
+        var notes: [String] = []
+        if !kept.isEmpty {
+            var lines = ["Kept on this Mac, as you chose: " + kept.joined(separator: ", ")]
+            for id in kept where Components.component(id) != nil {
+                let migrate = localFolderIsEmpty(id, config) ? "" : " --migrate"
+                lines.append("  To move \(id) to the SSD: " + Components.installCommand([id]) + migrate)
+                if let path = filesOnSSD(id, config, nil) { lines.append("  The SSD also still has files of \(id) at \(path)") }
+            }
+            notes.append(lines.joined(separator: "\n"))
+        }
+        for (id, relative) in left.sorted(by: { $0.key < $1.key }) {
+            let first = "Off, its files are still on the SSD at \(config.root)/\(relative): \(id)"
+            notes.append(([first] + waysBack(id, relative, config)).joined(separator: "\n"))
+        }
+        return notes
     }
 }
 
@@ -31,9 +124,16 @@ extension MountActions {
         var plans: [String] = []
         var stores: [String] = []
         for tool in ToolStorage.all where ids.contains(tool.id) {
-            let path = try tool.directory(config, saved)
+            let path: String
+            do { path = try tool.directory(config, saved) } catch {
+                // Nobody knows what is behind a link, so it is neither followed nor a reason to stop.
+                plans.append("Stop redirecting \(tool.id). Its folder is not used and left on the SSD as it is, because it is a link or damaged: \(describe(error))")
+                continue
+            }
             let filled = holdsFiles(path)
-            let advice = ["docker", "orbstack"].contains(tool.id) ? "Move them back in the product first." : "Use tools export first to copy them back."
+            let advice = tool.ownedByProduct
+                ? "Move them back in \(tool.id == "docker" ? "Docker Desktop" : "OrbStack") first. If files are still there after that, add --leave-on-ssd."
+                : "To copy them back, run macos-offload tools export \(tool.id) PATH first. That keeps the original, so then restore with --leave-on-ssd."
             plans.append("Stop redirecting \(tool.id)" + (filled ? " and leave its files on the SSD at \(path). \(advice)" : ". It has no files on the SSD."))
             // The npm cache is optional, but npm downloads it again.
             if filled, tool.tier == .yolo, tool.id != "npm" { stores.append("\(tool.id) (\(path)). \(advice)") }
@@ -66,6 +166,7 @@ extension MountActions {
     public func installPlan(config: StorageConfig, request: ComponentRequest, policy: LocalDataPolicy) -> TransferPlan {
         guard let target = try? componentPlan(request, config: config).target, let table = try? state.mounts() else { return TransferPlan() }
         let saved = (try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)).flatMap { $0 }
+        let current = effectiveConfig(config)
         let installed = saved.flatMap { try? Components.installedIDs(saved: $0) } ?? []
         let way: String
         switch policy {
@@ -92,7 +193,10 @@ extension MountActions {
         let old = rest.filter(installed.contains)
         if moved.isEmpty { plan.lines.append("  Nothing to copy") }
         if !old.isEmpty { plan.lines.append("  Already set up, only checked: \(old.joined(separator: ", "))") }
-        if !new.isEmpty { plan.lines.append("  Start empty on the SSD: \(new.joined(separator: ", "))") }
+        let used = new.filter { filesOnSSD($0, current, saved) != nil }
+        let empty = new.filter { !used.contains($0) }
+        if !used.isEmpty { plan.lines.append("  Use the files that are already on the SSD: \(used.joined(separator: ", "))") }
+        if !empty.isEmpty { plan.lines.append("  Start empty on the SSD: \(empty.joined(separator: ", "))") }
         guard !moved.isEmpty, policy != .requireChoice else { return plan }
         plan.lines.append(Self.effort(plan.bytes))
         if let notice = Components.backupNotice(moved) { plan.lines.append(notice) }

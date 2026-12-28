@@ -410,7 +410,7 @@ extension MountActions {
             return plans + ending
         }
         if dryRun { return try work() }
-        let plan = try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
+        let plan = try MountLifecycleFiles.withLock(config: given, fileManager: fileManager) { try pausingLegacyAgents(given, work) }
         // Release the lifecycle lock before macOS calls back into the agent.
         if sleep {
             do {

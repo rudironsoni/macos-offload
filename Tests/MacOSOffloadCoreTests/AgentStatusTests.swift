@@ -204,6 +204,32 @@ extension ComponentWorld {
     #expect(try FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date == before)
 }
 
+@Test func aFullDiskIsNotSentToRepair() throws {
+    let world = try installedWorld()
+    func line(_ code: Int32, free: Int64) throws -> String {
+        var actions = MountActions(runner: world.runner, state: world.state, reserve: SpaceReserve(freeBytes: { _ in free }),
+                                   probe: StaticMountProbe(dead: []))
+        actions.writeProbe = { throw WriteProbe.failure("write", $0.mountPoint, code) }
+        let check = try #require(actions.writeChecks(config: world.config).first)
+        #expect(check.status == .fail)
+        return check.humanLine
+    }
+    for code in [ENOSPC, EDQUOT] {
+        let ssd = try line(code, free: 1_000_000)
+        #expect(ssd.contains("The SSD is full") && !ssd.contains("repair") && !ssd.contains("reserve --release"), "\(ssd)")
+        let image = try line(code, free: 1 << 40)
+        #expect(image.contains("The archives image is full") && image.contains(world.config.mountArchivesMount) && !image.contains("repair"), "\(image)")
+    }
+    // The reserve is only offered when it is there.
+    try FileManager.default.createDirectory(atPath: world.config.xcodeRoot, withIntermediateDirectories: true)
+    try "x".write(toFile: world.config.spaceReservePath, atomically: true, encoding: .utf8)
+    #expect(try line(ENOSPC, free: 1_000_000).contains("macos-offload mounts reserve --release"))
+    for code in [EROFS, EIO] {
+        let other = try line(code, free: 1 << 40)
+        #expect(other.contains(String(cString: strerror(code))) && other.hasSuffix("Run macos-offload mounts repair"), "\(other)")
+    }
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
 func theWriteProbeWorksOnARealImageAndLeavesNothing() throws {
     let c = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
@@ -217,6 +243,29 @@ func theWriteProbeWorksOnARealImageAndLeavesNothing() throws {
     try WriteProbe.run(entry)
     #expect(try StorageTransfer.entries(mount.mountPoint) == before)
     #expect(actions.writeChecks(config: c).map(\.status) == [.pass])
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func theWriteProbeCallsAFullImageFull() throws {
+    let folder = try engineTemporaryDirectory()
+    let (image, mountPoint) = (folder + "/small.dmg", folder + "/mount")
+    try FileManager.default.createDirectory(atPath: mountPoint, withIntermediateDirectories: true)
+    func hdiutil(_ arguments: [String]) throws -> Bool {
+        try SystemCommandRunner().run("/usr/bin/hdiutil", arguments: arguments, environment: [:]).succeeded
+    }
+    try #require(try hdiutil(["create", "-size", "20m", "-fs", "HFS+", "-volname", "Small", image]))
+    try #require(try hdiutil(["attach", image, "-nobrowse", "-mountpoint", mountPoint]))
+    defer { _ = try? hdiutil(["detach", mountPoint, "-force"]) }
+    let entry = try #require(MountActions().state.mounts().entry(at: mountPoint))
+    try WriteProbe.run(entry)
+    let file = open(mountPoint + "/big", O_WRONLY | O_CREAT, 0o600)
+    for size in [1 << 20, 4096, 512] {
+        let block = [UInt8](repeating: 7, count: size)
+        while write(file, block, size) == size {}
+    }
+    close(file)
+    let error = #expect(throws: CommandError.self) { try WriteProbe.run(entry) }
+    #expect(error?.exitCode == WriteProbe.full, "\(String(describing: error))")
 }
 
 @Test func aMissingAgentFileIsNotPromisedForTheNextLogin() throws {

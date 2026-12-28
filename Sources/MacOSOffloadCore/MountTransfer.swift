@@ -286,7 +286,11 @@ extension MountActions {
                     if ids.contains("xcode-apps") {
                         plans += try XcodesSettings(config: config, runner: runner).remove(dryRun: false)
                     }
-                    try MountLifecycleFiles.write(configuration: saved.with(components: remaining, profile: nil).with(pinned: (saved.pinned ?? []) + ids), config: config, fileManager: fileManager)
+                    // An image that was copied back only holds an old copy. Nothing else came back.
+                    let notCopied = ids.filter { id in !mounts.contains { $0.id == id && !$0.readOnlyRuntime } }
+                    let left = (saved.leftOnSSD ?? [:]).merging(leftBehind(notCopied, config, saved)) { $1 }
+                    let updated = saved.with(components: remaining, profile: nil).with(pinned: (saved.pinned ?? []) + ids).with(leftOnSSD: left)
+                    try MountLifecycleFiles.write(configuration: updated, config: config, fileManager: fileManager)
                     let verified = try verifiedMountedIDs(mounts: Components.mounts(ids: remaining, config: config))
                     try writeLifecycleSnapshot(snapshot: MountLifecycleSnapshot(state: .ready, rootPath: config.root,
                         volumeUUID: saved.volumeUUID, mountedIDs: verified), config: config)
@@ -299,7 +303,15 @@ extension MountActions {
             }
             return plans
         }
-        return try dryRun ? work() : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
+        func workWithoutOldAgents() throws -> [String] {
+            let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager)
+            let installed = try saved.map { try Components.installedIDs(saved: $0) } ?? []
+            guard let only, !Set(installed).isSubset(of: only) else { return try retiringLegacyAgents(given, dryRun: dryRun, work) }
+            try requireNoLegacyAgents(given)
+            return try work()
+        }
+        return try dryRun ? workWithoutOldAgents()
+            : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: workWithoutOldAgents)
     }
 
     private func failAndUndo(_ failure: Error, _ journal: MountOperation, _ config: StorageConfig,

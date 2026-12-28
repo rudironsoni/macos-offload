@@ -29,6 +29,8 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
     var toolDirectories: [String: String]?
     /// Components that the user keeps on this Mac. Older versions ignore this list.
     public var pinned: [String]?
+    /// Where the files of components that were switched off still are, relative to the root.
+    var leftOnSSD: [String: String]?
 
     public static let supportedSchemaVersions = 1...2
 
@@ -54,7 +56,7 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
         MountConfiguration(
             rootPath: rootPath, volumeUUID: volumeUUID, volumeRelativePath: volumeRelativePath,
             components: components, profile: profile, toolDirectories: toolDirectories
-        ).with(pinned: pinned ?? [])
+        ).with(pinned: pinned ?? []).with(leftOnSSD: leftOnSSD ?? [:])
     }
 
     func with(components: [String], profile: String?) -> MountConfiguration {
@@ -62,7 +64,15 @@ public struct MountConfiguration: Codable, Equatable, Sendable {
             rootPath: rootPath, volumeUUID: volumeUUID, volumeRelativePath: volumeRelativePath,
             components: components, profile: profile ?? self.profile,
             toolDirectories: toolDirectories?.filter { components.contains($0.key) }
-        ).with(pinned: pinned ?? [])
+        ).with(pinned: pinned ?? []).with(leftOnSSD: leftOnSSD ?? [:])
+    }
+
+    /// What is installed uses its files.
+    func with(leftOnSSD paths: [String: String]) -> MountConfiguration {
+        var copy = self
+        let left = paths.filter { components?.contains($0.key) != true }
+        copy.leftOnSSD = left.isEmpty ? nil : left
+        return copy
     }
 
     /// What is installed is not pinned, whatever was asked for before.
@@ -114,6 +124,9 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
 }
 
 enum MountLifecycleFiles {
+    /// This call runs inside `withLock`.
+    @TaskLocal static var hasLock = false
+
     static func loadConfiguration(
         config: StorageConfig,
         fileManager: FileManager
@@ -123,7 +136,8 @@ enum MountLifecycleFiles {
         // Saved by 0.3.2, under the old name. The next install or repair writes the new file.
         let old = LegacyInstall.configurationPath(config)
         try StorageTransfer.checkPath((old as NSString).deletingLastPathComponent, below: config.home)
-        return try load(old)
+        guard let saved = try load(old), LegacyInstall(config: config).isLive(saved) else { return nil }
+        return saved
     }
 
     private static func load(_ path: String) throws -> MountConfiguration? {
@@ -224,7 +238,7 @@ enum MountLifecycleFiles {
             Thread.sleep(forTimeInterval: 0.05)
         }
         try PowerWindow.check()
-        return try operation()
+        return try $hasLock.withValue(true, operation: operation)
     }
 
     private static let encoder: JSONEncoder = {
