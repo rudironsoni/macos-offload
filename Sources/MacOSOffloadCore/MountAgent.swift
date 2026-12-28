@@ -76,6 +76,17 @@ public struct MountAgent {
             CFRunLoopGetCurrent(),
             CFRunLoopMode.defaultMode.rawValue
         )
+        guard let approval = DiskApprovalListener(decide: { context.mayUnmount(device: $0) }) else {
+            throw CommandError("cannot ask macOS for a say in ejects", exitCode: 70)
+        }
+        context.onSavedDisk = { approval.watch($0) }
+        context.watchSavedDisk()
+        // An empty handler and not SIG_IGN: children would inherit that.
+        signal(SIGTERM) { _ in }
+        let end = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
+        end.setEventHandler { context.stop() }
+        end.resume()
+        defer { end.cancel() }
         context.trigger()
         CFRunLoopRun()
         throw CommandError("mount agent run loop stopped unexpectedly", exitCode: 70)
@@ -247,6 +258,9 @@ final class MountAgentContext: @unchecked Sendable {
     private var retryIndex = 0
     private let retryDelays: [TimeInterval]
     private var lastLoggedError: String?
+    private var program = ProgramFile(Bundle.main.executablePath)
+    /// Set once, before the first event. Gets the UUID of the disk to be asked about.
+    var onSavedDisk: (@Sendable (String?) -> Void)?
 
     private let effectiveRoot: EffectiveRootCache
 
@@ -308,9 +322,19 @@ final class MountAgentContext: @unchecked Sendable {
             guard let self, let window = awakeWindow(), retryWorkItem == nil else { return }
             do { try PowerWindow.$current.withValue(window) { try lifecycle.poll() } }
             catch { trigger() }
+            watchSavedDisk()
+            if program.isReplaced() {
+                logger.info("another version is installed, launchd starts it now")
+                stop()
+            }
         }
         timer.resume()
         return timer
+    }
+
+    func watchSavedDisk() {
+        guard let onSavedDisk else { return }
+        onSavedDisk((try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default))?.volumeUUID)
     }
 
     func powerEvent(_ message: UInt32, token: Int = 0, acknowledge: @escaping @Sendable () -> Void) {
@@ -368,6 +392,7 @@ final class MountAgentContext: @unchecked Sendable {
         // Whatever happens next, the volume may have moved.
         effectiveRoot.invalidate()
         defer { effectiveRoot.invalidate() }
+        defer { watchSavedDisk() }
         do {
             try PowerWindow.$current.withValue(window) {
                 try PowerWindow.check()
