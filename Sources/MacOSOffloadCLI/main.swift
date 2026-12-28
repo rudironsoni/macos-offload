@@ -322,6 +322,7 @@ struct CLI {
         let verbose = arguments.popFlag("--verbose")
         let sleep = name == "eject" && arguments.popFlag("--sleep")
         let unload = name == "restore" && arguments.popFlag("--unload")
+        let leave = name == "restore" && arguments.popFlag("--leave-on-ssd")
         let only = name == "restore" ? arguments.popOption("--only") : nil
         let request = try ComponentRequest.parse(profile: nil, only: only, except: nil)
         let config = try makeConfig(arguments: &arguments)
@@ -329,7 +330,7 @@ struct CLI {
         let actions = MountActions()
         let plan: [String]
         switch name {
-        case "restore": plan = try actions.restore(config: config, only: request.only, unload: unload, dryRun: dryRun)
+        case "restore": plan = try actions.restore(config: config, only: request.only, unload: unload, leaveOnSSD: leave, dryRun: dryRun)
         case "recover": plan = try actions.recover(config: config, dryRun: dryRun)
         default: plan = try actions.eject(config: config, dryRun: dryRun, sleep: sleep)
         }
@@ -974,7 +975,7 @@ struct CLI {
               macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
               macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
               macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
-              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
+              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--leave-on-ssd] [--dry-run] [--verbose]
               macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
@@ -1040,7 +1041,7 @@ struct CLI {
               macos-offload mounts install [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
               macos-offload mounts repair [--root PATH] [--home PATH] [--scope user|system|all] [--migrate|--backup-only] [--profile default|yolo] [--only LIST] [--except LIST] [--load] [--dry-run] [--verbose]
               macos-offload mounts uninstall [--root PATH] [--home PATH] [--scope user|system|all] [--only LIST] [--except LIST] [--unload] [--on-reboot] [--dry-run] [--verbose]
-              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--dry-run] [--verbose]
+              macos-offload mounts restore [--root PATH] [--home PATH] [--only LIST] [--unload] [--leave-on-ssd] [--dry-run] [--verbose]
               macos-offload mounts recover [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts eject [--sleep] [--root PATH] [--home PATH] [--dry-run] [--verbose]
               macos-offload mounts status [--root PATH] [--home PATH] [--scope user|system|all] [--json] [--verbose]
@@ -1056,7 +1057,8 @@ struct CLI {
 
             Existing local data requires --migrate (verify a copy inside an empty image)
             or --backup-only (keep the verified backup without importing it).
-            Restore copies mounted data back to empty internal folders. Recover reverses
+            Restore copies mounted data back to empty internal folders. Files of optional tools
+            that it cannot bring back stop it, unless you add --leave-on-ssd. Recover reverses
             an interrupted operation. Eject stops tools and ejects the external disk.
             Add --sleep to request sleep only after confirming ejection. Active builds
             block this request. The agent checks the SSD again on wake. If local files block

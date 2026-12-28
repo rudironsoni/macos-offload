@@ -201,7 +201,7 @@ extension MountActions {
     }
 
     public func restore(
-        config given: StorageConfig, only: [String]? = nil, unload: Bool = false, dryRun: Bool,
+        config given: StorageConfig, only: [String]? = nil, unload: Bool = false, leaveOnSSD: Bool = false, dryRun: Bool,
         freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes
     ) throws -> [String] {
         func work() throws -> [String] {
@@ -232,9 +232,7 @@ extension MountActions {
             let table = try state.mounts()
             _ = try verifiedMountedIDs(mounts: mounts)
             try requireRestorable()
-            var plans = ToolStorage.all.filter { ids.contains($0.id) }.map {
-                "Stop redirecting " + $0.id + " and leave its files on the SSD. Use tools export first to copy them back."
-            }
+            var plans = try staysOnSSD(ids, config: config, saved: saved, whole: remaining.isEmpty, accepted: leaveOnSSD, dryRun: dryRun)
             var required: Int64 = 64 * 1024 * 1024
             for mount in mounts {
                 try StorageTransfer.checkPath(mount.mountPoint, below: config.home)
