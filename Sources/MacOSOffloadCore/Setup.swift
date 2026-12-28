@@ -30,6 +30,7 @@ public struct Setup {
     let say: (String) -> Void
     var actions: MountActions?
     var applications = "/Applications"
+    public var reporter: StepReporter?
 
     public init(runner: CommandRunning = SystemCommandRunner(), ask: @escaping (String) -> String?, say: @escaping (String) -> Void) {
         self.runner = runner
@@ -116,7 +117,7 @@ public struct Setup {
         }
     }
 
-    private static func row(_ title: String, _ bytes: Int64) -> String {
+    static func row(_ title: String, _ bytes: Int64) -> String {
         "  " + title.padding(toLength: max(44, title.count), withPad: " ", startingAt: 0) + " " + DiskUsage.text(bytes)
     }
 
@@ -240,7 +241,8 @@ public struct Setup {
     // MARK: - run
 
     public func run(config: StorageConfig, options: Options) throws {
-        let actions = self.actions ?? MountActions(runner: runner)
+        var actions = self.actions ?? MountActions(runner: runner)
+        if let reporter { actions.onStep = { reporter.step($0) } }
         let interactive = !options.yes && !options.dryRun
         let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default)
         if let saved, !PathMatching.same(saved.rootPath, config.root),
@@ -347,11 +349,14 @@ public struct Setup {
         var request = whole && (first || kept.isEmpty) ? ComponentRequest(except: kept)
             : ComponentRequest(profile: risky ? .yolo : nil, only: base + added, except: kept)
         request.implied = base + missing
+        let before = StorageSpace.macFree(home: config.home)
+        defer { reporter?.finish() }
         let plan = try actions.install(config: config, toolPath: options.toolPath, scope: .user, load: options.load && !options.dryRun,
                                        dryRun: options.dryRun, components: request, localData: .migrate) {
             guard shims else { return [] }
             return try StorageActions(runner: runner).installShims(config: config, toolPath: options.toolPath, dryRun: options.dryRun)
         }
+        reporter?.finish()
         ActionLogFormatter.messages(for: plan).forEach { say("==> " + $0) }
         if clean {
             if options.dryRun {
@@ -379,6 +384,8 @@ public struct Setup {
         guard failures.isEmpty else {
             throw CommandError((["Setup finished, but these checks failed:"] + failures.map { "  " + $0.humanLine }).joined(separator: "\n"), exitCode: 1)
         }
+        let moved = moving.reduce(Int64(0)) { $0 + $1.bytes }
+        if let line = StorageSpace.change(before: before, after: StorageSpace.macFree(home: config.home), moved: moved) { say(line) }
         say("Ready. Open a new terminal. Before you unplug the SSD, run: macos-offload eject")
     }
 }

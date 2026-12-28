@@ -14,9 +14,10 @@ public enum MountStatusFormatter {
             let detail = lifecycle.lastError.map { ": \($0)" } ?? ""
             return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"] + history
         }
+        let space = report.space?.lines ?? []
         let problemChecks = report.checks.filter { $0.status != .pass }
         if !problemChecks.isEmpty {
-            return problemChecks.map(\.humanLine) + history
+            return problemChecks.map(\.humanLine) + space + history
         }
 
         var messages: [String] = []
@@ -32,7 +33,7 @@ public enum MountStatusFormatter {
         if messages.isEmpty, report.passed {
             messages = ["OK all configured mount checks passed"]
         }
-        return messages + history + availableMessages(for: report)
+        return messages + space + history + availableMessages(for: report)
     }
 
     /// One line about what this version could also move, when the install is healthy.

@@ -28,6 +28,7 @@ public struct DoctorCheck: Codable, Equatable, Sendable {
 
 public struct DoctorReport: Codable, Equatable, Sendable {
     public let checks: [DoctorCheck]
+    public internal(set) var space: StorageSpace?
 
     public var failureCount: Int {
         checks.filter { $0.status == .fail }.count
@@ -62,6 +63,7 @@ public struct Doctor {
         strict: Bool = false
     ) -> DoctorReport {
         var checks: [DoctorCheck] = []
+        var unavailable: [String] = []
 
         let actions = MountActions(runner: runner, fileManager: fileManager)
         let saved: MountConfiguration?
@@ -97,7 +99,7 @@ public struct Doctor {
             checks.append(DoctorCheck(.pass, "CoreSimulator Devices is not managed by this install"))
         }
         if saved != nil || strict {
-            checks += actions.mountChecks(config: config, scope: strict ? .all : .user, includeLaunchd: strict)
+            checks += actions.mountChecks(config: config, scope: strict ? .all : .user, includeLaunchd: strict, unavailable: &unavailable)
         }
 
         if requireShims {
@@ -115,7 +117,9 @@ public struct Doctor {
             checks.append(simctlCheck(profiles: profiles, arguments: ["list", "devices", "available"], label: "simctl devices responds"))
         }
 
-        return DoctorReport(checks: checks)
+        var report = DoctorReport(checks: checks)
+        report.space = actions.space(config: config, unavailable: unavailable)
+        return report
     }
 
     /// A shim whose tool is gone runs the real command with no check at all. That keeps

@@ -7,6 +7,7 @@ public struct MountStatusReport: Codable, Equatable, Sendable {
     public let lifecycle: MountLifecycleSnapshot?
     /// Every component of this version, with whether this install has it.
     public let components: [ComponentStatus]?
+    public internal(set) var space: StorageSpace?
 
     public var passed: Bool {
         checks.allSatisfy { $0.status != .fail }
@@ -37,6 +38,10 @@ public struct MountActions {
     private let releaser: ImageReleasing
     private let reserve: SpaceReserve
     private let probe: MountProbing
+    /// The used bytes of the volume at a mount point. Nil when none is mounted there.
+    var volumeUse: @Sendable (String) -> Int64? = VolumeUse.used
+    /// Called before each long copy.
+    public var onStep: (@Sendable (String) -> Void)?
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),
@@ -881,7 +886,9 @@ public struct MountActions {
                     lastError: "Check the disk and run mounts repair for " + unavailable.joined(separator: ", "))
                 lifecycle?.lastSleep = saved.lastSleep
             }
-            return MountStatusReport(checks: checks, lifecycle: lifecycle, components: statuses)
+            var report = MountStatusReport(checks: checks, lifecycle: lifecycle, components: statuses)
+            report.space = space(config: current, unavailable: unavailable)
+            return report
         } catch {
             return MountStatusReport(checks: [DoctorCheck(.fail, "Saved configuration is usable", detail: describe(error))])
         }
@@ -912,7 +919,7 @@ public struct MountActions {
         return mountChecks(config: config, scope: scope, includeLaunchd: includeLaunchd, unavailable: &unavailable)
     }
 
-    private func mountChecks(
+    func mountChecks(
         config: StorageConfig, scope: LaunchdScope, includeLaunchd: Bool, unavailable: inout [String]
     ) -> [DoctorCheck] {
         var checks: [DoctorCheck] = []
@@ -960,9 +967,10 @@ public struct MountActions {
         for managedMount in mounts {
             checks.append(symlinkCheck(managedMount))
             for (path, backup) in leftovers(of: managedMount, config: config) {
+                let size = "(\(DiskUsage.text(DiskUsage.bytes(path))))"
                 checks.append(DoctorCheck(.warn, "Old local copy of \(managedMount.id) still uses space on this Mac", detail: backup == nil
-                    ? "\(path) has no backup on the SSD. Inspect it, then delete it yourself."
-                    : "\(path). Run mounts repair to remove it."))
+                    ? "\(path) \(size) has no backup on the SSD. Inspect it, then delete it yourself."
+                    : "\(path) \(size). Run mounts repair to remove it."))
             }
             do {
                 try validateMountPaths(managedMount)

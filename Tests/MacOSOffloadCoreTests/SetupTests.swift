@@ -15,7 +15,7 @@ private func diskInfo(_ changes: [String: Any] = [:]) throws -> Data {
 }
 
 /// Real commands, except that no program of this Mac is seen.
-private struct QuietRunner: CommandRunning {
+struct QuietRunner: CommandRunning {
     func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
         if executable == "/bin/ps" { return ProcessResult(exitCode: 0, stdout: "0 1 /sbin/launchd\n", stderr: "") }
         return try SystemCommandRunner().run(executable, arguments: arguments, environment: environment)

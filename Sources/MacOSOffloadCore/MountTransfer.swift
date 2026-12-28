@@ -94,6 +94,7 @@ extension MountActions {
                 journal.staged[mount.id] = inode
                 try journal.save(config)
                 try fileManager.createDirectory(atPath: backup, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                report("Copy", mount, "to the SSD", of: sources)
                 try StorageTransfer.copy(path, to: backup)
                 try "id=\(mount.id)\nmountPoint=\(path)\nbackup=\(backup)\n".write(toFile: backup + ".manifest", atomically: true, encoding: .utf8)
                 try requireIdle(config, moving: [mount.id])
@@ -112,6 +113,7 @@ extension MountActions {
                         if try clearOldCopy(in: mount, backup: backup) {
                             cleared.append("Replaced the copy that was already in the \(mount.id) image. The new copy has all of its files")
                         }
+                        report("Fill the image of", mount, "from that copy", of: sources)
                         try StorageTransfer.copy(backup, to: mount.mountPoint, intoImage: true)
                         try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
                         _ = try verifiedMountedIDs(mounts: [mount])
@@ -255,6 +257,7 @@ extension MountActions {
                     try fileManager.createDirectory(atPath: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                     journal.staged[mount.id] = try StorageTransfer.info(stage)?.st_ino
                     try journal.save(config)
+                    report("Copy", mount, "to this Mac", of: mounts.filter { !$0.readOnlyRuntime })
                     try StorageTransfer.copy(mount.mountPoint, to: stage, fromImage: true)
                 }
                 try requireRestorable()
@@ -267,6 +270,7 @@ extension MountActions {
                     }
                     let path = mount.mountPoint
                     let stage = journal.stage(mount)
+                    report("Compare", mount, "with its copy", of: mounts.filter { !$0.readOnlyRuntime })
                     try StorageTransfer.verify(path, stage, fromImage: true)
                     plans += try unmount(managedMount: mount, dryRun: false)
                     try StorageTransfer.publish(stage, at: path)

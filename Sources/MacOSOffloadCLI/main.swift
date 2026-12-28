@@ -96,11 +96,12 @@ struct CLI {
         guard terminal || options.yes || options.dryRun else {
             throw CommandError("setup asks questions. Run it in a terminal, or add --yes, or preview with --dry-run.", exitCode: 64)
         }
-        let setup = Setup(ask: { question in
+        var setup = Setup(ask: { question in
             print(question, terminator: "")
             fflush(stdout)
             return readLine()
         }, say: { print($0) })
+        setup.reporter = reporter()
         let config = StorageConfig(root: try setup.chooseRoot(home: home, explicit: root, interactive: terminal && !options.yes), home: home)
         try setup.run(config: config, options: options)
     }
@@ -123,6 +124,7 @@ struct CLI {
             for check in report.checks {
                 print(check.humanLine)
             }
+            report.space?.lines.forEach { print($0) }
 
             if report.passed {
                 print("OK xcode external storage doctor passed")
@@ -151,16 +153,19 @@ struct CLI {
 
         // A conflict must show before the copy, not after it.
         if installShims { _ = try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: true) }
-        let plan = try MountActions().install(
-            config: config,
-            toolPath: toolPath,
-            scope: scope,
-            load: load,
-            dryRun: dryRun,
-            components: request, localData: policy
-        ) {
-            guard installShims else { return [] }
-            return try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: dryRun)
+        let first = MountActions().installPlan(config: config, request: request, policy: policy)
+        let plan = try transfer(first, home: config.home, dryRun: dryRun) { actions in
+            try actions.install(
+                config: config,
+                toolPath: toolPath,
+                scope: scope,
+                load: load,
+                dryRun: dryRun,
+                components: request, localData: policy
+            ) {
+                guard installShims else { return [] }
+                return try StorageActions().installShims(config: config, toolPath: toolPath, dryRun: dryRun)
+            }
         }
 
         printActions(plan, verbose: verbose)
@@ -330,7 +335,11 @@ struct CLI {
         let actions = MountActions()
         let plan: [String]
         switch name {
-        case "restore": plan = try actions.restore(config: config, only: request.only, unload: unload, leaveOnSSD: leave, dryRun: dryRun)
+        case "restore":
+            let first = actions.restorePlan(config: config, only: request.only, dryRun: dryRun)
+            plan = try transfer(first, home: config.home, dryRun: dryRun, away: false) {
+                try $0.restore(config: config, only: request.only, unload: unload, leaveOnSSD: leave, dryRun: dryRun)
+            }
         case "recover": plan = try actions.recover(config: config, dryRun: dryRun)
         default: plan = try actions.eject(config: config, dryRun: dryRun, sleep: sleep)
         }
@@ -348,9 +357,12 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
-        let actions = try MountActions().install(
-            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
-        )
+        let first = MountActions().installPlan(config: config, request: request, policy: policy)
+        let actions = try transfer(first, home: config.home, dryRun: dryRun) {
+            try $0.install(
+                config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
+            )
+        }
         printActions(actions, verbose: verbose)
     }
 
@@ -365,9 +377,12 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
-        let actions = try MountActions().repair(
-            config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
-        )
+        let first = MountActions().installPlan(config: config, request: request, policy: policy)
+        let actions = try transfer(first, home: config.home, dryRun: dryRun) {
+            try $0.repair(
+                config: config, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun, components: request, localData: policy
+            )
+        }
         printActions(actions, verbose: verbose)
     }
 
@@ -874,6 +889,30 @@ struct CLI {
         case .xcodebuild:
             try runner.runXcodebuild(arguments: invocation.toolArguments, config: config, dryRun: dryRun)
         }
+    }
+
+    private func reporter() -> StepReporter {
+        StepReporter { line in
+            print(line)
+            fflush(stdout)
+        }
+    }
+
+    /// Shows the plan, then does the work and shows each copy, then the measured free space.
+    private func transfer(_ plan: TransferPlan, home: String, dryRun: Bool, away: Bool = true,
+                          _ work: (MountActions) throws -> [String]) throws -> [String] {
+        plan.lines.forEach { print($0) }
+        fflush(stdout)
+        let reporter = reporter()
+        defer { reporter.finish() }
+        var actions = MountActions()
+        actions.onStep = { reporter.step($0) }
+        let before = StorageSpace.macFree(home: home)
+        let result = try work(actions)
+        reporter.finish()
+        let after = StorageSpace.macFree(home: home)
+        if !dryRun, plan.bytes > 0, let line = StorageSpace.change(before: before, after: after, moved: away ? plan.bytes : 0) { print(line) }
+        return result
     }
 
     private func printActions(_ actions: [String], verbose: Bool) {
