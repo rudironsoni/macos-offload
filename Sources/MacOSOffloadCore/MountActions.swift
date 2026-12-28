@@ -82,7 +82,8 @@ public struct MountActions {
         let work = {
             try MountOperation.requireClear(config)
             try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
-            let plan = try componentPlan(request, config: config)
+            let installed = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)?.components ?? []
+            let plan = try Components.leaveOutLinks(componentPlan(request, config: config), named: request.named, installed: installed, config: config)
             try Components.requireSupported(plan.target)
             let selection = Selection(ids: plan.target, profile: request.profile?.rawValue)
             let scripted = try scriptConfig(config)
@@ -893,7 +894,9 @@ public struct MountActions {
                 whenUnplugged: component.whenUnplugged,
                 mountPoints: mounts.map(\.mountPoint),
                 minimumMacOS: component.minimumMacOS,
-                supported: component.minimumMacOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+                supported: component.minimumMacOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                data: component.data,
+                testedMacOS: component.testedMacOS
             )
         }
     }
@@ -1089,6 +1092,10 @@ public struct MountActions {
                         volumeName: managedMount.volumeName,
                         fileManager: fileManager
                     )
+                    if Components.component(managedMount.id)?.data == .rebuildable {
+                        do { try StorageTransfer.excludeFromBackup(managedMount.imagePath) }
+                        catch { actions.append("Warning: could not leave \(managedMount.imagePath) out of backups") }
+                    }
                 }
             }
         }
@@ -1104,7 +1111,10 @@ public struct MountActions {
         onAttach: (String) -> Void = { _ in }
     ) throws -> [String] {
         var actions: [String] = []
-        for mount in mounts { try validateMountPaths(mount) }
+        for mount in mounts {
+            try StorageTransfer.checkPath(mount.mountPoint, below: config.home)
+            try validateMountPaths(mount)
+        }
         if createImages {
             actions.append(contentsOf: try createSparsebundles(mounts: mounts, dryRun: dryRun))
         } else {

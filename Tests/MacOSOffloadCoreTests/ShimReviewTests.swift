@@ -531,8 +531,7 @@ private func reviewTemporaryDirectory() throws -> String {
 }
 
 private let standardTools = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle"]
-private let riskyTools = ["npm","pnpm","uv-python","mise","nvm","android-sdk","android-avd",
-                          "playwright","orbstack","ollama","huggingface","docker","colima"]
+private let riskyTools = ["npm","orbstack","docker"]
 
 @Test func phaseEightCatalogueSelectsToolsWithoutMountingHomeFolders() throws {
     let common = try Components.select(.none)
@@ -574,7 +573,7 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
 }
 
 @Test func phaseEightPerCommandEnvironmentAndExit() throws {
-    let (tool,c) = try selectedTool(["go","uv","pip","mise","uv-python","android-sdk","android-avd"])
+    let (tool,c) = try selectedTool(["go","uv","pip"])
     let opt = ["--root",c.root,"--home",c.home,"--"]
     let plan = try run(tool, ["tools","run","go,uv,pip"] + opt + ["/usr/bin/env"])
     #expect(plan.exitCode == 0)
@@ -585,13 +584,6 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     #expect(child.exitCode == 43)
     let refused = try run(tool, ["tools","run","pip,gradle"] + opt + ["/usr/bin/true"])
     #expect(refused.exitCode == 78)
-    let runtimes = try run(tool, ["tools","run","uv-python,mise"] + opt + ["/usr/bin/env"])
-    for value in ["MISE_AUTO_INSTALL=false","UV_PYTHON_DOWNLOADS=never"] {
-        #expect(runtimes.stdout.contains(value))
-    }
-    let sdk = try run(tool, ["tools","run","android-sdk,android-avd"] + opt + ["/usr/bin/env"])
-    #expect(sdk.stdout.contains("ANDROID_HOME=" + c.root + "/Tools/android-sdk"))
-    #expect(sdk.stdout.contains("ANDROID_AVD_HOME=" + c.root + "/Tools/android-avd"))
 }
 
 @Test func phaseEightAdoptAndCopyPreserveOriginalAndRejectOverwrites() throws {
@@ -625,7 +617,7 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     let bin = c.home + "/bin"
     try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
     let env = ["PATH": c.shimDirectory + ":" + bin + ":/usr/bin:/bin", "HOME":c.home,
-               "HOMEBREW_CACHE":"local","npm_config_cache":"local"]
+               "HOMEBREW_CACHE":"","npm_config_cache":"","NPM_CONFIG_CACHE":""]
     for name in ["brew","npm","npx"] {
         let path = bin + "/" + name
         try "#!/bin/sh\nprintf '%s|%s|%s' \"$HOMEBREW_CACHE\" \"$npm_config_cache\" \"$1\"\n".write(toFile: path, atomically: true, encoding: .utf8)
@@ -635,16 +627,27 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     try #require(installed.exitCode == 0)
     for name in ["brew","npm","npx"] {
         let result = try run("/usr/bin/env", [name,"arg with spaces"], environment: env)
-        #expect(result.stdout == (name == "brew" ? c.root + "/Tools/homebrew|local" : "local|" + c.root + "/Tools/npm") + "|arg with spaces")
+        #expect(result.stdout == (name == "brew" ? c.root + "/Tools/homebrew|" : "|" + c.root + "/Tools/npm") + "|arg with spaces")
     }
+    // Your own settings win. The two names of the npm setting are one setting.
+    let mine = env.merging(["HOMEBREW_CACHE":"/mine/brew","NPM_CONFIG_CACHE":"/mine/npm"]) { $1 }
+    func checkMine() throws {
+        for name in ["brew","npm","npx"] {
+            let result = try run("/usr/bin/env", [name,"x"], environment: mine)
+            #expect(result.stdout == "/mine/brew||x" && result.stderr.isEmpty, "\(name): \(result)")
+        }
+    }
+    try checkMine()
     let moved = c.root + "-offline"
     try FileManager.default.moveItem(atPath: c.root, toPath: moved)
-    #expect(try run("/usr/bin/env", ["brew","--cache"], environment: env).stdout == "local|local|--cache")
+    try checkMine()
+    let brew = try run("/usr/bin/env", ["brew","--cache"], environment: env.merging(["HOMEBREW_CACHE": c.root + "/Tools/homebrew"]) { $1 })
+    #expect(brew.stdout == "||--cache" && brew.stderr == "macos-offload: SSD offline, Homebrew is using normal cache\n")
     #expect(try run("/usr/bin/env", ["npx","serve"], environment: env).exitCode == 69)
     #expect(!FileManager.default.fileExists(atPath: c.root))
     try FileManager.default.moveItem(atPath: moved, toPath: c.root)
     #expect(try run(tool, ["mounts","uninstall","--only","npm"] + opt, environment: env).exitCode == 0)
-    #expect(try run("/usr/bin/env", ["npm","test"], environment: env).stdout == "local|local|test")
+    #expect(try run("/usr/bin/env", ["npm","test"], environment: env).stdout == "||test")
     #expect(try run(tool, ["mounts","uninstall"] + opt, environment: env).exitCode == 0)
     for name in ["brew","npm","npx"] { #expect(!FileManager.default.fileExists(atPath: c.shimDirectory + "/" + name)) }
 }
@@ -678,9 +681,9 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     }
 }
 
-@Test func phaseEightPNPMAndSwiftPMRespectArguments() throws {
-    let (tool,c) = try selectedTool(["pnpm","swiftpm"])
-    for (id,exe,arg,flag) in [("pnpm","pnpm","store","--store-dir"),("swiftpm","swift","build","--cache-path")] {
+@Test func phaseEightSwiftPMRespectsArguments() throws {
+    let (tool,c) = try selectedTool(["swiftpm"])
+    for (id,exe,arg,flag) in [("swiftpm","swift","build","--cache-path")] {
         let bin = c.home + "/" + exe
         try "#!/bin/sh\nprintf '%s\\n' \"$@\"\n".write(toFile: bin, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath: bin)
@@ -692,10 +695,7 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
 }
 
 @Test func phaseEightExternalVariablesAndCacheSubfoldersAreChecked() throws {
-    let mapping = ["bun":"BUN_INSTALL_CACHE_DIR","cargo":"CARGO_HOME","gradle":"GRADLE_USER_HOME",
-                   "nvm":"NVM_DIR","playwright":"PLAYWRIGHT_BROWSERS_PATH","ollama":"OLLAMA_MODELS",
-                   "colima":"COLIMA_HOME","huggingface":"HF_HUB_CACHE","uv-python":"UV_PYTHON_INSTALL_DIR",
-                   "mise":"MISE_DATA_DIR"]
+    let mapping = ["bun":"BUN_INSTALL_CACHE_DIR","cargo":"CARGO_HOME","gradle":"GRADLE_USER_HOME"]
     let ids = mapping.keys.sorted()
     let (tool,c) = try selectedTool(ids + ["go"])
     let opt = ["--root",c.root,"--home",c.home,"--"]
@@ -717,19 +717,6 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
                          environment:["XDG_CONFIG_HOME":"","HOMEBREW_XDG_CONFIG_HOME":"","HOME":c.home])
     #expect(result.stderr.contains("brew.env"))
     #expect(try String(contentsOfFile: file, encoding: .utf8) == content)
-}
-
-@Test func phaseEightNVMUsesSelectedInstallationWithoutImplicitSwitch() throws {
-    let (tool,c) = try selectedTool(["nvm"])
-    let opt = ["tools","run","nvm","--root",c.root,"--home",c.home,"--","nvm","exec","arg with spaces"]
-    let missing = try run(tool, opt)
-    #expect(missing.exitCode == 78)
-    let script = """
-    [[ "$1" == "--no-use" ]] || exit 29
-    nvm() { printf '%s|%s' "$1" "$2"; }
-    """
-    try script.write(toFile: c.root + "/Tools/nvm/nvm.sh", atomically: true, encoding: .utf8)
-    #expect(try run(tool, opt).stdout == "exec|arg with spaces")
 }
 
 @Test func phaseNineCompactRejectsUnselectedAndLinkedImages() throws {
@@ -761,18 +748,18 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
         try "#!/bin/sh\nprintf '%s' \"$HOMEBREW_CACHE\"\n".write(toFile: bin + "/" + name, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin + "/" + name)
     }
-    let env = ["HOMEBREW_CACHE":"local", "PATH": c.shimDirectory + ":" + bin + ":/usr/bin:/bin"]
+    let env = ["HOMEBREW_CACHE":"", "npm_config_cache":"", "NPM_CONFIG_CACHE":"", "PATH": c.shimDirectory + ":" + bin + ":/usr/bin:/bin"]
     try #require(run(tool, ["mounts","install","--scope","user","--root",c.root,"--home",c.home], environment: env).exitCode == 0)
     func start(_ name: String) throws -> Output { try run("/usr/bin/env", [name], environment: env) }
     #expect(try start("brew").stdout == c.root + "/Tools/homebrew")
     try "{}".write(toFile: MountOperation.path(c), atomically: true, encoding: .utf8)
     let busy = try start("brew")
-    #expect(busy.exitCode == 0 && busy.stdout == "local")
-    #expect(busy.stderr.contains("using normal cache"))
+    #expect(busy.exitCode == 0 && busy.stdout.isEmpty)
+    #expect(busy.stderr.contains("using normal cache:") && busy.stderr.contains("Run macos-offload mounts status") && !busy.stderr.contains("offline"))
     #expect(try start("npm").exitCode == 75)
     try FileManager.default.removeItem(atPath: MountOperation.path(c))
     try "broken".write(toFile: c.mountConfigurationPath, atomically: true, encoding: .utf8)
-    #expect(try start("brew").stdout == "local")
+    #expect(try start("brew").stdout.isEmpty)
     #expect(try start("npm").exitCode == 78)
 }
 
@@ -824,7 +811,7 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
         let result = try run("/usr/bin/env", [name, "build"], environment: env.merging(["GOCACHE": store + "go/build"]) { $1 })
         #expect(result.exitCode == 0 && result.stdout.contains("args=build\n"), "\(name): \(result)")
         #expect(!result.stdout.contains(c.root) || name != "go")
-        #expect(result.stderr.contains("using normal cache"))
+        #expect(result.stderr.contains("SSD offline") && result.stderr.contains("using normal cache"))
     }
     #expect(try run("/usr/bin/env", ["swift","--version"], environment: env).stderr.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: c.root))
@@ -838,8 +825,8 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
 @Test func aLauncherIsOnlyMadeForAProgramThatExists() throws {
     let (tool, c, env, install) = try launcherLab(programs: ["go", "uv"])
     let folder = c.shimDirectory
-    #expect(try FileManager.default.contentsOfDirectory(atPath: folder).sorted() == ["brew", "go", "uv"])
-    #expect(install.stdout.contains("cargo, uvx, pip, pip3, swift, bun, bunx, gradle, not found on PATH"))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder).sorted() == ["go", "uv"])
+    #expect(install.stdout.contains("brew, cargo, uvx, pip, pip3, swift, bun, bunx, gradle, not found on PATH"))
     // A uv installed in this very folder stays, even when uv is asked for by name.
     try FileManager.default.removeItem(atPath: folder + "/uv")
     try "mine".write(toFile: folder + "/uv", atomically: true, encoding: .utf8)
@@ -887,6 +874,159 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
         #expect(isLinked(folder + "/credentials.toml", c.home + "/.cargo/credentials.toml"))
     }
     #expect(isLinked(try home("gradle", "GRADLE_USER_HOME", in: c.root) + "/gradle.properties", c.home + "/.gradle/gradle.properties"))
+}
+
+// MARK: - programs whose folder is a mount
+
+/// An install with mounted tool folders that are not mounted, and programs that say they ran.
+private func mountedToolLab() throws -> (config: StorageConfig, env: [String: String]) {
+    let (tool, c) = try selectedTool(["cargo"])
+    let saved = try #require(try MountLifecycleFiles.loadConfiguration(config: c, fileManager: .default))
+    try MountLifecycleFiles.write(
+        configuration: MountConfiguration(rootPath: c.root, volumeUUID: saved.volumeUUID, components: ["cargo", "rustup", "pnpm", "colima"]),
+        config: c, fileManager: .default)
+    for name in ["rustup", "cargo", "pnpm", "colima"] {
+        try script("#!/bin/sh\necho \"ran $*\"\n", at: c.home + "/bin/" + name)
+        try FileManager.default.createDirectory(atPath: c.shimDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: c.shimDirectory + "/" + name, withDestinationPath: tool)
+    }
+    let env = ["PATH": c.shimDirectory + ":" + c.home + "/bin:/usr/bin:/bin", "HOME": c.home, "RUSTUP_HOME": "", "CARGO_HOME": "",
+               "PNPM_HOME": "", "XDG_DATA_HOME": "", "npm_config_store_dir": "", "COLIMA_HOME": ""]
+    return (c, env)
+}
+
+@Test func aMissingToolFolderIsExplained() throws {
+    let (c, env) = try mountedToolLab()
+    func start(_ words: String..., with more: [String: String] = [:]) throws -> Output {
+        try run("/usr/bin/env", words, environment: env.merging(more) { $1 })
+    }
+    for (name, arguments, what) in [("rustup", ["show"], "Rust toolchains"), ("cargo", ["build"], "Rust toolchains"),
+                                    ("pnpm", ["install"], "pnpm store"), ("pnpm", ["-C", "/tmp", "add", "x"], "pnpm store"),
+                                    ("colima", ["start"], "Colima virtual machines are")] {
+        let result = try run("/usr/bin/env", [name] + arguments, environment: env)
+        #expect(result.exitCode == 69 && result.stdout.isEmpty, "\(name): \(result)")
+        #expect(result.stderr.contains(what) && result.stderr.contains("on the SSD") && result.stderr.contains("mounts status"), "\(result.stderr)")
+    }
+    // These never open the store.
+    for words in [["--version"], ["run", "add"], ["-C", "/tmp", "dev"]] {
+        let result = try run("/usr/bin/env", ["pnpm"] + words, environment: env)
+        #expect(result.exitCode == 0 && result.stdout == "ran \(words.joined(separator: " "))\n", "\(result)")
+    }
+    #expect(try start("rustup", "show", with: ["RUSTUP_HOME": "/mine"]).stdout == "ran show\n")
+    #expect(try start("cargo", "build", with: ["RUSTUP_HOME": "/mine"]).stdout == "ran build\n")
+    #expect(try start("rustup", "show", with: ["MACOS_OFFLOAD_SHIM_BYPASS": "1"]).stdout == "ran show\n")
+    #expect(try start("pnpm", "install", with: ["PNPM_HOME": c.home + "/Library/pnpm"]).exitCode == 69)
+    #expect(try start("pnpm", "install", with: ["PNPM_HOME": "/mine"]).exitCode == 0)
+    // A cargo that is not from rustup needs no toolchain of it, also next to a linked rustup.
+    try FileManager.default.moveItem(atPath: c.home + "/bin/cargo", toPath: c.home + "/cellar-cargo")
+    try FileManager.default.createSymbolicLink(atPath: c.home + "/bin/cargo", withDestinationPath: c.home + "/cellar-cargo")
+    #expect(try start("cargo", "build").stdout == "ran build\n")
+    // As rustup installs it: every program is a link to rustup.
+    try FileManager.default.removeItem(atPath: c.home + "/bin/cargo")
+    try FileManager.default.createSymbolicLink(atPath: c.home + "/bin/cargo", withDestinationPath: "rustup")
+    #expect(try start("cargo", "build").exitCode == 69)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func aMountedToolFolderJustRuns() throws {
+    let (c, env) = try mountedToolLab()
+    let image = c.home + "/lab.sparseimage", folder = c.home + "/.rustup"
+    try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+    try #require(run("/usr/bin/hdiutil", ["create", "-quiet", "-size", "50m", "-type", "SPARSE", "-fs", "APFS", "-volname", "Lab", image]).exitCode == 0)
+    try #require(run("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-mountpoint", folder, image]).exitCode == 0)
+    defer { _ = try? run("/usr/bin/hdiutil", ["detach", "-quiet", folder]) }
+    #expect(try run("/usr/bin/env", ["rustup", "show"], environment: env).stdout == "ran show\n")
+    #expect(try run("/usr/bin/env", ["cargo", "build"], environment: env).stdout == "ran build\n")
+}
+
+/// macOS mounts a disk as "SSD 1" when something is in the way. Shells keep that path.
+@Test func aSettingMadeUnderAnotherNameOfTheDiskIsOurs() throws {
+    let gone = "macos-offload-test-" + UUID().uuidString
+    let config = StorageConfig(root: "/Volumes/\(gone)/data", home: "/Users/someone")
+    for relative in ["data", nil] as [String?] {
+        let saved = MountConfiguration(rootPath: config.root, volumeUUID: "SSD", volumeRelativePath: relative,
+                                       components: ["go", "pip"], toolDirectories: ["pip": "Adopted/pip"])
+        let go = try #require(ToolStorage.all.first { $0.id == "go" }), pip = try #require(ToolStorage.all.first { $0.id == "pip" })
+        #expect(go.made("/Volumes/\(gone) 1/data/Tools/go/build", config, saved))
+        #expect(pip.made("/Volumes/\(gone) 1/data/Adopted/pip", config, saved))
+        #expect(!go.made("/Volumes/\(gone) 1/other/Tools/go/build", config, saved))
+        #expect(!go.made("/Volumes/\(gone) 1/data/mine", config, saved))
+        #expect(!go.made("/Users/data/Tools/go/build", config, saved))
+    }
+    // Another disk that is connected is not ours.
+    let disk = try #require(try FileManager.default.contentsOfDirectory(atPath: "/Volumes").first { access("/Volumes/" + $0, F_OK) == 0 })
+    let other = MountConfiguration(rootPath: "/Volumes/\(gone)", volumeUUID: "SSD", volumeRelativePath: "", components: ["pip"])
+    let pip = try #require(ToolStorage.all.first { $0.id == "pip" })
+    #expect(!pip.made("/Volumes/\(disk)/Tools/pip", StorageConfig(root: other.rootPath, home: "/Users/someone"), other))
+}
+
+/// Docker keeps the path of the disk in its own settings.
+@Test func aProductThatPointsToTheOldNameOfTheDiskIsExplained() throws {
+    let base = try reviewTemporaryDirectory()
+    let current = StorageConfig(root: base + "/SSD 1", home: base + "/home")
+    let old = StorageConfig(root: base + "/SSD", home: base + "/home")
+    let runner = EngineRunner { executable, arguments in
+        executable == "/usr/sbin/diskutil" && arguments.first == "info"
+            ? ProcessResult(exitCode: 0, stdout: "Volume UUID: SSD\nMount Point: \(current.root)\n", stderr: "") : nil
+    }
+    try MountLifecycleFiles.write(
+        configuration: MountConfiguration(rootPath: old.root, volumeUUID: "SSD", volumeRelativePath: "", components: ["docker"]),
+        config: old, fileManager: .default)
+    try FileManager.default.createDirectory(atPath: current.root + "/Tools/docker", withIntermediateDirectories: true)
+    try "data".write(toFile: current.root + "/Tools/docker/Docker.raw", atomically: true, encoding: .utf8)
+    let settings = old.home + "/Library/Group Containers/group.com.docker/settings-store.json"
+    try FileManager.default.createDirectory(atPath: (settings as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    for ending in ["", "/Docker.raw"] {
+        try JSONEncoder().encode(["diskImageLocation": old.root + "/Tools/docker" + ending]).write(to: URL(fileURLWithPath: settings))
+        let check = try #require(MountActions(runner: runner).toolChecks(old).first)
+        #expect(check.status == .warn && check.detail?.contains("another name") == true && check.detail?.contains("reconnect") == true, "\(check)")
+    }
+    try JSONEncoder().encode(["diskImageLocation": "/elsewhere"]).write(to: URL(fileURLWithPath: settings))
+    #expect(MountActions(runner: runner).toolChecks(old).first?.detail?.contains("another name") == false)
+}
+
+// MARK: - terminals that stay open
+
+@Test func anOpenShellFollowsTheDisk() throws {
+    let base = try reviewTemporaryDirectory()
+    let root = base + "/It's a disk"
+    let tool = base + "/bin/macos-offload"
+    // Answers as tools env does, and counts how often it is asked.
+    try script("""
+        #!/bin/sh
+        echo x >>'\(base)/asked'
+        if [ -d "\(root)" ]; then echo 'export PIP_CACHE_DIR=/disk/pip'
+        elif [ -n "$PIP_CACHE_DIR" ]; then echo 'unset PIP_CACHE_DIR'; echo warning >&2; fi
+        """, at: tool)
+    let config = StorageConfig(root: root, home: base + "/home")
+    try FileManager.default.createDirectory(atPath: config.home, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+    try "precmd_functions+=(mine)\nmine() { print -n \"[$?]\" }\n".write(toFile: config.home + "/.zshrc", atomically: true, encoding: .utf8)
+    try ShellSettings(config: config).install(tool)
+    // The prompt of an interactive shell, without a terminal.
+    let session = """
+        prompt() { for hook in $precmd_functions; do ( exit 3 ); $hook; done; print " $1=${PIP_CACHE_DIR-none}" }
+        command_starts() { for hook in $preexec_functions; do $hook; done; print " $1=${PIP_CACHE_DIR-none}" }
+        source '\(config.home)/.zshrc'
+        prompt start; prompt again
+        mv "\(root)" "\(root).off"; prompt gone; prompt still
+        mv "\(root).off" "\(root)"; command_starts back; prompt after
+        source '\(config.home)/.zshrc'; print "$precmd_functions"
+        """
+    let result = try run("/bin/zsh", ["-f", "-c", session], environment: ["HOME": config.home, "PIP_CACHE_DIR": ""])
+    let lines = result.stdout.split(separator: "\n").map(String.init)
+    try #require(lines.count == 7, "\(result)")
+    #expect(lines[0..<6].map { $0.components(separatedBy: " ").last } == ["start=/disk/pip", "again=/disk/pip", "gone=none", "still=none", "back=/disk/pip", "after=/disk/pip"])
+    #expect(lines[0].hasPrefix("[3]") && lines[6].components(separatedBy: "_macos_offload_env").count == 2, "\(lines)")
+    // At the start, after each change and when the file is read again.
+    #expect(try String(contentsOfFile: base + "/asked", encoding: .utf8) == "x\nx\nx\nx\n")
+    #expect(result.stderr == "macos-offload: SSD storage unavailable, tools use their normal folders\n")
+
+    // Without the tool nothing changes.
+    try FileManager.default.removeItem(atPath: tool)
+    let bare = try run("/bin/zsh", ["-f", "-c", "source '\(config.home)/.zshrc'; print \"$PATH|$precmd_functions|$preexec_functions\""],
+                       environment: ["HOME": config.home, "PATH": "/usr/bin:/bin"])
+    #expect(bare.stdout == "/usr/bin:/bin|mine|\n" && bare.stderr.isEmpty)
 }
 
 /// Someone may have moved a cache to the same disk by hand.
@@ -1115,6 +1255,27 @@ private func cache(_ folder: String) throws -> String {
     try script("#!/bin/sh\n", at: dir + "/home/.local/bin/brew")
     let result = try run(tool, ["setup", "--root", dir + "/ssd", "--home", dir + "/home", "--add", "rustup", "--dry-run"])
     #expect(result.exitCode == 0 && result.stdout.contains("could not set up the brew launcher"), "\(result)")
+}
+
+// MARK: - what the user is told
+
+@Test func componentsSayWhatIsLostAndWhatWasTested() throws {
+    let tool = try #require(builtTool())
+    let home = try engineTemporaryDirectory()
+    let json = try run(tool, ["components", "--home", home, "--json"])
+    let records = try JSONDecoder().decode([ComponentStatus].self, from: Data(json.stdout.utf8))
+    func ids(_ data: ComponentData) -> Set<String> { Set(records.filter { $0.data == data }.map(\.id)) }
+    #expect(ids(.yours) == ["devices", "archives", "jetbrains", "android-avd", "colima", "orbstack", "docker"])
+    #expect(ids(.rebuildable) == ["derived-data", "device-support", "previews", "test-devices"])
+    #expect(records.first { $0.id == "archives" }?.testedMacOS == [15, 27])
+    #expect(records.first { $0.id == "docker" }?.testedMacOS == [])
+    let text = try run(tool, ["components", "--home", home]).stdout
+    #expect(text.contains("cannot be made again") && text.contains("Tested with a real disk on macOS 15, 27") && text.contains("Not tested"))
+    // By allToolFoldersStayEmptyWhileTheDiskIsAway and scripts/verify-tools-offline.sh.
+    for id in ["mise", "colima", "homebrew", "npm"] { #expect(records.first { $0.id == id }?.testedMacOS == [27], "\(id)") }
+    for id in ["gradle", "swiftpm", "orbstack"] { #expect(records.first { $0.id == id }?.testedMacOS == [], "\(id)") }
+    #expect(text.contains("Docker Desktop moves itself") && text.contains("OrbStack moves itself"))
+    #expect(Set(Components.optionalForSetup).isSubset(of: Set(records.map(\.id))))
 }
 
 @Test func setupNamesWhatAnOlderInstallDoesNotMove() throws {

@@ -25,18 +25,8 @@ struct ToolStorage: Sendable {
         .init("bun", "Bun install cache", .standard, "BUN_INSTALL_CACHE_DIR"),
         .init("gradle", "Gradle user home", .standard, "GRADLE_USER_HOME"),
         .init("npm", "npm and npx cache", .yolo, "npm_config_cache", "NPM_CONFIG_CACHE"),
-        .init("pnpm", "pnpm store", .yolo),
-        .init("uv-python", "uv managed Pythons", .yolo, "UV_PYTHON_INSTALL_DIR"),
-        .init("mise", "mise runtime data", .yolo, "MISE_DATA_DIR"),
-        .init("nvm", "nvm directory", .yolo, "NVM_DIR"),
-        .init("android-sdk", "Android SDK", .yolo, "ANDROID_HOME", "ANDROID_SDK_ROOT"),
-        .init("android-avd", "Android virtual devices", .yolo, "ANDROID_AVD_HOME"),
-        .init("playwright", "Playwright browsers", .yolo, "PLAYWRIGHT_BROWSERS_PATH"),
-        .init("orbstack", "OrbStack data directory", .yolo),
-        .init("ollama", "Ollama server models", .yolo, "OLLAMA_MODELS"),
-        .init("huggingface", "Hugging Face model caches", .yolo),
-        .init("docker", "Docker Desktop disk location", .yolo),
-        .init("colima", "Colima home", .yolo, "COLIMA_HOME")
+        .init("orbstack", "OrbStack data, which OrbStack moves itself", .yolo),
+        .init("docker", "Docker Desktop data, which Docker Desktop moves itself", .yolo)
     ]
 
     /// Stores that need nothing but variables, for programs the launchers cannot reach.
@@ -57,7 +47,30 @@ struct ToolStorage: Sendable {
                 if Self.storeEndings.contains(where: { value == store + $0 }) { return true }
             }
         }
-        return false
+        // The same places while the disk had another name, such as "SSD 1".
+        guard let saved, let relative = saved.volumeRelativePath ?? MountActions.relativePath(belowVolumes: saved.rootPath) else { return false }
+        let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count > 3, parts[0].isEmpty, parts[1] == "Volumes" else { return false }
+        let disk = "/Volumes/" + parts[2]
+        let root = relative.isEmpty ? disk : disk + "/" + relative
+        return folders.contains { folder in Self.storeEndings.contains { value == root + "/" + folder + $0 } }
+            && Self.isAwayOrOurs(disk, saved.volumeUUID)
+    }
+
+    /// Whether no other disk is mounted there. A folder left in /Volumes is no disk.
+    private static func isAwayOrOurs(_ disk: String, _ uuid: String) -> Bool {
+        guard let node = try? StorageTransfer.info(disk), let volumes = try? StorageTransfer.info("/Volumes") else { return true }
+        if node.st_mode & S_IFMT == S_IFDIR && node.st_dev == volumes.st_dev { return true }
+        let found = try? URL(fileURLWithPath: disk).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        return found?.caseInsensitiveCompare(uuid) == .orderedSame
+    }
+
+    /// The settings that the user chose. They win over ours.
+    func ownSettings(_ current: [String: String], _ config: StorageConfig) -> [String] {
+        let made = madeSettings(current, config)
+        let own = settings.filter { current[$0]?.isEmpty == false && !made.contains($0) }
+        // npm reads one setting under both names.
+        return id == "npm" && !own.isEmpty ? settings : own
     }
 
     /// The settings among `current` that this tool made. If its configuration cannot be read,
@@ -84,10 +97,20 @@ struct ToolStorage: Sendable {
     private static let outsideHome = ".outside-home"
     private static let storeEndings: [String] = ["", "/build", "/modules", "/" + outsideHome]
 
+    /// The product keeps the path in its own settings, so only the product can move the files.
+    var ownedByProduct: Bool { id == "docker" || id == "orbstack" }
+
+    /// By scripts/verify-tools-offline.sh, with the real tools.
+    private static let testedOn27 = ["homebrew", "cargo", "uv", "go", "pip", "bun", "npm"]
+
     var component: Component {
-        let offline = tier == .standard ? "launched commands warn and use the normal \(id) folder on this Mac, tools run stops" :
-            "managed \(id) commands stop until the SSD returns"
-        return Component(id: id, title: title, tier: tier, whenUnplugged: offline) { _ in [] }
+        let product = id == "docker" ? "Docker Desktop" : "OrbStack"
+        let offline: String = ownedByProduct
+            ? "\(product) decides what happens, macos-offload only checks its setting. Quit \(product) before you unplug"
+            : tier == .standard ? "launched commands warn and use the normal \(id) folder on this Mac, tools run stops"
+            : "\(id) commands stop until the SSD returns"
+        return Component(id: id, title: title, tier: tier, whenUnplugged: offline,
+                         data: ownedByProduct ? .yours : .downloadable, testedMacOS: Self.testedOn27.contains(id) ? [27] : []) { _ in [] }
     }
 
     func directory(_ config: StorageConfig, _ saved: MountConfiguration?) throws -> String {
@@ -150,14 +173,8 @@ struct ToolStorage: Sendable {
                         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: false,
                                                                 attributes: [.posixPermissions: 0o700])
                         if managedCache && dir == path {
-                            var url = URL(fileURLWithPath: dir)
-                            var values = URLResourceValues()
-                            values.isExcludedFromBackup = true
-                            do {
-                                try url.setResourceValues(values)
-                                guard try URL(fileURLWithPath: dir).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
-                                else { throw CommandError("backup exclusion was not set") }
-                            } catch { plans.append("Warning: could not verify backup exclusion for \(dir)") }
+                            do { try StorageTransfer.excludeFromBackup(dir) }
+                            catch { plans.append("Warning: could not verify backup exclusion for \(dir)") }
                         }
                     }
                     try tool.verify(dir, config)
@@ -188,7 +205,7 @@ extension MountActions {
                     let config = try verified.get()
                     let path = try tool.directory(config, saved)
                     try tool.verify(path, config)
-                    do { try tool.checkVM(path, config) }
+                    do { try tool.checkVM(path, config, saved) }
                     catch { return DoctorCheck(.warn, label, detail: describe(error)) }
                     return DoctorCheck(.pass, label, detail: path)
                 } catch { return DoctorCheck(.fail, label, detail: describe(error)) }
@@ -199,8 +216,8 @@ extension MountActions {
 
 extension ToolStorage {
     /// These products own their disk moves. Never start a VM against an empty replacement.
-    func checkVM(_ path: String, _ config: StorageConfig) throws {
-        guard id == "docker" || id == "orbstack" else { return }
+    func checkVM(_ path: String, _ config: StorageConfig, _ saved: MountConfiguration) throws {
+        guard ownedByProduct else { return }
         let docker = id == "docker"
         let file = config.home + (docker ? "/Library/Group Containers/group.com.docker/settings-store.json" : "/.orbstack/vmconfig.json")
         let key = docker ? "diskImageLocation" : "data_dir"
@@ -208,8 +225,16 @@ extension ToolStorage {
         let message = "Configure \(title) in the product and verify \(image) at \(path) before launching"
         guard try StorageTransfer.info(file).map({ $0.st_mode & S_IFMT == S_IFREG }) == true,
               let settings = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: file))) as? [String:Any],
-              let location = settings[key] as? String ?? (docker ? settings["dataFolder"] as? String : nil),
-              PathMatching.same(location, path) || PathMatching.same(location, path + "/" + image),
+              let location = settings[key] as? String ?? (docker ? settings["dataFolder"] as? String : nil) else {
+            throw CommandError(message, exitCode: 78)
+        }
+        func isStore(_ store: String) -> Bool { PathMatching.same(location, store) || PathMatching.same(location, store + "/" + image) }
+        if config.root != saved.rootPath, isStore(saved.rootPath + path.dropFirst(config.root.count)) {
+            let product = docker ? "Docker Desktop" : "OrbStack"
+            throw CommandError("the SSD has another name now: \(config.root) instead of \(saved.rootPath), where \(product) looks for its data. "
+                + "Quit \(product), eject the SSD and reconnect it", exitCode: 78)
+        }
+        guard isStore(path),
               let disk = try StorageTransfer.info(path + "/" + image), disk.st_mode & S_IFMT == S_IFREG,
               disk.st_size > 0 else { throw CommandError(message, exitCode: 78) }
     }
@@ -317,26 +342,11 @@ extension ToolStorage {
         case "go":
             env["GOCACHE"] = path + "/build"
             env["GOMODCACHE"] = path + "/modules"
-        case "huggingface":
-            env["HF_HUB_CACHE"] = path + "/hub"
-            env["HF_XET_CACHE"] = path + "/xet"
-            env["HF_ASSETS_CACHE"] = path + "/assets"
-        case "uv-python": env["UV_PYTHON_DOWNLOADS"] = "never"
-        case "mise": env["MISE_AUTO_INSTALL"] = "false"
         case "swiftpm":
             guard name == "swift", let action = args.first, ["build","test","run","package"].contains(action) else {
                 throw CommandError("use swift build, test, run or package for swiftpm", exitCode: 64)
             }
             if !has("--cache-path") { command.insert(contentsOf: ["--cache-path",path], at: 2) }
-        case "pnpm":
-            guard name == "pnpm" else { throw CommandError("expected pnpm command", exitCode: 64) }
-            if !has("--store-dir") { command.insert(contentsOf: ["--store-dir",path], at: 1) }
-        case "nvm" where command[0] == "nvm":
-            guard let script = try StorageTransfer.info(path + "/nvm.sh"), script.st_mode & S_IFMT == S_IFREG else {
-                throw CommandError("adopt an nvm installation containing nvm.sh first", exitCode: 78)
-            }
-            command = ["/bin/bash","--noprofile","--norc","-c",
-                       #". "$NVM_DIR/nvm.sh" --no-use && nvm "$@""#, "nvm"] + command.dropFirst()
         default: break
         }
     }
@@ -353,6 +363,11 @@ extension MountActions {
         guard !command.isEmpty, !ids.isEmpty, tools.count == ids.count else {
             throw CommandError("unknown or repeated tool component", exitCode: 64)
         }
+        // Your own settings win, unless tools env made them. With nothing left to set, the disk is not needed.
+        let own = shim ? tools[0].ownSettings(current, given) : []
+        if !own.isEmpty, Set(own) == Set(tools[0].settings) {
+            try WrapperRunner().exec(command[0], arguments: Array(command.dropFirst()), environment: [:])
+        }
         var env: [String:String] = [:]
         var args = command
         func prepare() throws {
@@ -366,7 +381,7 @@ extension MountActions {
             for tool in tools {
                 let path = try tool.directory(config, saved)
                 try tool.verify(path, config)
-                try tool.checkVM(path, config)
+                try tool.checkVM(path, config, saved)
                 if tool.id == "homebrew" { tool.warnAboutHomebrewOverride(config, path: path) }
                 try tool.apply(path, home: config.home, command: &args, env: &env)
                 for child in env.values where child.hasPrefix(path + "/") {
@@ -378,18 +393,17 @@ extension MountActions {
         var unset: [String] = []
         do {
             try prepare()
-            // Your own setting wins, unless it is one that tools env made. Homebrew and npm
-            // have their own settings files for this.
-            if shim, !["homebrew", "npm"].contains(ids[0]) {
-                let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default)
-                for (key, value) in current where !value.isEmpty && !tools[0].made(value, given, saved) { env[key] = nil }
-            }
+            for key in own { env[key] = nil }
         } catch {
             if shim, tools.allSatisfy({ $0.tier == .standard }) {
                 // Everything in these stores can be made again, and brew may be what reinstalls
                 // or repairs this tool. Never stop a build over them.
                 let name = ids == ["homebrew"] ? "Homebrew" : ids.joined(separator: ",")
-                FileHandle.standardError.write(Data("macos-offload: \(name) storage unavailable, using normal cache\n".utf8))
+                let reason = describe(error)
+                let line = (error as? CommandError)?.exitCode == 69 && !reason.contains("locked")
+                    ? "SSD offline, \(name) is using normal cache"
+                    : "\(name) is using normal cache: \(reason). Run macos-offload mounts status"
+                FileHandle.standardError.write(Data("macos-offload: \(line)\n".utf8))
                 (args, env) = (command, [:])
                 unset = tools.flatMap { $0.madeSettings(current, given) }
             } else if let error = error as? CommandError, error.exitCode == 69 {
@@ -448,7 +462,7 @@ extension MountActions {
             let requested = URL(fileURLWithPath: path).standardizedFileURL.path
             let exporting = action == "export"
             guard ["adopt","import","export"].contains(action) else { throw CommandError("invalid transfer") }
-            if ["orbstack","docker","colima","android-avd"].contains(id) {
+            if tool.ownedByProduct {
                 try EjectPreparation(runner: runner).requireStoppedVMs([id])
                 guard action == "adopt" else { throw CommandError("use the product to move virtual disks, then adopt the folder", exitCode: 78) }
             }
@@ -482,7 +496,7 @@ extension MountActions {
             let plan: String
             if action == "adopt" {
                 try tool.verify(target, config)
-                try tool.checkVM(target, config)
+                try tool.checkVM(target, config, saved)
                 plan = "Use existing \(id) directory at \(target)"
             } else {
                 let parent = (target as NSString).deletingLastPathComponent

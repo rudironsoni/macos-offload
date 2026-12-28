@@ -132,14 +132,33 @@ struct ShellSettings {
     private static let start = "# >>> macos-offload >>>"
     private static let end = "# <<< macos-offload <<<"
 
-    static func lines(_ tool: String) -> String {
-        """
-        export PATH="$HOME/.local/bin:$PATH"
-        [ ! -x \(tool.shellQuoted) ] || eval "$(\(tool.shellQuoted) tools env)"
+    /// An open shell follows the disk. The hooks compare names, without a new process, and ask
+    /// this tool again only after a disk came or went. The one before a command is for a disk
+    /// that went while the shell was waiting.
+    static func lines(_ tool: String, root: String = "/Volumes") -> String {
+        let extra = root == "/Volumes" || root.hasPrefix("/Volumes/") ? "" : "\n    [[ ! -e \(root.shellQuoted) ]] || disks+=(root)"
+        return """
+        if [ -x \(tool.shellQuoted) ]; then
+          export PATH="$HOME/.local/bin:$PATH"
+          _macos_offload_env() {
+            emulate -L zsh
+            local -a disks=(/Volumes/*(N))\(extra)
+            [[ "${(F)disks}" != "$_macos_offload_disks" ]] || return 0
+            typeset -g _macos_offload_disks="${(F)disks}"
+            local settings="$(\(tool.shellQuoted) tools env 2>/dev/null)"
+            [[ "$settings" != unset* ]] || print -u2 "macos-offload: SSD storage unavailable, tools use their normal folders"
+            eval "$settings"
+          }
+          _macos_offload_disks=none
+          _macos_offload_env
+          autoload -Uz add-zsh-hook
+          add-zsh-hook precmd _macos_offload_env
+          add-zsh-hook preexec _macos_offload_env
+        fi
         """
     }
 
-    private func block(_ tool: String) -> String { "\n\(Self.start)\n\(Self.lines(tool))\n\(Self.end)\n" }
+    private func block(_ tool: String) -> String { "\n\(Self.start)\n\(Self.lines(tool, root: config.root))\n\(Self.end)\n" }
 
     private func text() throws -> String {
         guard let node = try StorageTransfer.info(file) else { return "" }

@@ -234,7 +234,7 @@ public struct Setup {
             do { try settings.install(options.toolPath); say("==> Add the macos-offload block to \(file)") }
             catch {
                 say("Could not edit \(file): \(actions.describe(error)). Add these lines yourself:")
-                say(ShellSettings.lines(options.toolPath))
+                say(ShellSettings.lines(options.toolPath, root: config.root))
             }
         } else if shell { say("==> Add a macos-offload block to \(file)") }
         guard !options.dryRun else { say("Nothing was changed. Run it again without --dry-run."); return }

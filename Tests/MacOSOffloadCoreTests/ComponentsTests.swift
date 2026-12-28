@@ -3,6 +3,8 @@ import Testing
 @testable import MacOSOffloadCore
 
 private let standardStores = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle"]
+private let mountedTools = ["rustup", "jetbrains", "uv-python", "mise", "nvm", "android-sdk", "android-avd", "playwright",
+                            "huggingface", "ollama", "pnpm", "colima"]
 private let classic = ["devices", "derived-data", "archives"]
 private let defaults = ["devices", "derived-data", "archives", "device-support", "previews", "test-devices"]
 
@@ -23,9 +25,9 @@ private let defaults = ["devices", "derived-data", "archives", "device-support",
     for mount in mounts {
         // Only folders of the user, only images on the disk.
         #expect(mount.scope == .user, "\(mount.id)")
-        #expect(mount.mountPoint.hasPrefix("/Users/someone/Library/Developer/")
-            || ["/Users/someone/.rustup", "/Users/someone/Library/Caches/JetBrains"].contains(mount.mountPoint), "\(mount.id)")
-        #expect(mount.imagePath.hasPrefix(["rustup", "jetbrains"].contains(mount.id) ? "/Volumes/Disk/Tools/" : "/Volumes/Disk/Xcode/") && mount.imagePath.hasSuffix(mount.readOnlyRuntime ? ".dmg" : ".sparsebundle"), "\(mount.id)")
+        let isTool = mountedTools.contains(mount.id)
+        #expect(mount.mountPoint.hasPrefix(isTool ? "/Users/someone/" : "/Users/someone/Library/Developer/"), "\(mount.id)")
+        #expect(mount.imagePath.hasPrefix(isTool ? "/Volumes/Disk/Tools/" : "/Volumes/Disk/Xcode/") && mount.imagePath.hasSuffix(mount.readOnlyRuntime ? ".dmg" : ".sparsebundle"), "\(mount.id)")
         // No mount inside another mount: the outer one would hide or trap the inner one.
         for other in mounts where other.id != mount.id {
             #expect(!PathMatching.isDescendant(mount.mountPoint, of: other.mountPoint), "\(mount.id) in \(other.id)")
@@ -35,7 +37,7 @@ private let defaults = ["devices", "derived-data", "archives", "device-support",
     for forbidden in ["/Library/Developer/CommandLineTools", "/Library/Developer/CoreSimulator", "/Applications"] {
         #expect(!mounts.contains { $0.mountPoint.hasPrefix(forbidden) })
     }
-    #expect(Components.all.filter { $0.tier == .yolo && !$0.mounts(config: config).isEmpty }.map(\.id) == ["xcode-apps", "runtimes", "runtime-image", "rustup", "jetbrains"])
+    #expect(Components.all.filter { $0.tier == .yolo && !$0.mounts(config: config).isEmpty }.map(\.id) == ["xcode-apps", "runtimes", "runtime-image"] + mountedTools)
 }
 
 // MARK: - choosing
@@ -1503,7 +1505,7 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
     _ = try world.install()
     #expect(world.attached == ["devices"])
     _ = try world.install(ComponentRequest(profile: .yolo))
-    #expect(world.attached == ["xcode-apps","runtimes"] + defaults + ["rustup", "jetbrains"])
+    #expect(world.attached == ["xcode-apps","runtimes"] + defaults + mountedTools)
     let before = world.runner.commands.filter { $0.contains("image attach") }.count
     _ = try world.install(ComponentRequest(profile: .yolo))
     #expect(world.runner.commands.filter { $0.contains("image attach") }.count == before)
@@ -1663,20 +1665,21 @@ private func phase61Wait(_ condition: () -> Bool) -> Bool {
 @Test func phaseEightLauncherRollbackAndProtectedUserEdits() throws {
     let w = try ComponentWorld()
     _ = try w.install(ComponentRequest(only: ["go"]))
-    let path = w.config.home + "/.local/bin/brew"
+    // macOS has a pip3, so this does not depend on what is installed here.
+    let path = w.config.home + "/.local/bin/pip3"
     let failure = EngineRunner { exe,_ in
         if exe == "/usr/bin/plutil" { return ProcessResult(exitCode: 1, stdout: "", stderr: "invalid agent") }
         return nil
     }
     #expect(throws: CommandError.self) {
         try MountActions(runner: failure, state: w.state).install(config: w.config, toolPath: "/tmp/macos-offload",
-            scope: .user, load: false, dryRun: false, components: ComponentRequest(only:["homebrew"]))
+            scope: .user, load: false, dryRun: false, components: ComponentRequest(only:["pip"]))
     }
     #expect(!FileManager.default.fileExists(atPath: path))
     #expect(w.saved()?.components == ["go"])
-    _ = try w.install(ComponentRequest(only: ["homebrew"]))
+    _ = try w.install(ComponentRequest(only: ["pip"]))
     try "my own script".write(toFile: path, atomically: true, encoding: .utf8)
-    _ = try w.actions.uninstall(components: ComponentRequest(only: ["homebrew"]), config: w.config, dryRun: false)
+    _ = try w.actions.uninstall(components: ComponentRequest(only: ["pip"]), config: w.config, dryRun: false)
     #expect(try String(contentsOfFile: path, encoding: .utf8) == "my own script")
 }
 

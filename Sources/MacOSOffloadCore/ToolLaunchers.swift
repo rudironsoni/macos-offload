@@ -13,9 +13,9 @@ struct ToolLaunchers {
         Self.commands.filter { ids.contains($0.0) }
     }
     static let commands = [("homebrew","brew"),("cargo","cargo"),("uv","uv"),("uv","uvx"),("go","go"),("pip","pip"),("pip","pip3"),
-                           ("swiftpm","swift"),("bun","bun"),("bun","bunx"),("gradle","gradle"),("npm","npm"),("npm","npx")]
-    /// Only made for a program that exists, because scripts look for these names to learn
-    /// whether it does. `tools run` and `tools env` work without them, so none is essential.
+                           ("swiftpm","swift"),("bun","bun"),("bun","bunx"),("gradle","gradle"),("npm","npm"),("npm","npx"),
+                           ("rustup","rustup"),("pnpm","pnpm"),("colima","colima")]
+    /// `tools run` and `tools env` work without these, or their folder is a mount.
     private static func isExtra(_ id: String) -> Bool { !["homebrew", "npm"].contains(id) }
     var search = (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":")
 
@@ -57,12 +57,17 @@ struct ToolLaunchers {
             guard optional.contains(id) || Self.isExtra(id) else { throw error }
             skipped.insert(name)
             let reason = (error as? CommandError)?.message ?? error.localizedDescription
+            guard ToolMount(id) == nil else {
+                plan.append("Warning: could not set up the \(name) launcher, which explains a missing SSD. \(name) uses the SSD without it. \(reason).")
+                return
+            }
             plan.append("Warning: could not set up the \(name) launcher, so \(name) may use its normal cache on this Mac. \(reason). Resolve this and run mounts repair to use the SSD\(ToolStorage.shellIDs.contains(id) ? ", or use tools env in your shell" : "").")
         }
         var pending: [(String, String, String?)] = []
         var absent: [String] = []
         for (id, name) in commands {
-            if Self.isExtra(id), !hasProgram(name), access(directory + "/" + name, F_OK) != 0 {
+            // Scripts look for these names to learn whether the program exists.
+            if !hasProgram(name), access(directory + "/" + name, F_OK) != 0 {
                 absent.append(name)
                 skipped.insert(name)
                 continue
@@ -119,6 +124,70 @@ struct ToolLaunchers {
     }
 }
 
+/// A tool whose folder is a mount. Its launcher only explains why the tool cannot work.
+struct ToolMount {
+    let id: String
+    let content: String
+    /// Settings of the tool that move the folder, with the part below them.
+    let settings: [(String, String)]
+
+    init?(_ id: String) {
+        switch id {
+        case "rustup": (content, settings) = ("the Rust toolchains are", [("RUSTUP_HOME", "")])
+        case "pnpm": (content, settings) = ("the pnpm store is", [("npm_config_store_dir", ""), ("PNPM_HOME", "/store"), ("XDG_DATA_HOME", "/pnpm/store")])
+        case "colima": (content, settings) = ("the Colima virtual machines are", [("COLIMA_HOME", "")])
+        default: return nil
+        }
+        self.id = id
+    }
+
+    /// Commands of pnpm that open the store. The others work without it.
+    private static let storeCommands: Set<String> = [
+        "install", "i", "add", "update", "up", "upgrade", "remove", "rm", "uninstall", "un", "ci", "dlx", "create", "fetch",
+        "import", "rebuild", "rb", "prune", "dedupe", "deploy", "store", "link", "ln", "patch", "patch-commit", "patch-remove"
+    ]
+
+    private func needsFolder(_ arguments: [String]) -> Bool {
+        if let first = arguments.first, ["--version", "-V", "--help", "-h", "help"].contains(first) { return false }
+        guard id == "pnpm" else { return true }
+        var isValue = false
+        let command = arguments.first { word in
+            if isValue { isValue = false; return false }
+            isValue = ["-C", "--dir", "-F", "--filter"].contains(word)
+            return !word.hasPrefix("-")
+        }
+        return command.map(Self.storeCommands.contains) == true
+    }
+
+    func require(_ arguments: [String], config: StorageConfig, saved: MountConfiguration, environment: [String: String]) throws {
+        guard saved.components?.contains(id) == true, let mount = Components.mounts(ids: [id], config: config).first else { return }
+        for (key, ending) in settings {
+            guard let value = environment[key], !value.isEmpty else { continue }
+            if PathMatching.same(value + ending, mount.mountPoint) { break }
+            return
+        }
+        guard needsFolder(arguments), !Self.isMounted(mount.mountPoint, home: config.home) else { return }
+        throw CommandError("macos-offload: \(content) on the SSD, which is not ready. Connect it and try again. "
+            + "If it is connected, run macos-offload mounts status", exitCode: 69)
+    }
+
+    /// After an unplug the mount can stay for a moment, but nothing in it can be read.
+    private static func isMounted(_ path: String, home: String) -> Bool {
+        guard let folder = try? StorageTransfer.info(path), let base = try? StorageTransfer.info(home), folder.st_dev != base.st_dev,
+              let stream = opendir(path) else { return false }
+        defer { closedir(stream) }
+        return readdir(stream) != nil
+    }
+
+    /// Whether this cargo is the one of rustup, which starts the cargo of a toolchain. It is a
+    /// link to rustup or lies next to it. Homebrew also has a cargo of its own.
+    static func isFromRustup(_ program: String) -> Bool {
+        let real = realpath(program, nil).map { pointer -> String in defer { free(pointer) }; return String(cString: pointer) } ?? program
+        let folder = (real as NSString).deletingLastPathComponent
+        return (real as NSString).lastPathComponent.hasPrefix("rustup") || access(folder + "/rustup", X_OK) == 0
+    }
+}
+
 /// This tool, started under the name of another one.
 public struct LauncherCall {
     let id: String
@@ -160,7 +229,13 @@ public struct LauncherCall {
         if case .success(nil) = saved {
             try WrapperRunner().exec(program, arguments: arguments, environment: [Self.variable: guardValue])
         }
-        let config = (try? saved.get()).flatMap { $0 }.map { place.replacingRoot($0.rootPath) } ?? place
+        let known = (try? saved.get()).flatMap { $0 }
+        let config = known.map { place.replacingRoot($0.rootPath) } ?? place
+        let folder = name == "cargo" && ToolMount.isFromRustup(program) ? ToolMount("rustup") : ToolMount(id)
+        if let known { try folder?.require(name == "cargo" ? [] : arguments, config: config, saved: known, environment: environment) }
+        if ToolMount(id) != nil {
+            try WrapperRunner().exec(program, arguments: arguments, environment: [Self.variable: guardValue])
+        }
         try MountActions().runTools([id], command: [program] + arguments, config: config, shim: true)
     }
 

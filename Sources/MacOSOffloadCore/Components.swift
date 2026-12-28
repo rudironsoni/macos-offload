@@ -9,6 +9,23 @@ public enum ComponentTier: String, Codable, Sendable, CaseIterable {
     case yolo
 }
 
+/// Whether the files of a component exist anywhere else.
+public enum ComponentData: String, Codable, Sendable {
+    /// The tools make it again on this Mac.
+    case rebuildable
+    case downloadable
+    /// Cannot be made again.
+    case yours
+
+    public var note: String {
+        switch self {
+        case .rebuildable: "can be built again"
+        case .downloadable: "can be downloaded again"
+        case .yours: "yours, cannot be made again. Keep a backup on another disk"
+        }
+    }
+}
+
 /// One thing that can be moved to the external disk.
 public struct Component: Sendable {
     public let id: String
@@ -17,6 +34,9 @@ public struct Component: Sendable {
     /// What the user sees while the disk is unplugged.
     public let whenUnplugged: String
     public let minimumMacOS: Int
+    public let data: ComponentData
+    /// Major versions on which a test used the real tool or a real disk image. Often empty.
+    public let testedMacOS: [Int]
     private let makeMounts: @Sendable (StorageConfig) -> [ManagedMount]
 
     public init(
@@ -25,6 +45,8 @@ public struct Component: Sendable {
         tier: ComponentTier,
         whenUnplugged: String,
         minimumMacOS: Int = 13,
+        data: ComponentData = .yours,
+        testedMacOS: [Int] = [],
         mounts: @escaping @Sendable (StorageConfig) -> [ManagedMount]
     ) {
         self.id = id
@@ -32,6 +54,8 @@ public struct Component: Sendable {
         self.tier = tier
         self.whenUnplugged = whenUnplugged
         self.minimumMacOS = minimumMacOS
+        self.data = data
+        self.testedMacOS = testedMacOS
         self.makeMounts = mounts
     }
 
@@ -99,19 +123,19 @@ public enum Components {
 
     public static let all: [Component] = [
         Component(id: "xcode-apps", title: "Xcode applications", tier: .yolo,
-                  whenUnplugged: "running tools can crash or hang, use the internal Command Line Tools") { config in
+                  whenUnplugged: "running tools can crash or hang, use the internal Command Line Tools", data: .downloadable) { config in
             [ManagedMount(id: "xcode-apps", scope: .user, imagePath: config.mountXcodeAppsImage,
                 mountPoint: config.appMount, volumeName: "OffloadXcodes", defaultSize: "300g",
                 requiredOwner: "user", requiredMode: "0755")]
         },
         Component(id: "runtimes", title: "Writable simulator runtimes", tier: .yolo,
-                  whenUnplugged: "simulators using external runtimes become unavailable until reconnected") { config in
+                  whenUnplugged: "simulators using external runtimes become unavailable until reconnected", data: .downloadable) { config in
             [ManagedMount(id: "runtimes", scope: .user, imagePath: config.coreSimulatorRoot + "/Runtimes.sparsebundle",
                 mountPoint: config.userProfiles + "/Runtimes", volumeName: "OffloadRuntimes", defaultSize: "200g",
                 requiredOwner: "user", requiredMode: "0755")]
         },
         Component(id: "runtime-image", title: "Read-only Apple runtime image (explicit --only)", tier: .yolo,
-                  whenUnplugged: "simctl cannot use the external runtime until the image is reattached") { config in
+                  whenUnplugged: "simctl cannot use the external runtime until the image is reattached", data: .downloadable) { config in
             [ManagedMount(id: "runtime-image", scope: .user, imagePath: config.runtimeInstallers + "/Runtime.dmg",
                 mountPoint: config.runtimeImageMount, volumeName: "OffloadRuntimeImage", defaultSize: "0",
                 requiredOwner: "user", requiredMode: "0755")]
@@ -120,7 +144,8 @@ public enum Components {
             id: "devices",
             title: "Simulator devices",
             tier: .standard,
-            whenUnplugged: "simctl and simulator builds are refused by the shims; a booted simulator stops working until the disk is back"
+            whenUnplugged: "simctl and simulator builds are refused by the shims; a booted simulator stops working until the disk is back",
+            data: .yours, testedMacOS: [15, 27]
         ) { config in
             [ManagedMount(
                 id: "devices", scope: .user, imagePath: config.deviceStoreImage, mountPoint: config.deviceMount,
@@ -131,7 +156,8 @@ public enum Components {
             id: "derived-data",
             title: "Xcode DerivedData",
             tier: .standard,
-            whenUnplugged: "builds are refused by the shims, or fail in Xcode with a permission error; everything in it can be rebuilt"
+            whenUnplugged: "builds are refused by the shims, or fail in Xcode with a permission error; everything in it can be rebuilt",
+            data: .rebuildable, testedMacOS: [15, 27]
         ) { config in
             [ManagedMount(
                 id: "derived-data", scope: .user, imagePath: config.mountDerivedDataImage, mountPoint: config.mountDerivedDataMount,
@@ -142,7 +168,8 @@ public enum Components {
             id: "archives",
             title: "Xcode Archives",
             tier: .standard,
-            whenUnplugged: "archiving fails with a permission error, and the Organizer shows no archives"
+            whenUnplugged: "archiving fails with a permission error, and the Organizer shows no archives",
+            data: .yours, testedMacOS: [15, 27]
         ) { config in
             [ManagedMount(
                 id: "archives", scope: .user, imagePath: config.mountArchivesImage, mountPoint: config.mountArchivesMount,
@@ -153,7 +180,8 @@ public enum Components {
             id: "device-support",
             title: "iOS device support files",
             tier: .standard,
-            whenUnplugged: "Xcode cannot prepare a connected iPhone or iPad for development until the disk is back"
+            whenUnplugged: "Xcode cannot prepare a connected iPhone or iPad for development until the disk is back",
+            data: .rebuildable, testedMacOS: [15, 27]
         ) { config in
             [ManagedMount(
                 id: "device-support", scope: .user,
@@ -166,7 +194,8 @@ public enum Components {
             id: "previews",
             title: "SwiftUI preview data",
             tier: .standard,
-            whenUnplugged: "SwiftUI previews fail to start until the disk is back"
+            whenUnplugged: "SwiftUI previews fail to start until the disk is back",
+            data: .rebuildable, testedMacOS: [15, 27]
         ) { config in
             [ManagedMount(
                 id: "previews", scope: .user,
@@ -179,7 +208,8 @@ public enum Components {
             id: "test-devices",
             title: "Simulator devices made by test runs",
             tier: .standard,
-            whenUnplugged: "tests that clone simulators fail until the disk is back"
+            whenUnplugged: "tests that clone simulators fail until the disk is back",
+            data: .rebuildable, testedMacOS: [15, 27]
         ) { config in
             [ManagedMount(
                 id: "test-devices", scope: .user,
@@ -188,22 +218,77 @@ public enum Components {
                 volumeName: "XcodeTestDevices", defaultSize: "200g", requiredOwner: "user", requiredMode: "0755"
             )]
         },
-        Component(id: "rustup", title: "Rust toolchains", tier: .yolo,
-                  whenUnplugged: "rustc and cargo from rustup stop until the SSD returns") { config in
-            [ManagedMount(id: "rustup", scope: .user, imagePath: config.root + "/Tools/Rustup.sparsebundle",
-                mountPoint: config.home + "/.rustup", volumeName: "OffloadRustup", defaultSize: "100g",
-                requiredOwner: "user", requiredMode: "0755")]
-        },
+        toolFolder("rustup", "Rust toolchains", ".rustup", image: "Rustup", size: "100g",
+                   data: .downloadable, "rustc and cargo from rustup stop until the SSD returns"),
         // An IDE that starts from the Dock has no launcher, so its folder has to be there itself.
-        Component(id: "jetbrains", title: "JetBrains IDE caches and indexes", tier: .yolo,
-                  whenUnplugged: "a running JetBrains IDE can crash, and none starts until the SSD returns") { config in
-            [ManagedMount(id: "jetbrains", scope: .user, imagePath: config.root + "/Tools/JetBrains.sparsebundle",
-                mountPoint: config.home + "/Library/Caches/JetBrains", volumeName: "OffloadJetBrains", defaultSize: "200g",
-                requiredOwner: "user", requiredMode: "0755")]
-        },
+        // The same is true for scripts, notebooks and activated shells of the tools below.
+        toolFolder("jetbrains", "JetBrains IDE caches, indexes and Local History", "Library/Caches/JetBrains", image: "JetBrains", size: "200g",
+                   data: .yours, "a running JetBrains IDE can crash, and none starts until the SSD returns"),
+        toolFolder("uv-python", "Pythons that uv installed", ".local/share/uv/python", image: "UVPython", size: "100g",
+                   data: .downloadable, "projects that use these Pythons stop, and uv installs none until the SSD returns"),
+        toolFolder("mise", "Tools that mise installed", ".local/share/mise", image: "Mise", size: "200g",
+                   data: .downloadable, "tools from mise are missing, so a shell can find another version or none"),
+        toolFolder("nvm", "nvm and its Node versions", ".nvm", image: "NVM", size: "100g",
+                   data: .downloadable, "nvm and its Node versions are missing until the SSD returns"),
+        toolFolder("android-sdk", "Android SDK", "Library/Android/sdk", image: "AndroidSDK", size: "300g",
+                   data: .downloadable, "Android Studio and Android builds stop until the SSD returns"),
+        toolFolder("android-avd", "Android virtual devices", ".android/avd", image: "AndroidAVD", size: "300g",
+                   data: .yours, "the list of emulators is empty and a running emulator can crash until the SSD returns"),
+        toolFolder("playwright", "Playwright browsers", "Library/Caches/ms-playwright", image: "Playwright", size: "100g",
+                   data: .downloadable, "browser tests stop until the SSD returns"),
+        toolFolder("huggingface", "Hugging Face models and datasets", ".cache/huggingface/hub", image: "HuggingFace", size: "900g",
+                   data: .downloadable, "models neither load nor download until the SSD returns, your sign-in stays on this Mac"),
+        toolFolder("ollama", "Ollama models", ".ollama/models", image: "Ollama", size: "900g",
+                   data: .downloadable, "Ollama has no models and downloads none until the SSD returns, your keys stay on this Mac"),
+        toolFolder("pnpm", "pnpm store", "Library/pnpm/store", image: "PNPM", size: "200g",
+                   data: .downloadable, "pnpm stops until the SSD returns. Projects on this Mac get full copies, not links, so it can use more space here"),
+        toolFolder("colima", "Colima virtual machines", ".colima", image: "Colima", size: "300g",
+                   data: .yours, "Colima and its containers stop until the SSD returns, so stop it before you unplug"),
         Component(id: "runtime-installers", title: "Runtime installer downloads", tier: .standard,
-                   whenUnplugged: "downloads wait for the SSD, installed runtimes stay available") { _ in [] }
+                   whenUnplugged: "downloads wait for the SSD, installed runtimes stay available", data: .downloadable) { _ in [] }
     ] + ToolStorage.all.map(\.component)
+
+    /// The optional components that setup can offer: tools whose folder it can move by itself.
+    /// Not pnpm, which can use more space on this Mac than before.
+    public static let optionalForSetup = ["rustup", "jetbrains", "npm", "uv-python", "mise", "nvm", "android-sdk", "android-avd",
+                                          "playwright", "huggingface", "ollama", "colima"]
+
+    /// A folder of another tool, mounted at the place where that tool looks for it.
+    private static func toolFolder(_ id: String, _ title: String, _ folder: String, image: String, size: String,
+                                   data: ComponentData, _ whenUnplugged: String) -> Component {
+        Component(id: id, title: title, tier: .yolo, whenUnplugged: whenUnplugged, data: data, testedMacOS: [27]) { config in
+            [ManagedMount(id: id, scope: .user, imagePath: config.root + "/Tools/" + image + ".sparsebundle",
+                mountPoint: config.home + "/" + folder, volumeName: "Offload" + image, defaultSize: size,
+                requiredOwner: "user", requiredMode: "0755")]
+        }
+    }
+
+    /// A folder that the user linked elsewhere stays theirs. Refuse it by name, and leave it out
+    /// when it only came with `--profile yolo`.
+    static func leaveOutLinks(_ plan: (target: [String], notes: [String]), named: Set<String>, installed: [String],
+                              config: StorageConfig) throws -> (target: [String], notes: [String]) {
+        var (target, notes) = plan
+        for id in plan.target where component(id)?.tier == .yolo && !installed.contains(id) {
+            guard let mount = mounts(ids: [id], config: config).first, let link = link(at: mount.mountPoint, below: config.home) else { continue }
+            let what = "\(link.path) is your own link to \(link.target)"
+            guard !named.contains(id) else {
+                throw CommandError("cannot move \(id): \(what). Leave \(id) out, or replace the link with a folder first", exitCode: 78)
+            }
+            target.removeAll { $0 == id }
+            notes.append("Skip \(id): \(what). It stays as it is.")
+        }
+        guard !target.isEmpty else { throw CommandError("no component is left to install", exitCode: 64) }
+        return (target, notes)
+    }
+
+    private static func link(at path: String, below home: String) -> (path: String, target: String)? {
+        var current = path
+        while PathMatching.isDescendant(current, of: home) {
+            if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: current) { return (current, target) }
+            current = (current as NSString).deletingLastPathComponent
+        }
+        return nil
+    }
 
     static func validateVariants(_ ids: [String]) throws {
         if ids.contains("runtime-image") && ids.contains("runtimes") {
@@ -293,4 +378,6 @@ public struct ComponentStatus: Codable, Equatable, Sendable {
     public let mountPoints: [String]
     public var minimumMacOS: Int = 13
     public var supported: Bool = true
+    public var data: ComponentData = .yours
+    public var testedMacOS: [Int] = []
 }
