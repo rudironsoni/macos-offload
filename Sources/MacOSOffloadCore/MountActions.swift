@@ -161,7 +161,8 @@ public struct MountActions {
             }
         }
         // Plan and publish under the same lock as agent reconciliation and removal.
-        return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
+        let retiring = { try retiringLegacyAgents(config, dryRun: dryRun, work) }
+        return try dryRun ? retiring() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: retiring)
     }
 
     public func repair(
@@ -701,9 +702,12 @@ public struct MountActions {
             if !dryRun, scope != .system { try XcodesSettings(config: config, runner: runner).requireRemovable() }
             var journal = try scope == .system ? nil : beginRemoval(config: config, ids: nil, unload: unload, dryRun: dryRun)
             do {
-                var actions = try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun) { id in
-                    try journal?.record(id, config: config)
+                let uninstallAll = {
+                    try uninstallLocked(config: config, scope: scope, unload: unload, dryRun: dryRun) { id in
+                        try journal?.record(id, config: config)
+                    }
                 }
+                var actions = try scope == .system ? uninstallAll() : retiringLegacyAgents(config, dryRun: dryRun, uninstallAll)
                 try journal?.finish(config)
                 if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() + ShellSettings.remove(config: config, runner: runner) }
                 return actions
@@ -856,7 +860,7 @@ public struct MountActions {
         if scope == .user || scope == .all {
             // Nothing is installed any more. Without this a later install would be treated
             // as a change of the old one, and status would keep reporting an old state.
-            for path in [config.mountStatePath, config.mountConfigurationPath, AgentRecord.path(config), DoctorRecord.path(config)] where fileManager.fileExists(atPath: path) {
+            for path in [config.mountStatePath, config.mountConfigurationPath, AgentRecord.path(config), DoctorRecord.path(config)] + LegacyInstall.records(config) where fileManager.fileExists(atPath: path) {
                 actions.append("rm -f \(path.shellQuoted)")
                 if !dryRun {
                     try unlinkRecord(path)

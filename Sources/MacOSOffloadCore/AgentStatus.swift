@@ -148,7 +148,7 @@ extension MountActions {
     /// Everything on this Mac that can be wrong with or without the SSD.
     func localChecks(config: StorageConfig) -> [DoctorCheck] {
         var checks = [pathExists(config.mountUserLaunchAgentPath, label: "Mount user LaunchAgent exists")]
-        checks += agentChecks(config)
+        checks += agentChecks(config) + LegacyInstall(config: config).checks()
         guard let saved = try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) else { return checks }
         let given = config.replacingRoot(saved.rootPath)
         if let mounts = try? ManagedMounts.installed(config: given, fileManager: fileManager),
