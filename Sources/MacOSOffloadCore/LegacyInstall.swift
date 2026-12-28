@@ -13,15 +13,48 @@ struct LegacyInstall {
     /// In front of the system folders. Only tests set it.
     var system = ""
 
+    /// How to ask this Mac what still runs. Only tests set it.
+    struct Mac: Sendable {
+        var runner: any CommandRunning = SystemCommandRunner()
+        var state: any MountStateReading = SystemMountState()
+    }
+    @TaskLocal static var mac = Mac()
+
     private static let prefixes = ["io.github.rudironsoni.xcode-offload.", "io.github.rudironsoni.xcode-storage."]
+    private static let labels = prefixes.flatMap { [$0 + "mounts-user", $0 + "device-store"] }
+
+    private func path(_ label: String) -> String { "\(config.home)/Library/LaunchAgents/\(label).plist" }
 
     /// The agents of this home whose file this tool wrote. Any other file with such a name is
     /// somebody else's.
     var agents: [Agent] {
-        Self.prefixes.flatMap { [$0 + "mounts-user", $0 + "device-store"] }.compactMap { label in
-            let path = "\(config.home)/Library/LaunchAgents/\(label).plist"
-            return isOurs(path, label: label) ? Agent(label: label, path: path) : nil
+        Self.labels.compactMap { label in isOurs(path(label), label: label) ? Agent(label: label, path: path(label)) : nil }
+    }
+
+    /// Jobs that launchd still runs from a file of this home that is gone. The labels are the
+    /// same for every home, so only the path tells whose job it is.
+    func jobsWithoutFile(_ runner: any CommandRunning) throws -> [Agent] {
+        try Self.labels.compactMap { label in
+            let own = path(label)
+            guard try StorageTransfer.info(own) == nil else { return nil }
+            let result = try runner.run("/bin/launchctl", arguments: ["print", "gui/\(getuid())/\(label)"], environment: [:])
+            // 113: no such job. 112: nobody is logged in, so nothing is loaded.
+            guard result.succeeded || [112, 113].contains(result.exitCode) else {
+                throw CommandError("cannot determine whether \(label) is loaded: \(result.stderr)", exitCode: 69)
+            }
+            let lines = result.stdout.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            let isOwn = lines.contains { line in line.hasPrefix("path = ") && PathMatching.same(String(line.dropFirst(7)), own) }
+            return isOwn ? Agent(label: label, path: own) : nil
         }
+    }
+
+    /// 0.3.2 and 0.3.3 left their saved disk behind when they were uninstalled. It counts only
+    /// while a part of that install is there. What cannot be asked counts as there.
+    func isLive(_ saved: MountConfiguration) -> Bool {
+        if !agents.isEmpty { return true }
+        guard let attached = try? Self.mac.state.attachments(), let jobs = try? jobsWithoutFile(Self.mac.runner) else { return true }
+        let mounts = Components.mounts(ids: Components.classicIDs, config: config.replacingRoot(saved.rootPath))
+        return !jobs.isEmpty || mounts.contains { attached.contains(imagePath: $0.imagePath, mountedAt: $0.mountPoint) }
     }
 
     private func isOurs(_ path: String, label: String) -> Bool {
@@ -99,10 +132,27 @@ extension MountActions {
         }
     }
 
+    /// Runs `work` with the old agents stopped, and starts them again. They have a lock of their
+    /// own, and mount every image that they find detached.
+    func pausingLegacyAgents(_ config: StorageConfig, _ work: () throws -> [String]) throws -> [String] {
+        let stopped = try stopLegacyAgents(LegacyInstall(config: config).agents)
+        defer { startLegacyAgents(stopped) }
+        return try work()
+    }
+
+    /// An old agent mounts the components of its own list again, whatever this version saves.
+    func requireNoLegacyAgents(_ config: StorageConfig) throws {
+        guard let agent = LegacyInstall(config: config).agents.first else { return }
+        throw CommandError("the old agent \(agent.label) would mount it again. Run macos-offload mounts repair --load first, "
+            + "which replaces that agent. Nothing was changed.", exitCode: 78)
+    }
+
     /// Runs `work` with the old agents stopped. They go for good when it succeeds, and start
     /// again when it fails.
     func retiringLegacyAgents(_ config: StorageConfig, dryRun: Bool, _ work: () throws -> [String]) throws -> [String] {
-        let agents = LegacyInstall(config: config).agents
+        let old = LegacyInstall(config: config)
+        // Without an answer from launchd there is no job to stop.
+        let agents = old.agents + ((try? old.jobsWithoutFile(runner)) ?? [])
         let plan = agents.map { "Stop and remove the old agent \($0.label)" }
         if dryRun || agents.isEmpty { return try plan + work() }
         let stopped = try stopLegacyAgents(agents)

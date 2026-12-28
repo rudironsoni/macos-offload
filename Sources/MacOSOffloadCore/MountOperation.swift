@@ -48,6 +48,12 @@ struct MountOperation: Codable {
 
     static func requireClear(_ config: StorageConfig) throws {
         guard try StorageTransfer.info(path(config)) == nil else {
+            // Only who has the lock can tell that the operation does not run any more.
+            guard MountLifecycleFiles.hasLock else {
+                return try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 1, shared: true) {
+                    try requireClear(config)
+                }
+            }
             throw CommandError("an operation was interrupted, and its folders stay locked (unfinished operation at \(path(config))). "
                 + "Run macos-offload mounts recover --root \(config.root.shellQuoted) --home \(config.home.shellQuoted). Add --dry-run to see the plan first", exitCode: 75)
         }

@@ -97,6 +97,8 @@ public struct Setup {
         let bytes: Int64
         /// False for a cache that starts empty on the disk. Its old files are only deleted.
         let moves: Bool
+        /// The disk has files of an earlier install, which are used again.
+        var held = false
     }
 
     static func usage(_ ids: [String], config: StorageConfig) -> [Usage] {
@@ -195,8 +197,11 @@ public struct Setup {
 
     func chooseOptional(_ extra: [Usage]) throws -> [String] {
         if extra.count == 1, let item = extra.first {
-            return yes(item.moves ? "Also move \(item.title) (\(DiskUsage.text(item.bytes)))?"
-                : "Also use the SSD for the \(item.title)? It starts empty there. You can then delete the old \(DiskUsage.text(item.bytes)).", otherwise: false) ? [item.id] : []
+            let size = DiskUsage.text(item.bytes)
+            let start = item.held ? "uses the files that are already there" : "starts empty there"
+            let question = item.moves ? "Also move \(item.title) (\(size))?"
+                : "Also use the SSD for the \(item.title)? It \(start). You can then delete the old \(size)."
+            return yes(question, otherwise: false) ? [item.id] : []
         }
         guard !extra.isEmpty else { return [] }
         return try choose("Which of the optional ones go to the SSD? Numbers, all, or empty for none: ") { words in
@@ -270,7 +275,9 @@ public struct Setup {
         func offered(_ id: String) -> Bool { !options.except.contains(id) && !pinned.contains(id) && !links.contains { $0.id == id } }
         var base = first ? standard.filter(offered) : installed
         var missing = first ? [] : standard.filter { !installed.contains($0) && offered($0) }
-        let extra = Self.usage(Components.optionalForSetup.filter { !installed.contains($0) && offered($0) }, config: config).filter { $0.bytes >= 50_000_000 }
+        var extra = Self.usage(Components.optionalForSetup.filter { !installed.contains($0) && offered($0) }, config: config).filter { $0.bytes >= 50_000_000 }
+        let current = actions.effectiveConfig(config)
+        for index in extra.indices { extra[index].held = actions.filesOnSSD(extra[index].id, current, saved) != nil }
 
         say("SSD: \(root) (\(DiskUsage.text((try? SpaceReserve.volumeFreeBytes(at: root)) ?? 0)) free)")
         if let shimWarning { say(shimWarning) }
@@ -278,6 +285,15 @@ public struct Setup {
         Self.usage(base, config: config).forEach { say(Self.row("\($0.title) (\($0.id))", $0.bytes)) }
         let caches = OldCaches(config: config, actions: actions)
         let old = caches.find(base)
+        let stores = Components.all.filter { base.contains($0.id) && $0.mounts(config: config).isEmpty }
+        if first, !stores.isEmpty {
+            say("The downloads and caches of these go to the SSD too. The size is what is in the old cache on this Mac:")
+            for store in stores {
+                let bytes = old.filter { $0.id == store.id }.reduce(Int64(0)) { $0 + $1.bytes }
+                let title = "\(store.title) (\(store.id))"
+                say(bytes == 0 ? "  " + title : Self.row(title, bytes))
+            }
+        }
         if !old.isEmpty {
             say("New downloads and caches go to the SSD. These old ones can be deleted:")
             old.forEach { say(Self.row($0.path.replacingOccurrences(of: config.home, with: "~"), $0.bytes)) }
@@ -286,14 +302,13 @@ public struct Setup {
             say("Not on the SSD yet: \(missing.joined(separator: ", "))")
             Self.usage(missing, config: config).filter { $0.bytes > 0 }.forEach { say(Self.row($0.title, $0.bytes)) }
         }
-        if !pinned.isEmpty {
-            say("Kept on this Mac, as you chose: \(pinned.joined(separator: ", ")). To move one: macos-offload setup --add NAME")
-        }
+        actions.pinnedNotes(pinned, config: config, saved: saved).forEach(say)
         links.forEach { say("\($0.title): your own link, left as it is") }
         if !extra.isEmpty {
             say("Optional. These tools stop working while the SSD is unplugged:")
             for (index, item) in extra.enumerated() {
-                let title = "\(item.title) (\(item.id))" + (item.moves ? "" : ", starts empty on the SSD")
+                let start = item.held ? ", uses the files that are already on the SSD" : ", starts empty on the SSD"
+                let title = "\(item.title) (\(item.id))" + (item.moves ? "" : start)
                 say(Self.row(extra.count == 1 ? title : "\(index + 1). \(title)", item.bytes))
             }
         }

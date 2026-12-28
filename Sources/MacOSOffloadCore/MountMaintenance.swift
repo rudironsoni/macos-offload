@@ -26,7 +26,7 @@ extension MountActions {
             }
         }
         if dryRun { return try work() }
-        return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
+        return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager) { try pausingLegacyAgents(given, work) }
     }
 
     private func compactDetached(_ mount: ManagedMount, _ original: stat, before: Int64, config: StorageConfig) throws -> String {

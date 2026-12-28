@@ -17,16 +17,21 @@ final class AgentLifecycle {
     private var wasReady: Bool
     private var lost: String?
     private var refusal: String?
+    /// This agent had the lock and found the journal of an operation that ended halfway.
+    private var interrupted = false
     /// After a start or a wake the disk can still be on its way.
     private let grace: TimeInterval
     private var quietUntil: Date
+    private let lockTimeout: TimeInterval
     private(set) var sleeping = false
 
-    init(config: StorageConfig, actions: MountActions, flusher: MountFlusher, grace: TimeInterval = 60) {
+    init(config: StorageConfig, actions: MountActions, flusher: MountFlusher, grace: TimeInterval = 60,
+         lockTimeout: TimeInterval = 180) {
         self.config = config
         self.actions = actions
         self.flusher = flusher
         self.grace = grace
+        self.lockTimeout = lockTimeout
         quietUntil = Date() + grace
         let state = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.state
         wasReady = state == .ready || state == .sleeping
@@ -42,6 +47,7 @@ final class AgentLifecycle {
 
     func reconcile() throws {
         guard !sleeping else { return }
+        interrupted = false
         do {
             try reconcileMounts()
             refusal = nil
@@ -53,8 +59,11 @@ final class AgentLifecycle {
     }
 
     private func reconcileMounts() throws {
-        try MountLifecycleFiles.withLock(config: config, fileManager: .default) {
-            try MountOperation.requireClear(config)
+        try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: lockTimeout) {
+            do { try MountOperation.requireClear(config) } catch {
+                interrupted = true
+                throw error
+            }
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) else {
                 return
             }
@@ -160,7 +169,7 @@ final class AgentLifecycle {
         guard (try? PowerWindow.check()) != nil else { return }
         let place = "--root \(config.root.shellQuoted) --home \(config.home.shellQuoted)"
         let message: String
-        if (try? StorageTransfer.info(MountOperation.path(config))) != nil {
+        if interrupted {
             message = "An operation was interrupted, and its folders stay locked. Run macos-offload mounts recover " + place
         } else if let hint = actions.privacyHint(error, config: config) {
             message = hint

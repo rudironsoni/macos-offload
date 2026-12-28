@@ -85,8 +85,7 @@ public struct Doctor {
         } catch {
             return DoctorReport(checks: [DoctorCheck(.fail, "Saved installation", detail: actions.describe(error))])
         }
-        let toolIDs = Set(ToolStorage.all.map(\.id))
-        let onlyTools = saved?.components?.allSatisfy(toolIDs.contains) == true
+        let onlyTools = saved?.components?.allSatisfy { Self.isTool($0, config: given) } == true
         if let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(given) { checks.append(warning) }
         let config: StorageConfig
         do {
@@ -109,7 +108,7 @@ public struct Doctor {
             checks.append(tmpWritable(config.tmp))
             checks += deviceMountChecks(config: config)
             if strict { checks += strictStorageChecks(config: config) }
-        } else if saved?.components?.contains("devices") == false {
+        } else if saved?.components?.contains("devices") == false, !onlyTools {
             checks.append(DoctorCheck(.pass, "CoreSimulator Devices is not managed by this install"))
         }
         if saved != nil || strict {
@@ -142,6 +141,12 @@ public struct Doctor {
         var current = DoctorReport(checks: checks.filter { $0.label != MountActions.macOSUpdated })
         current.space = report.space
         return current
+    }
+
+    /// Neither Xcode nor simulators use it. The images of tools are all in one folder.
+    private static func isTool(_ id: String, config: StorageConfig) -> Bool {
+        guard id != "runtime-installers", let component = Components.component(id) else { return false }
+        return component.mounts(config: config).allSatisfy { $0.imagePath.hasPrefix(config.root + "/Tools/") }
     }
 
     /// A shim whose tool is gone runs the real command with no check at all. That keeps

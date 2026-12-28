@@ -61,11 +61,15 @@ private enum RecordFile {
 
 /// Writes, reads and deletes a small file on a mounted image.
 enum WriteProbe {
+    static func failure(_ step: String, _ path: String, _ code: Int32) -> CommandError {
+        CommandError("cannot \(step) on \(path): \(String(cString: strerror(code)))", exitCode: [ENOSPC, EDQUOT].contains(code) ? full : 74)
+    }
+
+    static let full: Int32 = 73
+
     static func run(_ entry: MountEntry) throws {
         let path = entry.mountPoint
-        func failure(_ step: String) -> CommandError {
-            CommandError("cannot \(step) on \(path): \(String(cString: strerror(errno)))", exitCode: 74)
-        }
+        func failure(_ step: String) -> CommandError { Self.failure(step, path, errno) }
         let folder = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard folder >= 0 else { throw failure("open the folder") }
         defer { close(folder) }
@@ -86,7 +90,10 @@ enum WriteProbe {
         var removed = false
         defer { if !removed { unlinkat(folder, name, 0) } }
         let data = Array(name.utf8)
-        guard write(file, data, data.count) == data.count, fsync(file) == 0 else { throw failure("write") }
+        let written = write(file, data, data.count)
+        // A short write sets no error. It means that there was no more room.
+        guard written < 0 || written == data.count else { throw Self.failure("write", path, ENOSPC) }
+        guard written == data.count, fsync(file) == 0 else { throw failure("write") }
         var back = [UInt8](repeating: 0, count: data.count)
         guard pread(file, &back, back.count, 0) == back.count, back == data else { throw failure("read back") }
         guard unlinkat(folder, name, 0) == 0 else { throw failure("delete a file") }
@@ -234,15 +241,28 @@ extension MountActions {
                   attachments.contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint) else { continue }
             let label = "Mount \(mount.id) accepts writes"
             do {
-                try WriteProbe.run(entry)
+                try writeProbe(entry)
                 checks.append(DoctorCheck(.pass, label))
             } catch let error as CommandError where error.exitCode == 75 {
                 checks.append(DoctorCheck(.warn, label, detail: "not checked: " + error.message))
+            } catch let error as CommandError where error.exitCode == WriteProbe.full {
+                checks.append(DoctorCheck(.fail, label, detail: fullDetail(mount, config: config)))
             } catch {
                 checks.append(DoctorCheck(.fail, label, detail: describe(error) + ". Run macos-offload mounts repair"))
             }
         }
         return checks
+    }
+
+    /// An image can reach its own limit, or the SSD below it can be full.
+    private func fullDetail(_ mount: ManagedMount, config: StorageConfig) -> String {
+        guard reserve.check(config: config, fileManager: fileManager).status == .fail else {
+            return "The \(mount.id) image is full. Delete files that you do not need in \(mount.mountPoint)"
+        }
+        let release = fileManager.fileExists(atPath: config.spaceReservePath)
+            ? " For some room to start with, run macos-offload mounts reserve --release." : ""
+        return "The SSD is full. Delete files on it that you do not need.\(release) "
+            + "After you delete files inside an image, run macos-offload mounts compact --detach to give their space back to the SSD"
     }
 }
 
