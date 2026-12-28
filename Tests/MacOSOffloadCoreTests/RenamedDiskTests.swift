@@ -85,6 +85,19 @@ private struct RenamedWorld {
     #expect(world.attaches == 4)
 }
 
+/// Between the rename and the next reconcile the agent can write other states.
+@Test(arguments: [MountLifecycleState.waitingForVolume, .failed, .sleeping])
+func theOldPlaceStaysKnownThroughOtherStates(_ state: MountLifecycleState) throws {
+    let world = try RenamedWorld()
+    try world.rename()
+    let uuid = state == .sleeping ? "AAAA-1111" : nil
+    try world.actions.writeLifecycleSnapshot(
+        snapshot: MountLifecycleSnapshot(state: state, rootPath: world.old.root, volumeUUID: uuid, mountedIDs: []), config: world.old
+    )
+    _ = try world.actions.reconcile(config: world.old, dryRun: false)
+    #expect(world.snapshot()?.state == .ready && world.attaches == 2)
+}
+
 /// A state that an older version wrote has only the root of the last reconcile.
 @Test func aRenameRightAfterAnUpdateIsUnderstood() throws {
     let world = try RenamedWorld()
