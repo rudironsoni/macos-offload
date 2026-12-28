@@ -243,6 +243,24 @@ public enum ShimPolicy {
         return index < arguments.count ? index : nil
     }
 
+    /// Whether the command needs more than the Command Line Tools in `tools`. Their own tools,
+    /// such as git and clang, never depend on an Xcode.
+    static func needsXcode(_ kind: WrapperKind, _ arguments: [String], tools: String) -> Bool {
+        guard kind == .xcrun else { return true }
+        func isMissing(_ tool: String) -> Bool {
+            !tool.contains("/") && !FileManager.default.fileExists(atPath: tools + "/usr/bin/" + tool)
+        }
+        let index = xcrunToolIndex(arguments)
+        var options = Array(arguments[..<(index ?? arguments.count)])
+        while !options.isEmpty {
+            let option = oneDash(options.removeFirst())
+            guard let value = options.first else { break }
+            if option == "-sdk", !value.hasPrefix("/"), !value.lowercased().hasPrefix("macosx") { return true }
+            if option == "-f" || option == "-find" { return isMissing(value) }
+        }
+        return index.map { isMissing(arguments[$0]) } ?? false
+    }
+
     public static func xcrun(_ arguments: [String], config: StorageConfig, mounts: [ManagedMount]? = nil) -> ShimNeed {
         guard let index = xcrunToolIndex(arguments) else {
             return .passThrough

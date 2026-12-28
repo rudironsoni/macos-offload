@@ -145,6 +145,7 @@ extension XcodesCompatibilityActions {
             let images = ((try? fileManager.contentsOfDirectory(atPath: target)) ?? []).filter { $0.lowercased().hasSuffix(".dmg") }
             return ["Runtime installer downloaded to \(target)"]
                 + images.map { "To install it on the internal disk: xcodebuild -importPlatform \((target + "/" + $0).shellQuoted)" }
+                + Self.internalRuntimes
         }
         guard try storage(given, apps: true) == config else { throw CommandError("storage changed during download") }
         let archives = try StorageTransfer.entries(target).filter { ["xip","aea"].contains(($0 as NSString).pathExtension.lowercased()) }
@@ -152,9 +153,27 @@ extension XcodesCompatibilityActions {
               try StorageTransfer.info(target + "/" + name).map({ $0.st_mode & S_IFMT == S_IFREG }) == true else {
             throw CommandError("expected exactly one regular XIP or AEA archive in \(target)")
         }
+        let before = LocalXcode.find(in: directory)
         try start(["install", version, "--path", target + "/" + name, "--directory", directory])
-        return plan
+        let new = LocalXcode.find(in: directory).filter { !before.contains($0) }.map { ($0 as NSString).lastPathComponent }
+        return plan + lastSteps(new, config)
     }
+
+    /// Printed, never run: the first launch can ask for an administrator, and a delete is final.
+    private func lastSteps(_ apps: [String], _ config: StorageConfig) -> [String] {
+        var lines: [String] = []
+        for app in apps {
+            let run = "  " + Self.runCommand(app, config)
+            lines.append("Last steps, with the SSD connected. The first can ask for your password, the second shows the simulator runtimes:")
+            lines += [run + "xcodebuild -runFirstLaunch", run + "xcrun simctl runtime list"]
+        }
+        lines += Self.internalRuntimes
+        if let notice = selectionNotice(config) { lines.append(notice) }
+        return lines
+    }
+
+    private static let internalRuntimes = ["Simulator runtimes that macOS installed use space on this Mac. To free it, find the ID with xcrun simctl runtime list, "
+        + "then run xcrun simctl runtime delete ID. An installer on the SSD can put it back: xcodebuild -importPlatform FILE.dmg"]
 
     private func verifyXcode(_ path: String) throws -> [String] {
         let plist = path + "/Contents/Info.plist"
@@ -227,7 +246,7 @@ extension XcodesCompatibilityActions {
             plan.append("To free its space: " + (kept.step.map { $0 + ", then " } ?? "")
                 + "macos-offload xcodes adopt \(path.shellQuoted) in a terminal")
         }
-        return plan
+        return plan + lastSteps([(dest as NSString).lastPathComponent], config)
     }
 
     public func importRuntime(_ source: String, config given: StorageConfig, dryRun: Bool) throws -> [String] {
@@ -256,7 +275,9 @@ extension XcodesCompatibilityActions {
             let dest = folder + "/" + (image ? "Runtime.dmg" : (path as NSString).lastPathComponent)
             let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
             let isInstalled = try saved.map { try Components.installedIDs(saved: $0).contains("runtime-image") } ?? false
-            let use = "macos-offload mounts install --profile yolo --only runtime-image" + place(config, saved: saved != nil) + (saved == nil ? " --load" : "")
+            let swap = try isInstalled ? MountActions.RuntimeSwap() : actions.runtimeSwap(config)
+            let install = "macos-offload mounts install --profile yolo --only runtime-image" + swap.options + (saved == nil ? " --load" : "")
+            let use = (swap.first + [install] + swap.last).joined(separator: ", then ") + (swap.note.isEmpty ? "" : "\n" + swap.note)
             if image, let stored = try StorageTransfer.info(dest) {
                 guard stored.st_dev != node.st_dev || stored.st_ino != node.st_ino else {
                     throw CommandError("this runtime image is already in place at \(dest). There is nothing to import."
@@ -286,36 +307,21 @@ extension XcodesCompatibilityActions {
                 }
                 guard try storage(given, apps: false) == config else { throw CommandError("storage changed during import") }
             }
-            return plan
+            return plan + Self.internalRuntimes
         }
         if dryRun { return try work() }
         return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
     }
 
-    /// The options that a printed command needs. A saved configuration already names the disk.
-    private func place(_ config: StorageConfig, saved: Bool = false) -> String {
-        (saved ? "" : " --root \(config.root.shellQuoted)") + (PathMatching.same(config.home, NSHomeDirectory()) ? "" : " --home \(config.home.shellQuoted)")
-    }
-
     /// One read-only image can be in use. Its replacement is never automatic.
     private func replaceSteps(_ dest: String, source: String, config: StorageConfig) throws -> String {
-        let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
-        let ids = try saved.map { try Components.installedIDs(saved: $0) } ?? []
-        // Removing the only component is a full uninstall: the agent, the saved disk and the
-        // wrappers go too, so the later steps bring them back.
-        let whole = ids == ["runtime-image"]
-        let place = place(config, saved: saved != nil && !whole)
-        let loaded = try whole && MountActions(runner: runner).agentIsLoaded(config: config)
-        let hasWrappers = whole && StorageActions.hasShims(config: config)
-        var steps = ["rm \(dest.shellQuoted)", "macos-offload xcodes runtime-import \(source.shellQuoted)\(place)",
-                     "macos-offload mounts install --profile yolo --only runtime-image\(place)" + (loaded ? " --load" : "")]
-        if ids.contains("runtime-image") {
-            steps.insert("macos-offload mounts uninstall" + (whole ? " --unload" : " --only runtime-image") + self.place(config, saved: true), at: 0)
-        }
-        if hasWrappers { steps.append("macos-offload install-shims\(place)") }
+        let swap = try MountActions(runner: runner).runtimeSwap(config)
+        let place = swap.options.replacingOccurrences(of: " --load", with: "")
+        let steps = swap.first + ["rm \(dest.shellQuoted)", "macos-offload xcodes runtime-import \(source.shellQuoted)\(place)",
+                                  "macos-offload mounts install --profile yolo --only runtime-image\(swap.options)"] + swap.last
         return "a runtime image is already at \(dest). To replace it, run these one after the other:\n"
             + steps.map { "  " + $0 }.joined(separator: "\n")
-            + (whole ? "\nThe first one also removes the macos-offload lines from your .zshrc. If you have them, copy them first and put them back at the end." : "")
+            + (swap.note.isEmpty ? "" : "\n" + swap.note)
     }
 
     public func run(_ app: String, command: [String], config given: StorageConfig) throws {

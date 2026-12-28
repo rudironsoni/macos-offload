@@ -186,6 +186,102 @@ func thePrintedStepsBringTheFilesBackWithARealImage() throws {
     #expect(commands(try world.setup(), after: "To move archives") == ["macos-offload mounts install --only archives --migrate"])
 }
 
+/// The image still has the files as they were at the restore. A changed or deleted local file
+/// makes a plain --migrate stop.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"), arguments: ["same", "changed", "deleted"])
+func aRestoredFolderGoesBackToTheSSDWithThePrintedCommand(_ change: String) throws {
+    let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    let actions = MountActions(runner: QuietRunner())
+    defer {
+        for mount in Components.mounts(ids: ["archives", "previews"], config: config) where (try? actions.state.mounts().entry(at: mount.mountPoint)) != nil {
+            _ = try? actions.unmount(managedMount: mount, dryRun: false)
+        }
+    }
+    func install(_ request: ComponentRequest, _ policy: LocalDataPolicy) throws {
+        _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false, components: request, localData: policy)
+    }
+    let (a, b) = (config.mountArchivesMount + "/A.xcarchive", config.mountArchivesMount + "/B.xcarchive")
+    try put(a, "a")
+    try put(b, "b")
+    try install(ComponentRequest(only: ["archives", "previews"]), .migrate)
+    _ = try actions.restore(config: config, only: ["archives"], dryRun: false)
+    if change == "changed" { try put(a, "newer") }
+    if change == "deleted" { try FileManager.default.removeItem(atPath: a) }
+    if change != "same" { #expect(throws: CommandError.self) { try install(ComponentRequest(only: ["archives"]), .migrate) } }
+
+    let notes = actions.pinnedNotes(["archives"], config: config, saved: try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default))
+        .flatMap { $0.split(separator: "\n").map(String.init) }
+    let line = try #require(notes.first { $0.contains("To move archives") })
+    let move = try #require(line.range(of: "mv ").map { String(line[$0.lowerBound...]) }?.components(separatedBy: " && ").first)
+    #expect(try SystemCommandRunner().run("/bin/sh", arguments: ["-c", move], environment: [:]).succeeded, "\(move)")
+    #expect(commands(notes, after: "To move archives") == ["macos-offload mounts install --only archives --migrate"])
+    try install(ComponentRequest(only: ["archives"]), .migrate)
+    #expect(try actions.state.mounts().entry(at: config.mountArchivesMount) != nil)
+    #expect((try? String(contentsOfFile: a, encoding: .utf8)) == ["same": "a", "changed": "newer"][change])
+    #expect(try String(contentsOfFile: b, encoding: .utf8) == "b")
+    // Nothing is deleted: the old copy has a name of its own, which the note gives.
+    let old = try #require(Components.mounts(ids: ["archives"], config: config).first).imagePath.replacingOccurrences(of: ".sparsebundle", with: "-old.sparsebundle")
+    #expect(FileManager.default.fileExists(atPath: old) && notes.contains { $0.contains(old) && $0.contains("Delete it") })
+}
+
+/// Both sources of runtimes cannot be installed together.
+@Test(arguments: [["archives", "runtimes"], ["runtimes"]])
+func theWayBackToRuntimesTakesTheOtherSourceOutFirst(_ installed: [String]) throws {
+    let world = try ComponentWorld()
+    let all = Array(Set(installed + ["archives"]))
+    _ = try world.install(ComponentRequest(profile: .yolo, only: all))
+    let image = try world.image("runtimes")
+    try put(image + "/bands/0")
+    // The mounts in memory are not read-only, so the test swaps the two names around the image.
+    let saved = try #require(world.saved())
+    let table = installed.count == 1 ? ["runtime-image"] : ["archives", "runtime-image"]
+    let now = saved.with(components: table, profile: nil)
+    try MountLifecycleFiles.write(configuration: now, config: world.config, fileManager: .default)
+    world.state.detach(try #require(Components.mounts(ids: ["runtimes"], config: world.config).first))
+    if installed.count == 1 { world.state.detach(try #require(Components.mounts(ids: ["archives"], config: world.config).first)) }
+    for record in [now, now.with(leftOnSSD: ["runtimes": String(image.dropFirst(world.config.root.count + 1))])] {
+        try MountLifecycleFiles.write(configuration: record, config: world.config, fileManager: .default)
+        world.state.attach(try #require(Components.mounts(ids: ["runtime-image"], config: world.config).first))
+        let notes = world.actions.pinnedNotes(["runtimes"], config: world.config, saved: record).flatMap { $0.split(separator: "\n").map(String.init) }
+        let line = try #require(notes.first { $0.contains("To move runtimes") || $0.contains("To use them again") }, "\(notes)")
+        let command = try #require(commands([line], after: "To ").first)
+        #expect(throws: CommandError.self) { try world.runInstall(command) }
+        if installed.count == 1 {
+            #expect(line.contains("macos-offload mounts uninstall --unload") && command.contains("--root"), "\(line)")
+            _ = try world.actions.uninstall(config: world.config, scope: .user, unload: true, dryRun: false)
+        } else {
+            #expect(line.contains("macos-offload mounts uninstall --only runtime-image"), "\(line)")
+            _ = try world.remove(["runtime-image"])
+        }
+        try world.runInstall(command)
+        #expect(world.attached.contains("runtimes") && world.saved()?.components?.contains("runtimes") == true)
+        try FileManager.default.createDirectory(atPath: image, withIntermediateDirectories: true)
+        world.state.detach(try #require(Components.mounts(ids: ["runtimes"], config: world.config).first))
+    }
+}
+
+@Test func aLinkedToolFolderIsNamedBeforeTheCommandThatNeedsIt() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "pip", "gradle"]))
+    let elsewhere = try engineTemporaryDirectory()
+    let stores = [world.config.root + "/Tools/pip.noindex", world.config.root + "/Tools/gradle"]
+    for store in stores {
+        try FileManager.default.removeItem(atPath: store)
+        try FileManager.default.createSymbolicLink(atPath: store, withDestinationPath: elsewhere)
+    }
+    _ = try world.restore(["pip", "gradle"])
+    let lines = try world.setup()
+    for (id, store) in zip(["pip", "gradle"], stores) {
+        let line = try #require(lines.first { $0.contains("To move \(id)") })
+        #expect(line.contains(store) && line.contains("link"), "\(line)")
+        let command = try #require(commands([line], after: "To move ").first)
+        #expect(throws: CommandError.self) { try world.runInstall(command) }
+        try FileManager.default.removeItem(atPath: store)
+        try world.runInstall(command)
+    }
+    #expect(Set(world.saved()?.components ?? []) == ["archives", "pip", "gradle"])
+}
+
 @Test func thePlanSaysWhichFilesAreAlreadyOnTheSSD() throws {
     let world = try ComponentWorld()
     let request = ComponentRequest(profile: .yolo, only: ["archives", "previews", "colima", "npm", "go", "runtime-installers"])

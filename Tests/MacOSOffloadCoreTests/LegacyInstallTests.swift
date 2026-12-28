@@ -209,6 +209,36 @@ private extension ComponentWorld {
     #expect(labels.loaded.value == ["io.github.rudironsoni.macos-offload.mounts-user"])
 }
 
+/// The loaded job is all that tells which disk the old install used.
+@Test func anOldJobWhoseFileIsGoneStillNamesItsDiskAndItsParts() throws {
+    func gone(uuid: String? = nil) throws -> (ComponentWorld, Labels) {
+        let (world, labels) = try oldInstall(uuid: uuid)
+        labels.paths.update { $0[offload] = file(offload, world) }
+        try FileManager.default.removeItem(atPath: file(offload, world))
+        return (world, labels)
+    }
+    let (world, _) = try gone()
+    _ = try world.onThisMac { try repair(world) }
+    #expect(world.attached == ["devices", "derived-data", "archives"])
+    #expect(try Components.installedIDs(saved: world.saved()) == ["devices", "derived-data", "archives"])
+
+    // Another disk is refused, also by the second try, when the job no longer runs.
+    let works: [(ComponentWorld) throws -> [String]] = [
+        { try repair($0) }, { try restoreAll($0) },
+        { try $0.actions.uninstall(config: $0.config, scope: .user, unload: true, dryRun: false) }
+    ]
+    for work in works {
+        let (other, _) = try gone(uuid: "OTHER-DISK")
+        _ = try? other.onThisMac { try repair(other, dryRun: true) }
+        #expect(!FileManager.default.fileExists(atPath: other.config.mountConfigurationPath), "a dry run writes nothing")
+        for _ in 0..<2 {
+            let error = #expect(throws: CommandError.self) { try other.onThisMac { try work(other) } }
+            #expect(error?.message.contains("OTHER-DISK") == true || error?.message.contains("UUID") == true, "\(error?.message ?? "")")
+        }
+        #expect(other.attached.isEmpty && other.onThisMac { other.saved()?.volumeUUID } == "OTHER-DISK")
+    }
+}
+
 // MARK: - restore, eject and compact while the old agent runs
 
 private func restoreAll(_ world: ComponentWorld, unload: Bool = true) throws -> [String] {
@@ -295,4 +325,38 @@ private func mountOldImages(_ world: ComponentWorld) throws {
         #expect(stop < detach && last < start)
         #expect(labels.loaded.value == [offload])
     }
+}
+
+/// Ctrl-C or a kill in the middle of a compact, an eject or a restore: nothing starts the agent.
+@Test func recoverStartsTheOldAgentThatAStoppedCommandLeftOff() throws {
+    let (world, labels) = try oldInstall()
+    let recover = { (dryRun: Bool) in try world.actions.recover(config: world.config, dryRun: dryRun) }
+    // Nothing is wrong yet.
+    #expect(throws: CommandError.self) { try recover(false) }
+    labels.loaded.update { $0.removeAll() }
+    let check = try #require(world.onThisMac { world.check().checks.first { $0.label.hasPrefix("Old agent") } })
+    #expect(check.detail?.contains("macos-offload mounts recover") == true, "\(check.humanLine)")
+    #expect(try recover(true).contains { $0.contains(offload) } && labels.loaded.value.isEmpty)
+    #expect(try recover(false).contains { $0.contains(offload) })
+    #expect(labels.loaded.value == [offload])
+    #expect(world.onThisMac { world.check().checks.first { $0.label.hasPrefix("Old agent") }?.detail?.contains("mounts recover") } == false)
+
+    // An interrupted full restore leaves a journal as well.
+    let id = "archives"
+    let journal = try MountOperation(kind: .restore, config: world.config, uuid: "local:" + world.config.root, previous: world.saved(),
+                                     mounts: Components.mounts(ids: [id], config: world.config), table: world.state.mounts(), components: [id])
+    try journal.save(world.config)
+    labels.loaded.update { $0.removeAll() }
+    _ = try recover(false)
+    #expect(labels.loaded.value == [offload])
+    #expect(try StorageTransfer.info(MountOperation.path(world.config)) == nil)
+}
+
+@Test func recoverLeavesTheOldAgentOffNextToTheNewOne() throws {
+    let (world, labels) = try oldInstall()
+    labels.loaded.update { $0.removeAll() }
+    try FileManager.default.createDirectory(atPath: world.config.home + "/Library/LaunchAgents", withIntermediateDirectories: true)
+    try "new".write(toFile: world.config.mountUserLaunchAgentPath, atomically: true, encoding: .utf8)
+    #expect(throws: CommandError.self) { try world.actions.recover(config: world.config, dryRun: false) }
+    #expect(labels.loaded.value.isEmpty)
 }

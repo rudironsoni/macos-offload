@@ -53,8 +53,10 @@ public struct XcodesCompatibilityActions {
         }
     }
 
-    public func installEnvironment(directory: String, dryRun: Bool) throws -> [String] {
+    public func installEnvironment(directory: String, config: StorageConfig? = nil, dryRun: Bool) throws -> [String] {
         let normalizedDirectory = URL(fileURLWithPath: directory).standardizedFileURL.path
+        let place = config ?? StorageConfig(root: normalizedDirectory, home: NSHomeDirectory())
+        if let settings = try managedSettings(normalizedDirectory, place, dryRun: dryRun) { return settings }
         let command = launchctlSetenvCommand(directory: normalizedDirectory)
         if !dryRun {
             try runOrThrow(command)
@@ -63,6 +65,36 @@ public struct XcodesCompatibilityActions {
             command.map(\.shellQuoted).joined(separator: " "),
             "export XCODES_DIRECTORY=\(normalizedDirectory.shellQuoted)"
         ]
+    }
+
+    /// The agent clears a value on the SSD when the disk goes away, and only a value that is in
+    /// the record. Nil for a folder on this Mac, which needs neither.
+    private func managedSettings(_ directory: String, _ given: StorageConfig, dryRun: Bool) throws -> [String]? {
+        let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager)
+        let config = saved.map { given.replacingRoot($0.rootPath) } ?? given
+        let settings = XcodesSettings(config: config, runner: runner)
+        if saved != nil, try PathMatching.same(directory, config.appsDirectory()) {
+            if dryRun { return try settings.configure(shell: false, app: false, dryRun: true) }
+            guard geteuid() != 0 else { throw CommandError("run this without sudo, so that it is set for your own login", exitCode: 64) }
+            guard fileManager.fileExists(atPath: directory) else {
+                throw CommandError("\(directory) is not there. Connect the SSD and run the command again.", exitCode: 69)
+            }
+            let plan = try MountLifecycleFiles.withLock(config: config, fileManager: fileManager) {
+                try settings.configure(shell: false, app: false, dryRun: false)
+            }
+            guard !fileManager.fileExists(atPath: config.mountUserLaunchAgentPath) else { return plan }
+            return plan + ["Nothing clears it when the SSD is away until the agent runs: macos-offload mounts repair --load"]
+        }
+        guard !dryRun else { return nil }
+        guard let folder = try StorageTransfer.info(directory), folder.st_mode & S_IFMT == S_IFDIR else {
+            throw CommandError("no folder at \(directory). Create it first, or connect its disk.", exitCode: 66)
+        }
+        let isOnRoot = given.root != "/" && !PathMatching.same(given.root, directory) && PathMatching.isDescendant(directory, of: given.root)
+        guard !isOnRoot, try StorageTransfer.info(given.home)?.st_dev == folder.st_dev else {
+            throw CommandError("\(directory) is on another disk, and nothing would clear the setting when that disk is away. "
+                + "For the SSD of macos-offload run macos-offload xcodes install-profile.", exitCode: 78)
+        }
+        return nil
     }
 
     public func doctor(config: StorageConfig, requireXcodes: Bool, strict: Bool) -> DoctorReport {
@@ -75,7 +107,7 @@ public struct XcodesCompatibilityActions {
                                   detail: aria2 ?? "Without it xcodes keeps a running download on the internal disk. Run brew install aria2"))
         checks += XcodesSettings(config: config, runner: runner).checks(strict: strict)
         checks.append(xcodesDirectoryEnvironmentCheck(expectedDirectory: directory, strict: strict))
-        checks.append(xcodeSelectCheck(expectedDirectory: directory, strict: strict))
+        checks.append(xcodeSelectCheck(config, strict: strict))
         if let check = developerDirCheck() { checks.append(check) }
         checks.append(appleToolCheck(executable: "/usr/bin/xcrun", arguments: ["-f", "xcodebuild"], label: "xcrun resolves xcodebuild"))
         checks.append(appleToolCheck(executable: "/usr/bin/xcodebuild", arguments: ["-version"], label: "xcodebuild responds"))
@@ -122,8 +154,36 @@ public struct XcodesCompatibilityActions {
     static let recovery = "sudo xcode-select -s /Library/Developer/CommandLineTools"
 
     func selectionWarning(_ config: StorageConfig) -> DoctorCheck? {
-        let result = xcodeSelectCheck(expectedDirectory: (try? config.appsDirectory()) ?? config.xcodeRoot, strict: false)
-        return result.detail?.contains(Self.recovery) == true ? result : developerDirCheck()
+        let result = xcodeSelectCheck(config, strict: false)
+        return result.status != .pass && result.detail?.contains("sudo xcode-select ") == true ? result : developerDirCheck()
+    }
+
+    /// One line for a selected Xcode on the SSD, with the way off it. Nil for any other state.
+    public func selectionNotice(_ given: StorageConfig) -> String? {
+        let config = MountActions(runner: runner).effectiveConfig(given)
+        guard let result = try? runner.run("/usr/bin/xcode-select", arguments: ["-p"], environment: appleToolEnvironment), result.succeeded else { return nil }
+        let selected = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isOnSSD(selected, config) ? "Warning: the selected Xcode is on the SSD: \(selected). " + Self.wayOff() : nil
+    }
+
+    private func isOnSSD(_ selected: String, _ config: StorageConfig) -> Bool {
+        [config.root, config.appMount].contains { PathMatching.isDescendant(selected, of: $0) }
+    }
+
+    /// The Command Line Tools, or an Xcode on this Mac when they are not installed.
+    static func wayOff(tools: String = LocalXcode.tools, applications: String = "/Applications") -> String {
+        var command = recovery
+        if !FileManager.default.fileExists(atPath: tools + "/usr/bin/git") {
+            let line = LocalXcode.selectLine(in: applications)
+            command = line.hasPrefix(": ") ? String(line.dropFirst(2)) : "xcode-select --install, and when it is done: " + recovery
+        }
+        return "git and clang stop working after an unplug, until you select something on this Mac. Run " + command
+    }
+
+    /// What goes in front of a command that uses one Xcode of the SSD.
+    static func runCommand(_ app: String, _ config: StorageConfig) -> String {
+        let home = PathMatching.same(config.home, NSHomeDirectory()) ? "" : " --home " + config.home.shellQuoted
+        return "macos-offload xcodes run \(app.shellQuoted)\(home) -- "
     }
 
     /// A folder in DEVELOPER_DIR that does not exist breaks every Apple tool.
@@ -132,7 +192,7 @@ public struct XcodesCompatibilityActions {
         return DoctorCheck(.fail, "DEVELOPER_DIR is not there", detail: "\(folder)\nReconnect the SSD or run: unset DEVELOPER_DIR")
     }
 
-    private func xcodeSelectCheck(expectedDirectory: String, strict: Bool) -> DoctorCheck {
+    private func xcodeSelectCheck(_ given: StorageConfig, strict: Bool) -> DoctorCheck {
         do {
             let result = try runner.run("/usr/bin/xcode-select", arguments: ["-p"], environment: appleToolEnvironment)
             guard result.succeeded else {
@@ -147,17 +207,18 @@ public struct XcodesCompatibilityActions {
             if selected != "/Library/Developer/CommandLineTools", !fileManager.fileExists(atPath: selected) {
                 return DoctorCheck(.fail, "Selected Xcode is unavailable", detail: "\(selected)\nReconnect the SSD or run " + Self.recovery)
             }
+            let config = MountActions(runner: runner).effectiveConfig(given)
+            if isOnSSD(selected, config) {
+                let app = selected.components(separatedBy: "/").first { $0.hasSuffix(".app") } ?? "Xcode.app"
+                return DoctorCheck(strict ? .fail : .warn, "The selected Xcode is on the SSD",
+                                   detail: "\(selected)\n\(Self.wayOff())\nTo use it for one command: \(Self.runCommand(app, config))COMMAND")
+            }
             if selected == "/Library/Developer/CommandLineTools" || selected.hasPrefix("/Applications/") {
                 return DoctorCheck(.pass, "xcode-select keeps internal tools available", detail: selected)
             }
-            let expectedPrefix = URL(fileURLWithPath: expectedDirectory).standardizedFileURL.path + "/"
-            if selected.hasPrefix(expectedPrefix) {
-                return DoctorCheck(.pass, "xcode-select uses managed Xcode apps", detail: selected)
-            }
-
             return DoctorCheck(
                 strict ? .fail : .warn,
-                "xcode-select uses managed Xcode apps",
+                "xcode-select keeps internal tools available",
                 detail: selected
             )
         } catch {

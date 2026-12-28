@@ -344,7 +344,9 @@ struct CLI {
                 try $0.restore(config: config, only: request.only, unload: unload, leaveOnSSD: leave, dryRun: dryRun)
             }
         case "recover": plan = try actions.recover(config: config, dryRun: dryRun)
-        default: plan = try actions.eject(config: config, dryRun: dryRun, sleep: sleep)
+        default:
+            if let notice = XcodesCompatibilityActions().selectionNotice(config) { print(notice) }
+            plan = try actions.eject(config: config, dryRun: dryRun, sleep: sleep)
         }
         printActions(plan, verbose: verbose)
     }
@@ -758,6 +760,7 @@ struct CLI {
             let dryRun = arguments.popFlag("--dry-run")
             let verbose = arguments.popFlag("--verbose")
             let resolvedDirectory: String
+            var place: StorageConfig?
             if let directory {
                 try arguments.rejectUnknown()
                 resolvedDirectory = directory
@@ -765,10 +768,12 @@ struct CLI {
                 let config = try makeConfig(arguments: &arguments)
                 try arguments.rejectUnknown()
                 resolvedDirectory = try config.appsDirectory()
+                place = config
             }
 
             let actions = try XcodesCompatibilityActions().installEnvironment(
                 directory: resolvedDirectory,
+                config: place,
                 dryRun: dryRun
             )
             printActions(actions, verbose: verbose)
