@@ -158,6 +158,57 @@ private final class Conversation {
     #expect(talk.stopped()?.message.contains("your own link") == true)
 }
 
+/// The simulator folders are looked at before every move, also when they do not move.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func aLinkedSimulatorFolderDoesNotStopTheOtherMoves() throws {
+    let config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    let actions = MountActions(runner: QuietRunner())
+    let ids = ["archives", "previews"]
+    defer {
+        for mount in Components.mounts(ids: ids, config: config) where (try? actions.state.mounts().entry(at: mount.mountPoint)) != nil {
+            _ = try? actions.unmount(managedMount: mount, dryRun: false)
+        }
+    }
+    let elsewhere = try engineTemporaryDirectory()
+    let sets = Components.mounts(ids: ["devices", "test-devices"], config: config)
+    for set in sets {
+        try FileManager.default.createDirectory(atPath: (set.mountPoint as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: set.mountPoint, withDestinationPath: elsewhere)
+    }
+    let file = config.mountArchivesMount + "/A.xcarchive"
+    try fill(file)
+    func install(_ request: ComponentRequest, dryRun: Bool = false) throws {
+        _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: dryRun, components: request, localData: .migrate)
+    }
+    for dryRun in [true, false] { try install(ComponentRequest(only: ids), dryRun: dryRun) }
+    #expect(try actions.state.mounts().entry(at: config.mountArchivesMount) != nil)
+    for dryRun in [true, false] { _ = try actions.restore(config: config, only: ["archives"], dryRun: dryRun) }
+    #expect(FileManager.default.fileExists(atPath: file) || (try? StorageTransfer.entries(file)) != nil)
+    // The named one is still refused.
+    for set in sets {
+        let error = #expect(throws: CommandError.self) { try install(ComponentRequest(only: [set.id])) }
+        #expect(error?.message.contains("link") == true, "\(error?.message ?? "")")
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: set.mountPoint) == elsewhere)
+    }
+}
+
+@Test func aLinkedSimulatorFolderIsOnlyLookedAt() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(profile: .yolo, only: ["archives", "runtimes"]))
+    let elsewhere = try engineTemporaryDirectory()
+    let set = try #require(Components.mounts(ids: ["test-devices"], config: world.config).first)
+    try FileManager.default.createDirectory(atPath: (set.mountPoint as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(atPath: set.mountPoint, withDestinationPath: elsewhere)
+    for dryRun in [true, false] {
+        _ = try world.actions.restore(config: world.config, only: ["archives"], dryRun: dryRun, freeBytes: { _ in .max })
+    }
+    #expect(world.attached == ["runtimes"])
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    _ = try world.actions.uninstall(components: ComponentRequest(only: ["runtimes"]), config: world.config, dryRun: false)
+    #expect(world.attached == ["archives"])
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: set.mountPoint) == elsewhere)
+}
+
 // MARK: - Xcode, OrbStack and Docker
 
 @Test func setupNamesTheStepsForAnXcodeOnTheMac() throws {

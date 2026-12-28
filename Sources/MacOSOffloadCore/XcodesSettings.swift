@@ -206,6 +206,13 @@ struct XcodesSettings {
         _ = try loginValue()
     }
 
+    /// The command that makes the current settings again after a full uninstall.
+    func profileCommand() throws -> (command: String, hasBlock: Bool)? {
+        guard let saved = try load() else { return nil }
+        let options = (saved.block == nil ? "" : " --shell") + (saved.installedApp == nil ? "" : " --app")
+        return ("macos-offload xcodes install-profile" + options, saved.block != nil)
+    }
+
     private func managedRange(of block: String, in text: String) throws -> Range<String.Index>? {
         if let range = text.range(of: block) { return range }
         guard !text.contains(marker) else { throw CommandError("managed .zshrc block changed, preserving your edits") }

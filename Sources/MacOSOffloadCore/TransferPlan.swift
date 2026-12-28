@@ -64,6 +64,65 @@ extension MountActions {
         }
     }
 
+    /// Runtimes come from a folder or from Apple's image, never from both. These are the steps
+    /// around the install of one while the other is installed.
+    struct RuntimeSwap {
+        var first: [String] = []
+        /// For the install itself.
+        var options = ""
+        var last: [String] = []
+        var note = ""
+    }
+
+    func runtimeSwap(_ config: StorageConfig) throws -> RuntimeSwap {
+        let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+        let ids = try saved.map { try Components.installedIDs(saved: $0) } ?? []
+        let home = PathMatching.same(config.home, NSHomeDirectory()) ? "" : " --home \(config.home.shellQuoted)"
+        let place = " --root \(config.root.shellQuoted)" + home
+        guard let old = ids.first(where: { ["runtimes", "runtime-image"].contains($0) }) else {
+            return RuntimeSwap(options: saved == nil ? place : home)
+        }
+        guard ids.count == 1 else {
+            return RuntimeSwap(first: ["macos-offload mounts uninstall --only \(old)" + home], options: home)
+        }
+        // Removing the only component is a full uninstall: the agent, the saved disk, the
+        // wrappers and the Xcodes settings go too, so the later steps bring them back.
+        let profile = try XcodesSettings(config: config, runner: runner).profileCommand()
+        var last = profile.map { [$0.command + home] } ?? []
+        if StorageActions.hasShims(config: config) { last.append("macos-offload install-shims" + place) }
+        let block = profile?.hasBlock == true ? ", but not the lines about XCODES_DIRECTORY. xcodes install-profile writes those itself" : ""
+        return RuntimeSwap(
+            first: ["macos-offload mounts uninstall --unload" + home],
+            options: place + (try agentIsLoaded(config: config) ? " --load" : ""), last: last,
+            note: "The first one also removes the macos-offload lines from your .zshrc. If you have them, copy them first and put them back at the end\(block).")
+    }
+
+    private func swap(for id: String, _ config: StorageConfig) -> RuntimeSwap {
+        guard ["runtimes", "runtime-image"].contains(id), let swap = try? runtimeSwap(config), !swap.first.isEmpty else { return RuntimeSwap() }
+        return swap
+    }
+
+    /// The folder of a tool that an install refuses, because it is a link or a file.
+    private func brokenFolder(_ id: String, _ config: StorageConfig, _ saved: MountConfiguration?) -> String? {
+        guard ToolStorage.all.contains(where: { $0.id == id }) else { return nil }
+        let folder = config.root + "/" + (saved?.toolDirectories?[id] ?? "Tools/" + id)
+        return [folder, folder + ".noindex"].first { path in
+            guard let node = (try? StorageTransfer.info(path)).flatMap({ $0 }) else { return false }
+            return node.st_mode & S_IFMT != S_IFDIR
+        }
+    }
+
+    /// Restored files can have changed since, and an image that holds anything else stops an
+    /// install. Its old copy gets another name first, and stays.
+    private func setAside(_ id: String, _ config: StorageConfig) -> (command: String, note: String)? {
+        guard !localFolderIsEmpty(id, config), let image = filesOnSSD(id, config, nil), image.hasSuffix(".sparsebundle") else { return nil }
+        let base = image.dropLast(".sparsebundle".count)
+        let names = [base + "-old.sparsebundle"] + (2...99).map { base + "-old-\($0).sparsebundle" }
+        guard let free = names.first(where: { ((try? StorageTransfer.info(String($0))) ?? nil) == nil }) else { return nil }
+        return ("mv \(image.shellQuoted) \(String(free).shellQuoted) && ",
+                "  This keeps the older copy on the SSD at \(free). Delete it after you check your files.")
+    }
+
     /// The commands that bring back a component whose files are only on the SSD.
     private func waysBack(_ id: String, _ relative: String, _ config: StorageConfig) -> [String] {
         // A folder that the user adopted has to be named again.
@@ -71,7 +130,10 @@ extension MountActions {
         let adopt = isOwnFolder ? ", then macos-offload tools adopt \(id) \((config.root + "/" + relative).shellQuoted)" : ""
         // Local files cannot join the ones in the image. This keeps them as a backup on the SSD.
         let backup = localFolderIsEmpty(id, config) ? "" : " --backup-only"
-        let again = "  To use them again: " + Components.installCommand([id]) + backup + adopt
+        let swap = swap(for: id, config)
+        let install = Components.installCommand([id]) + backup + swap.options
+        let again = "  To use them again: " + (swap.first + [install] + swap.last).joined(separator: ", then ") + adopt
+            + (swap.note.isEmpty ? "" : "\n  " + swap.note)
         let isImage = Components.component(id)?.mounts(config: config).contains { !$0.readOnlyRuntime } == true
         return isImage ? [again, "  To move them to this Mac: run that first, then macos-offload mounts restore --only \(id)"] : [again]
     }
@@ -104,8 +166,13 @@ extension MountActions {
             var lines = ["Kept on this Mac, as you chose: " + kept.joined(separator: ", ")]
             for id in kept where Components.component(id) != nil {
                 let migrate = localFolderIsEmpty(id, config) ? "" : " --migrate"
-                lines.append("  To move \(id) to the SSD: " + Components.installCommand([id]) + migrate)
-                if let path = filesOnSSD(id, config, nil) { lines.append("  The SSD also still has files of \(id) at \(path)") }
+                let swap = swap(for: id, config)
+                let aside = setAside(id, config)
+                let link = brokenFolder(id, config, saved).map { "delete or rename \($0) first, which is a link or damaged, then " } ?? ""
+                let install = (aside?.command ?? "") + Components.installCommand([id]) + migrate + swap.options
+                lines.append("  To move \(id) to the SSD: " + link + (swap.first + [install] + swap.last).joined(separator: ", then "))
+                if !swap.note.isEmpty { lines.append("  " + swap.note) }
+                if let aside { lines.append(aside.note) } else if let path = filesOnSSD(id, config, nil) { lines.append("  The SSD also still has files of \(id) at \(path)") }
             }
             notes.append(lines.joined(separator: "\n"))
         }

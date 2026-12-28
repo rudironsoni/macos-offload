@@ -313,6 +313,8 @@ private func follow(_ step: String, _ c: StorageConfig, _ actions: MountActions,
     case "mounts install":
         #expect(loads == load, "\(step)")
         _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: loads, dryRun: false, components: request)
+    case let words where words.hasPrefix("xcodes install-profile"):
+        _ = try tool.installProfile(config: config, toolPath: "/tmp/macos-offload", load: loads, dryRun: false, shell: words.contains("--shell"), app: words.contains("--app"))
     case "install-shims":
         _ = try StorageActions(runner: tool.runner).installShims(config: config, toolPath: "/tmp/macos-offload", dryRun: false)
     default:
@@ -322,8 +324,11 @@ private func follow(_ step: String, _ c: StorageConfig, _ actions: MountActions,
 }
 
 /// launchd with the one agent of a home.
-private func fakeLaunchd(_ loaded: LockedBox<Bool>, _ arguments: [String]) -> ProcessResult {
+private func fakeLaunchd(_ loaded: LockedBox<Bool>, _ arguments: [String], login: LockedBox<String> = LockedBox("")) -> ProcessResult {
     switch arguments.first {
+    case "getenv": return ProcessResult(exitCode: 0, stdout: login.value, stderr: "")
+    case "setenv": login.update { $0 = arguments.last ?? "" }
+    case "unsetenv": login.update { $0 = "" }
     case "print" where !loaded.value: return ProcessResult(exitCode: 113, stdout: "", stderr: "")
     case "bootstrap": loaded.update { $0 = true }
     case "bootout": loaded.update { $0 = false }
@@ -336,10 +341,10 @@ private func steps(_ message: String?) -> [String] {
     (message ?? "").split(separator: "\n").filter { $0.hasPrefix("  ") }.map { String($0.dropFirst(2)) }
 }
 
-@Test(arguments: [["runtime-image"], ["archives", "runtime-image"]], [true, false])
+@Test(arguments: [["runtime-image"], ["archives", "runtime-image"], ["runtimes"], ["archives", "runtimes"]], [true, false])
 func theStepsForAnotherRuntimeImageWorkInOrder(_ ids: [String], _ load: Bool) throws {
-    let loaded = LockedBox(load)
-    let world = try ComponentWorld { exe, args in exe == "/bin/launchctl" ? fakeLaunchd(loaded, args) : nil }
+    let (loaded, login) = (LockedBox(load), LockedBox(""))
+    let world = try ComponentWorld { exe, args in exe == "/bin/launchctl" ? fakeLaunchd(loaded, args, login: login) : nil }
     let (c, fm) = (world.config, FileManager.default)
     let image = c.runtimeInstallers + "/Runtime.dmg"
     try fm.removeItem(atPath: image)
@@ -347,6 +352,10 @@ func theStepsForAnotherRuntimeImageWorkInOrder(_ ids: [String], _ load: Bool) th
     try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: c.root, volumeUUID: "local:" + c.root, components: ids), config: c, fileManager: .default)
     Components.mounts(ids: ids, config: c).forEach(world.state.attach)
     _ = try StorageActions(runner: world.runner).installShims(config: c, toolPath: "/tmp/macos-offload", dryRun: false)
+    let rc = c.home + "/.zshrc"
+    try "export KEEP=1\n".write(toFile: rc, atomically: true, encoding: .utf8)
+    _ = try XcodesSettings(config: c, runner: world.runner).configure(shell: true, app: false, dryRun: false)
+    let block = try String(contentsOfFile: rc, encoding: .utf8)
     let source = c.home + "/New.dmg"
     try "new".write(toFile: source, atomically: true, encoding: .utf8)
     let tool = XcodesCompatibilityActions(runner: world.runner)
@@ -356,15 +365,25 @@ func theStepsForAnotherRuntimeImageWorkInOrder(_ ids: [String], _ load: Bool) th
     var list = steps(message)
     let wrappers = list.last?.contains("install-shims") == true ? list.removeLast() : nil
     #expect((wrappers != nil) == (ids.count == 1))
+    let profile = list.last?.contains("install-profile") == true ? list.removeLast() : nil
+    #expect((profile != nil) == (ids.count == 1) && message?.contains("XCODES_DIRECTORY") == (ids.count == 1))
     try #require(list.count > 2)
     let install = list.removeLast()
     for step in list { try follow(step, c, world.actions, tool, load: load) }
     #expect(try String(contentsOfFile: image, encoding: .utf8) == "new")
-    #expect(!world.attached.contains("runtime-image") && world.attached.count == ids.count - 1)
+    #expect(!world.attached.contains("runtime-image") && !world.attached.contains("runtimes") && world.attached.count == ids.count - 1)
     // A mount in memory is not read-only, so the last check of the install stops it here. The
     // whole way runs with a real image below.
     let stop = #expect(throws: CommandError.self) { try follow(install, c, world.actions, tool, load: load && ids.count == 1) }
     #expect(stop?.message.contains("expected a read-only runtime mount") == true, "\(stop?.message ?? "")")
+    if let profile {
+        #expect(login.value.isEmpty && (try? String(contentsOfFile: rc, encoding: .utf8)) == "export KEEP=1\n")
+        // That install stopped, so one without a mount stands in for it.
+        _ = try world.install(ComponentRequest(only: ["go"]))
+        try follow(profile, c, world.actions, tool, load: false)
+        #expect(login.value == c.xcodeRoot)
+    }
+    #expect(try String(contentsOfFile: rc, encoding: .utf8) == block)
     if let wrappers { try follow(wrappers, c, world.actions, tool, load: load) }
     #expect(try fm.contentsOfDirectory(atPath: c.shimDirectory).sorted() == ["simctl", "xcodebuild", "xcrun"])
 }
@@ -372,11 +391,14 @@ func theStepsForAnotherRuntimeImageWorkInOrder(_ ids: [String], _ load: Bool) th
 /// Real disk images, a made-up launchd.
 private struct DiskRunner: CommandRunning {
     let loaded: LockedBox<Bool>
+    var login = LockedBox("")
     func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
         try run(executable, arguments: arguments, environment: environment, timeoutSeconds: 300)
     }
     func run(_ executable: String, arguments: [String], environment: [String: String], timeoutSeconds: TimeInterval) throws -> ProcessResult {
-        if executable == "/bin/launchctl" { return fakeLaunchd(loaded, arguments) }
+        if executable == "/bin/launchctl" { return fakeLaunchd(loaded, arguments, login: login) }
+        // Which folder zsh reads is a setting of this Mac.
+        if executable == "/usr/bin/env" { return ProcessResult(exitCode: 0, stdout: "\n", stderr: "") }
         return try SystemCommandRunner().run(executable, arguments: arguments, environment: environment, timeoutSeconds: timeoutSeconds)
     }
 }
@@ -403,13 +425,38 @@ func aRealRuntimeImageIsReplacedWithThePrintedSteps() throws {
     _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: true, dryRun: false,
                             components: ComponentRequest(profile: .yolo, only: ["runtime-image"]))
     #expect(fm.fileExists(atPath: c.imageProfiles + "/Runtimes/Old.simruntime/marker") && loaded.value)
+    _ = try tool.installProfile(config: c, toolPath: "/tmp/macos-offload", load: true, dryRun: false, shell: true)
+    let block = try String(contentsOfFile: c.home + "/.zshrc", encoding: .utf8)
     let new = try image("New")
     let list = steps(#expect(throws: CommandError.self) { try tool.importRuntime(new, config: c, dryRun: false) }?.message)
-    #expect(list.count == 4)
+    #expect(list.count == 5)
     for step in list { try follow(step, c, actions, tool, load: true) }
     #expect(try fm.contentsOfDirectory(atPath: c.imageProfiles + "/Runtimes") == ["New.simruntime"])
-    #expect(loaded.value)
+    #expect(loaded.value && runner.login.value == c.xcodeRoot)
+    #expect(try String(contentsOfFile: c.home + "/.zshrc", encoding: .utf8) == block)
     _ = try actions.uninstall(config: c, scope: .user, unload: true, dryRun: false)
+}
+
+/// `runtimes` and `runtime-image` exclude each other.
+@Test(arguments: [["archives", "runtimes"], ["runtimes"]], [true, false])
+func theStepsAfterAnImportWorkNextToAnotherSourceOfRuntimes(_ ids: [String], _ inPlace: Bool) throws {
+    let loaded = LockedBox(true)
+    let world = try ComponentWorld { exe, args in exe == "/bin/launchctl" ? fakeLaunchd(loaded, args) : nil }
+    let c = world.config
+    _ = try world.install(ComponentRequest(profile: .yolo, only: ids))
+    try FileManager.default.removeItem(atPath: c.runtimeInstallers + "/Runtime.dmg")
+    let source = (inPlace ? c.runtimeInstallers + "/Runtime.dmg" : c.home + "/New.dmg")
+    try "new".write(toFile: source, atomically: true, encoding: .utf8)
+    let tool = XcodesCompatibilityActions(runner: world.runner)
+    let text = inPlace ? #expect(throws: CommandError.self) { try tool.importRuntime(source, config: c, dryRun: false) }?.message ?? ""
+        : try tool.importRuntime(source, config: c, dryRun: false).joined(separator: "\n")
+    let use = try #require(text.split(separator: "\n").first { $0.hasPrefix("To use it: ") }?.dropFirst(11))
+    let list = String(use).components(separatedBy: ", then ")
+    try #require(list.count == 2, "\(text)")
+    try follow(list[0], c, world.actions, tool, load: true)
+    // Only the made-up mount, which is not read-only, stops the last step.
+    let stop = #expect(throws: CommandError.self) { try follow(list[1], c, world.actions, tool, load: ids.count == 1) }
+    #expect(stop?.message.contains("expected a read-only runtime mount") == true, "\(stop?.message ?? "")")
 }
 
 @Test func theStoredRuntimeImageIsNotImportedOverItself() throws {

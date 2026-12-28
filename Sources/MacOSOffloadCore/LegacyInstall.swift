@@ -80,8 +80,11 @@ struct LegacyInstall {
 
     func checks() -> [DoctorCheck] {
         var checks = agents.map { agent in
-            DoctorCheck(.warn, "Old agent \(agent.label) is still installed",
-                        detail: "it works against the new one. Run macos-offload mounts repair --load")
+            // 113: no such job.
+            let print = try? Self.mac.runner.run("/bin/launchctl", arguments: ["print", "gui/\(getuid())/\(agent.label)"], environment: [:])
+            return DoctorCheck(.warn, "Old agent \(agent.label) is still installed",
+                        detail: "it works against the new one. Run macos-offload mounts repair --load"
+                            + (print?.exitCode == 113 ? ". It does not run now. To only start it again: macos-offload mounts recover" : ""))
         }
         let files = systemFiles
         if !files.isEmpty {
@@ -132,6 +135,23 @@ extension MountActions {
         }
     }
 
+    /// Starts the old agents that a killed compact, eject or restore left stopped. Never next to
+    /// the new agent, which replaces them.
+    func resumeLegacyAgents(_ config: StorageConfig, dryRun: Bool) throws -> [String] {
+        guard try StorageTransfer.info(config.mountUserLaunchAgentPath) == nil else { return [] }
+        func isLoaded(_ agent: LegacyInstall.Agent) throws -> Bool {
+            try runner.run("/bin/launchctl", arguments: ["print", "gui/\(getuid())/\(agent.label)"], environment: [:]).succeeded
+        }
+        let stopped = try LegacyInstall(config: config).agents.filter { try !isLoaded($0) }
+        if !dryRun {
+            startLegacyAgents(stopped)
+            for agent in stopped where try !isLoaded(agent) {
+                throw CommandError("the old agent \(agent.label) does not start. Run macos-offload mounts repair --load, which replaces it.", exitCode: 78)
+            }
+        }
+        return stopped.map { "Start the old agent \($0.label) again" }
+    }
+
     /// Runs `work` with the old agents stopped, and starts them again. They have a lock of their
     /// own, and mount every image that they find detached.
     func pausingLegacyAgents(_ config: StorageConfig, _ work: () throws -> [String]) throws -> [String] {
@@ -152,9 +172,15 @@ extension MountActions {
     func retiringLegacyAgents(_ config: StorageConfig, dryRun: Bool, _ work: () throws -> [String]) throws -> [String] {
         let old = LegacyInstall(config: config)
         // Without an answer from launchd there is no job to stop.
-        let agents = old.agents + ((try? old.jobsWithoutFile(runner)) ?? [])
+        let orphans = (try? old.jobsWithoutFile(runner)) ?? []
+        let agents = old.agents + orphans
         let plan = agents.map { "Stop and remove the old agent \($0.label)" }
         if dryRun || agents.isEmpty { return try plan + work() }
+        // Such a job is all that makes the old record count, and it cannot be started again.
+        if !orphans.isEmpty, try StorageTransfer.info(config.mountConfigurationPath) == nil,
+           let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) {
+            try MountLifecycleFiles.write(configuration: saved, config: config, fileManager: fileManager)
+        }
         let stopped = try stopLegacyAgents(agents)
         let result: [String]
         do { result = try work() } catch {

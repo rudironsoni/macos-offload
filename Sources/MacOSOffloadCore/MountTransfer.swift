@@ -6,8 +6,16 @@ extension MountActions {
         try StorageTransfer.requireIdle(runner)
         try EjectPreparation(runner: runner).requireIdleTools(ids, home: config.home)
         let prep = EjectPreparation(runner: runner, profiles: try ManagedMounts.installed(config: config).profileArguments(config))
+        try requireShutdown(prep, moving: ids, config)
+    }
+
+    /// Running simulators use other components too. A set that does not move is only looked at,
+    /// so it can be the user's own link.
+    private func requireShutdown(_ prep: EjectPreparation, moving ids: [String], _ config: StorageConfig) throws {
         for set in Components.mounts(ids: ["devices", "test-devices"], config: config) {
-            try StorageTransfer.checkPath(set.mountPoint, below: config.home)
+            if ids.contains(set.id) { try StorageTransfer.checkPath(set.mountPoint, below: config.home) }
+            var isFolder: ObjCBool = false
+            guard fileManager.fileExists(atPath: set.mountPoint, isDirectory: &isFolder), isFolder.boolValue else { continue }
             try prep.requireShutdown(at: set.mountPoint)
         }
     }
@@ -190,10 +198,7 @@ extension MountActions {
         let mounts = Components.mounts(ids: selected, config: verified)
         if mounts.contains(where: \.isRuntime) {
             let prep = EjectPreparation(runner: runner, profiles: mounts.profileArguments(verified))
-            for set in Components.mounts(ids: ["devices", "test-devices"], config: verified) {
-                try StorageTransfer.checkPath(set.mountPoint, below: verified.home)
-                try prep.requireShutdown(at: set.mountPoint)
-            }
+            try requireShutdown(prep, moving: selected, verified)
         }
         var journal = try MountOperation(kind: .uninstall, config: verified, uuid: saved.volumeUUID,
                                          previous: saved, mounts: mounts, table: state.mounts(), components: selected)
@@ -355,7 +360,12 @@ extension MountActions {
             try requireIdle(target, moving: journal.ids)
             return try plans + undo(journal, target)
         }
-        return try dryRun ? work() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: work)
+        func workAndResume() throws -> [String] {
+            // A compact and an eject have no journal.
+            let onlyAgents = try StorageTransfer.info(MountOperation.path(config)) == nil && !resumeLegacyAgents(config, dryRun: true).isEmpty
+            return try (onlyAgents ? [] : work()) + resumeLegacyAgents(config, dryRun: dryRun)
+        }
+        return try dryRun ? workAndResume() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: workAndResume)
     }
 
     private func requireNothingAttached(_ journal: MountOperation, _ config: StorageConfig) throws {
