@@ -531,8 +531,7 @@ private func reviewTemporaryDirectory() throws -> String {
 }
 
 private let standardTools = ["homebrew","cargo","uv","go","pip","swiftpm","bun","gradle"]
-private let riskyTools = ["npm","pnpm","uv-python","mise","nvm","android-sdk","android-avd",
-                          "playwright","orbstack","ollama","huggingface","docker","colima"]
+private let riskyTools = ["npm","orbstack","docker"]
 
 @Test func phaseEightCatalogueSelectsToolsWithoutMountingHomeFolders() throws {
     let common = try Components.select(.none)
@@ -574,7 +573,7 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
 }
 
 @Test func phaseEightPerCommandEnvironmentAndExit() throws {
-    let (tool,c) = try selectedTool(["go","uv","pip","mise","uv-python","android-sdk","android-avd"])
+    let (tool,c) = try selectedTool(["go","uv","pip"])
     let opt = ["--root",c.root,"--home",c.home,"--"]
     let plan = try run(tool, ["tools","run","go,uv,pip"] + opt + ["/usr/bin/env"])
     #expect(plan.exitCode == 0)
@@ -585,13 +584,6 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     #expect(child.exitCode == 43)
     let refused = try run(tool, ["tools","run","pip,gradle"] + opt + ["/usr/bin/true"])
     #expect(refused.exitCode == 78)
-    let runtimes = try run(tool, ["tools","run","uv-python,mise"] + opt + ["/usr/bin/env"])
-    for value in ["MISE_AUTO_INSTALL=false","UV_PYTHON_DOWNLOADS=never"] {
-        #expect(runtimes.stdout.contains(value))
-    }
-    let sdk = try run(tool, ["tools","run","android-sdk,android-avd"] + opt + ["/usr/bin/env"])
-    #expect(sdk.stdout.contains("ANDROID_HOME=" + c.root + "/Tools/android-sdk"))
-    #expect(sdk.stdout.contains("ANDROID_AVD_HOME=" + c.root + "/Tools/android-avd"))
 }
 
 @Test func phaseEightAdoptAndCopyPreserveOriginalAndRejectOverwrites() throws {
@@ -678,9 +670,9 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
     }
 }
 
-@Test func phaseEightPNPMAndSwiftPMRespectArguments() throws {
-    let (tool,c) = try selectedTool(["pnpm","swiftpm"])
-    for (id,exe,arg,flag) in [("pnpm","pnpm","store","--store-dir"),("swiftpm","swift","build","--cache-path")] {
+@Test func phaseEightSwiftPMRespectsArguments() throws {
+    let (tool,c) = try selectedTool(["swiftpm"])
+    for (id,exe,arg,flag) in [("swiftpm","swift","build","--cache-path")] {
         let bin = c.home + "/" + exe
         try "#!/bin/sh\nprintf '%s\\n' \"$@\"\n".write(toFile: bin, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath: bin)
@@ -692,10 +684,7 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
 }
 
 @Test func phaseEightExternalVariablesAndCacheSubfoldersAreChecked() throws {
-    let mapping = ["bun":"BUN_INSTALL_CACHE_DIR","cargo":"CARGO_HOME","gradle":"GRADLE_USER_HOME",
-                   "nvm":"NVM_DIR","playwright":"PLAYWRIGHT_BROWSERS_PATH","ollama":"OLLAMA_MODELS",
-                   "colima":"COLIMA_HOME","huggingface":"HF_HUB_CACHE","uv-python":"UV_PYTHON_INSTALL_DIR",
-                   "mise":"MISE_DATA_DIR"]
+    let mapping = ["bun":"BUN_INSTALL_CACHE_DIR","cargo":"CARGO_HOME","gradle":"GRADLE_USER_HOME"]
     let ids = mapping.keys.sorted()
     let (tool,c) = try selectedTool(ids + ["go"])
     let opt = ["--root",c.root,"--home",c.home,"--"]
@@ -717,19 +706,6 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
                          environment:["XDG_CONFIG_HOME":"","HOMEBREW_XDG_CONFIG_HOME":"","HOME":c.home])
     #expect(result.stderr.contains("brew.env"))
     #expect(try String(contentsOfFile: file, encoding: .utf8) == content)
-}
-
-@Test func phaseEightNVMUsesSelectedInstallationWithoutImplicitSwitch() throws {
-    let (tool,c) = try selectedTool(["nvm"])
-    let opt = ["tools","run","nvm","--root",c.root,"--home",c.home,"--","nvm","exec","arg with spaces"]
-    let missing = try run(tool, opt)
-    #expect(missing.exitCode == 78)
-    let script = """
-    [[ "$1" == "--no-use" ]] || exit 29
-    nvm() { printf '%s|%s' "$1" "$2"; }
-    """
-    try script.write(toFile: c.root + "/Tools/nvm/nvm.sh", atomically: true, encoding: .utf8)
-    #expect(try run(tool, opt).stdout == "exec|arg with spaces")
 }
 
 @Test func phaseNineCompactRejectsUnselectedAndLinkedImages() throws {

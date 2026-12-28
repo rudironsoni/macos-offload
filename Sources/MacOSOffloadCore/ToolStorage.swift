@@ -25,18 +25,8 @@ struct ToolStorage: Sendable {
         .init("bun", "Bun install cache", .standard, "BUN_INSTALL_CACHE_DIR"),
         .init("gradle", "Gradle user home", .standard, "GRADLE_USER_HOME"),
         .init("npm", "npm and npx cache", .yolo, "npm_config_cache", "NPM_CONFIG_CACHE"),
-        .init("pnpm", "pnpm store", .yolo),
-        .init("uv-python", "uv managed Pythons", .yolo, "UV_PYTHON_INSTALL_DIR"),
-        .init("mise", "mise runtime data", .yolo, "MISE_DATA_DIR"),
-        .init("nvm", "nvm directory", .yolo, "NVM_DIR"),
-        .init("android-sdk", "Android SDK", .yolo, "ANDROID_HOME", "ANDROID_SDK_ROOT"),
-        .init("android-avd", "Android virtual devices", .yolo, "ANDROID_AVD_HOME"),
-        .init("playwright", "Playwright browsers", .yolo, "PLAYWRIGHT_BROWSERS_PATH"),
-        .init("orbstack", "OrbStack data directory", .yolo),
-        .init("ollama", "Ollama server models", .yolo, "OLLAMA_MODELS"),
-        .init("huggingface", "Hugging Face model caches", .yolo),
-        .init("docker", "Docker Desktop disk location", .yolo),
-        .init("colima", "Colima home", .yolo, "COLIMA_HOME")
+        .init("orbstack", "OrbStack data, which OrbStack moves itself", .yolo),
+        .init("docker", "Docker Desktop data, which Docker Desktop moves itself", .yolo)
     ]
 
     /// Stores that need nothing but variables, for programs the launchers cannot reach.
@@ -84,10 +74,17 @@ struct ToolStorage: Sendable {
     private static let outsideHome = ".outside-home"
     private static let storeEndings: [String] = ["", "/build", "/modules", "/" + outsideHome]
 
+    /// The product keeps the path in its own settings, so only the product can move the files.
+    var ownedByProduct: Bool { id == "docker" || id == "orbstack" }
+
     var component: Component {
-        let offline = tier == .standard ? "launched commands warn and use the normal \(id) folder on this Mac, tools run stops" :
-            "managed \(id) commands stop until the SSD returns"
-        return Component(id: id, title: title, tier: tier, whenUnplugged: offline) { _ in [] }
+        let product = id == "docker" ? "Docker Desktop" : "OrbStack"
+        let offline: String = ownedByProduct
+            ? "\(product) decides what happens, macos-offload only checks its setting. Quit \(product) before you unplug"
+            : tier == .standard ? "launched commands warn and use the normal \(id) folder on this Mac, tools run stops"
+            : "\(id) commands stop until the SSD returns"
+        return Component(id: id, title: title, tier: tier, whenUnplugged: offline,
+                         data: ownedByProduct ? .yours : .downloadable) { _ in [] }
     }
 
     func directory(_ config: StorageConfig, _ saved: MountConfiguration?) throws -> String {
@@ -200,7 +197,7 @@ extension MountActions {
 extension ToolStorage {
     /// These products own their disk moves. Never start a VM against an empty replacement.
     func checkVM(_ path: String, _ config: StorageConfig) throws {
-        guard id == "docker" || id == "orbstack" else { return }
+        guard ownedByProduct else { return }
         let docker = id == "docker"
         let file = config.home + (docker ? "/Library/Group Containers/group.com.docker/settings-store.json" : "/.orbstack/vmconfig.json")
         let key = docker ? "diskImageLocation" : "data_dir"
@@ -317,26 +314,11 @@ extension ToolStorage {
         case "go":
             env["GOCACHE"] = path + "/build"
             env["GOMODCACHE"] = path + "/modules"
-        case "huggingface":
-            env["HF_HUB_CACHE"] = path + "/hub"
-            env["HF_XET_CACHE"] = path + "/xet"
-            env["HF_ASSETS_CACHE"] = path + "/assets"
-        case "uv-python": env["UV_PYTHON_DOWNLOADS"] = "never"
-        case "mise": env["MISE_AUTO_INSTALL"] = "false"
         case "swiftpm":
             guard name == "swift", let action = args.first, ["build","test","run","package"].contains(action) else {
                 throw CommandError("use swift build, test, run or package for swiftpm", exitCode: 64)
             }
             if !has("--cache-path") { command.insert(contentsOf: ["--cache-path",path], at: 2) }
-        case "pnpm":
-            guard name == "pnpm" else { throw CommandError("expected pnpm command", exitCode: 64) }
-            if !has("--store-dir") { command.insert(contentsOf: ["--store-dir",path], at: 1) }
-        case "nvm" where command[0] == "nvm":
-            guard let script = try StorageTransfer.info(path + "/nvm.sh"), script.st_mode & S_IFMT == S_IFREG else {
-                throw CommandError("adopt an nvm installation containing nvm.sh first", exitCode: 78)
-            }
-            command = ["/bin/bash","--noprofile","--norc","-c",
-                       #". "$NVM_DIR/nvm.sh" --no-use && nvm "$@""#, "nvm"] + command.dropFirst()
         default: break
         }
     }
@@ -448,7 +430,7 @@ extension MountActions {
             let requested = URL(fileURLWithPath: path).standardizedFileURL.path
             let exporting = action == "export"
             guard ["adopt","import","export"].contains(action) else { throw CommandError("invalid transfer") }
-            if ["orbstack","docker","colima","android-avd"].contains(id) {
+            if tool.ownedByProduct {
                 try EjectPreparation(runner: runner).requireStoppedVMs([id])
                 guard action == "adopt" else { throw CommandError("use the product to move virtual disks, then adopt the folder", exitCode: 78) }
             }

@@ -893,7 +893,9 @@ public struct MountActions {
                 whenUnplugged: component.whenUnplugged,
                 mountPoints: mounts.map(\.mountPoint),
                 minimumMacOS: component.minimumMacOS,
-                supported: component.minimumMacOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+                supported: component.minimumMacOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+                data: component.data,
+                testedMacOS: component.testedMacOS
             )
         }
     }
@@ -1104,7 +1106,10 @@ public struct MountActions {
         onAttach: (String) -> Void = { _ in }
     ) throws -> [String] {
         var actions: [String] = []
-        for mount in mounts { try validateMountPaths(mount) }
+        for mount in mounts {
+            try StorageTransfer.checkPath(mount.mountPoint, below: config.home)
+            try validateMountPaths(mount)
+        }
         if createImages {
             actions.append(contentsOf: try createSparsebundles(mounts: mounts, dryRun: dryRun))
         } else {

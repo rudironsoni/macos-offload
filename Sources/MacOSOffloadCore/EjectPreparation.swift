@@ -59,14 +59,19 @@ struct EjectPreparation {
 
     /// Programs that write to these folders at any moment, so a copy would not be complete.
     func requireIdleTools(_ ids: [String], home: String) throws {
-        let ides: Set<String> = ["idea", "pycharm", "webstorm", "phpstorm", "goland", "rubymine", "clion", "rider", "datagrip",
-                                 "dataspell", "rustrover", "aqua", "gateway", "fleet"]
-        guard ids.contains("rustup") || ids.contains("jetbrains") else { return }
+        let programs: [String: Set<String>] = [
+            "rustup": ["rustup", "rustc", "cargo", "rust-analyzer"], "uv-python": ["uv", "uvx"], "ollama": ["ollama", "Ollama"],
+            "android-sdk": ["adb", "studio"], "android-avd": ["studio"],
+            "jetbrains": ["idea", "pycharm", "webstorm", "phpstorm", "goland", "rubymine", "clion", "rider", "datagrip",
+                          "dataspell", "rustrover", "aqua", "gateway", "fleet"]
+        ]
+        let mounts = Components.mounts(ids: ids, config: StorageConfig(root: "/", home: home)).filter { $0.imagePath.contains("/Tools/") }
+        guard !mounts.isEmpty else { return }
+        try requireStoppedVMs(mounts.map(\.id))
         for tool in try processes() where tool.uid == getuid() {
             let name = (tool.path as NSString).lastPathComponent
-            let toolchain = ids.contains("rustup") && (tool.path.hasPrefix(home + "/.rustup/") || ["rustup", "rustc", "cargo", "rust-analyzer"].contains(name))
-            let editor = ids.contains("jetbrains") && ides.contains(name)
-            if toolchain || editor { throw CommandError("quit \(tool.path) (PID \(tool.pid)) before moving its files", exitCode: 75) }
+            guard mounts.contains(where: { programs[$0.id]?.contains(name) == true || tool.path.hasPrefix($0.mountPoint + "/") }) else { continue }
+            throw CommandError("quit \(tool.path) (PID \(tool.pid)) before moving its files", exitCode: 75)
         }
     }
 

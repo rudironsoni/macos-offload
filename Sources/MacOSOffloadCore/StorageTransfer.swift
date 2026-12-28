@@ -93,7 +93,7 @@ enum StorageTransfer {
                 let inner = try measure(file)
                 total += inner.bytes
                 skipped += inner.skipped.map { name + "/" + $0 }
-            case S_IFLNK, S_IFREG: total += max(4096, node.st_size)
+            case S_IFLNK, S_IFREG: total += max(4096, isSparse(node) ? Int64(node.st_blocks) * 512 : node.st_size)
             case S_IFSOCK, S_IFIFO: skipped.append(name)
             default: throw CommandError("unsupported special file: \(file)")
             }
@@ -112,10 +112,25 @@ enum StorageTransfer {
         return size.bytes
     }
 
-    private final class SkipFilesWithoutData: NSObject, FileManagerDelegate {
+    /// Mostly empty, like the disk of a virtual machine. A compressed file also uses few blocks.
+    private static func isSparse(_ node: stat) -> Bool {
+        node.st_mode & S_IFMT == S_IFREG && node.st_flags & UInt32(UF_COMPRESSED) == 0 && Int64(node.st_blocks) * 512 < node.st_size
+    }
+
+    private final class CopyDelegate: NSObject, FileManagerDelegate {
+        var failure: CommandError?
+
         func fileManager(_ fileManager: FileManager, shouldCopyItemAtPath source: String, toPath destination: String) -> Bool {
+            guard failure == nil else { return false }
             // An unreadable item is not skipped: the copy itself reports the error.
-            (try? holdsNoData(source)) != true
+            guard (try? holdsNoData(source)) != true else { return false }
+            guard let node = try? info(source), isSparse(node) else { return true }
+            // FileManager fills the holes of a file that goes to another volume.
+            let flags = COPYFILE_ALL | COPYFILE_DATA_SPARSE | COPYFILE_EXCL | COPYFILE_NOFOLLOW
+            if copyfile(source, destination, nil, copyfile_flags_t(flags)) != 0 {
+                failure = CommandError("cannot copy \(source): \(String(cString: strerror(errno)))")
+            }
+            return false
         }
     }
 
@@ -127,13 +142,13 @@ enum StorageTransfer {
         }
         guard let sourceMode = try info(source)?.st_mode else { throw CommandError("missing source: \(source)") }
         let copier = FileManager()
-        let filter = SkipFilesWithoutData()
-        copier.delegate = filter
-        defer { withExtendedLifetime(filter) {} }
+        let delegate = CopyDelegate()
+        copier.delegate = delegate
         // The root itself is not copied by copyItem. Restrict access during the copy.
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: destination)
         for name in names {
             try copier.copyItem(atPath: source + "/" + name, toPath: destination + "/" + name)
+            if let failure = delegate.failure { throw failure }
         }
         try fm.setAttributes([.posixPermissions: Int(sourceMode & 0o777)], ofItemAtPath: destination)
         try verify(source, destination, fromImage: fromImage, intoImage: intoImage)
@@ -157,9 +172,37 @@ enum StorageTransfer {
             case S_IFLNK:
                 guard try fm.destinationOfSymbolicLink(atPath: left) == fm.destinationOfSymbolicLink(atPath: right) else { throw failure }
             case S_IFREG:
-                guard a.st_size == b.st_size, fm.contentsEqual(atPath: left, andPath: right) else { throw failure }
+                guard try sameContents(left, a, right, b) else { throw failure }
             default: throw failure
             }
+        }
+    }
+
+    /// Every byte, except where both files have a hole. A virtual disk can be 100 GB of nothing.
+    private static func sameContents(_ left: String, _ a: stat, _ right: String, _ b: stat) throws -> Bool {
+        guard a.st_size == b.st_size else { return false }
+        guard isSparse(a), isSparse(b) else { return fm.contentsEqual(atPath: left, andPath: right) }
+        let files = try [left, right].map { try FileHandle(forReadingFrom: URL(fileURLWithPath: $0)) }
+        defer { files.forEach { try? $0.close() } }
+        /// Where the next data is, or the end of the file. Without an answer, right here.
+        func nextData(_ file: FileHandle, _ offset: Int64) -> Int64 {
+            let found = lseek(file.fileDescriptor, offset, SEEK_DATA)
+            return found >= 0 ? found : errno == ENXIO ? a.st_size : offset
+        }
+        var offset: Int64 = 0
+        while true {
+            offset = min(nextData(files[0], offset), nextData(files[1], offset))
+            guard offset < a.st_size else { return true }
+            let length: Int? = try autoreleasepool {
+                let parts = try files.map { file -> Data? in
+                    try file.seek(toOffset: UInt64(offset))
+                    return try file.read(upToCount: 1 << 20)
+                }
+                guard let first = parts[0], !first.isEmpty, first == parts[1] else { return nil }
+                return first.count
+            }
+            guard let length else { return false }
+            offset += Int64(length)
         }
     }
 
@@ -177,7 +220,7 @@ enum StorageTransfer {
             case S_IFDIR: same = try isContained(left, in: right, unfinished: unfinished)
             case S_IFLNK: same = try fm.destinationOfSymbolicLink(atPath: left) == fm.destinationOfSymbolicLink(atPath: right)
             case S_IFREG:
-                same = a.st_size == b.st_size ? fm.contentsEqual(atPath: left, andPath: right)
+                same = a.st_size == b.st_size ? try sameContents(left, a, right, b)
                     : try unfinished && a.st_size < b.st_size && isStart(left, of: right)
             default: same = false
             }
