@@ -14,7 +14,7 @@ disk="$work/disk.sparseimage"
 ssd="$work/SSD"
 devices="$HOME/Library/Developer/CoreSimulator/Devices"
 bundle=io.github.example.offload-check
-export MACOS_OFFLOAD_ROOT="$ssd/offload"
+root="$ssd/offload"
 export PATH="$HOME/.local/bin:$PATH"
 mkdir -p "$ssd"
 
@@ -27,12 +27,13 @@ wait_for() { # seconds, description, command
 mounted() { mount | grep -Fq " on $devices ("; }
 unmounted() { ! mounted; }
 connect() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$ssd" "$disk"; }
+agent_log() { log show --last 10m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | tail -n 60 || true; }
 report() {
   result=$?
   trap - EXIT
   if [ $result != 0 ]; then
     { "$bin" mounts status --verbose || true; mount; xcrun simctl list devices || true
-      tail -n 100 "$HOME/Library/Logs/"macos-offload-mounts-user.* "$HOME/Library/Logs/CoreSimulator/CoreSimulator.log" || true; } >&2 2>&1
+      agent_log; tail -n 25 "$HOME/Library/Logs/CoreSimulator/CoreSimulator.log" | cut -c1-300 || true; } >&2 2>&1
   fi
   exit $result
 }
@@ -53,13 +54,15 @@ echo kept >"$devices/$kept/data/Documents/marker"
 xcrun simctl list devices | grep -c "(" || true
 du -sh "$devices"
 
-step "install as the README says"
+step "set up as the README says"
 hdiutil create -quiet -size 60g -type SPARSE -fs APFS -volname OffloadSimulator "$disk"
 connect
-mkdir "$MACOS_OFFLOAD_ROOT"
-"$bin" repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --migrate --install-shims --load
+mkdir "$root"
+"$bin" setup --root "$root" --yes --shell
 mounted || fail "the simulator folder is not on the disk"
-"$bin" doctor --root "$MACOS_OFFLOAD_ROOT" --require-shims --strict
+# From here on the tool has to remember the disk.
+"$bin" doctor --require-shims --strict | grep -v "^PASS"
+[ "$(zsh -ic 'command -v simctl' 2>/dev/null)" = "$HOME/.local/bin/simctl" ] || fail "a new terminal does not use the simctl shim"
 [ "$(command -v simctl)" = "$HOME/.local/bin/simctl" ] || fail "the simctl shim is not first on PATH"
 
 step "the simulator that was moved is still there and starts"
@@ -148,6 +151,7 @@ wait_for 180 "the simulator folder did not come back after eject" mounted
 
 step "restore to the internal disk"
 "$bin" mounts restore --unload
+grep -q macos-offload "$HOME/.zshrc" && fail "restore left lines in .zshrc"
 unmounted || fail "still mounted after restore"
 grep -Fxq kept "$devices/$kept/data/Documents/marker" || fail "restore lost data"
 wait_for 60 "the simulator is not listed after restore" listed

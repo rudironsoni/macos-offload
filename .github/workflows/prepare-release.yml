@@ -119,4 +119,15 @@ jobs:
 
       - name: Skip Homebrew tap bump
         if: ${{ env.HOMEBREW_TAP_TOKEN == '' }}
-        run: echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap bump."
+        env:
+          TAG: ${{ steps.written.outputs.tag || steps.changelog.outputs.tag }}
+        run: |
+          url="https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$TAG.tar.gz"
+          sha="$(curl -fsSL --retry 5 "$url" | shasum -a 256 | cut -d' ' -f1)"
+          {
+            echo "Homebrew still installs the previous version. HOMEBREW_TAP_TOKEN is not configured."
+            echo "Put these two lines in Formula/macos-offload.rb of the tap:"
+            echo
+            echo "    url \"$url\""
+            echo "    sha256 \"$sha\""
+          } | tee -a "$GITHUB_STEP_SUMMARY"
