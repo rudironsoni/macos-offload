@@ -19,10 +19,9 @@ extension XcodesCompatibilityActions {
         return config
     }
 
-    /// Keep terminal input and output attached. Xcodes alone handles authentication.
+    /// The tool itself handles authentication.
     private func interactive(_ path: String, _ arguments: [String], env: [String: String]) throws {
-        let code = try SystemCommandRunner().runAttached(path, arguments: arguments,
-                                                         environment: environment.merging(env) { _, value in value })
+        let code = try attached(path, arguments, environment.merging(env) { _, value in value })
         guard code == 0 else { throw ExitRequested(code: code) }
     }
 
@@ -69,6 +68,17 @@ extension XcodesCompatibilityActions {
         return URL(fileURLWithFileSystemRepresentation: buffer, isDirectory: true, relativeTo: nil).standardizedFileURL.path
     }
 
+    /// The platform and version for Apple's own download command, which exports the runtimes that
+    /// came with Xcode 16 and later. Nil for an older one, a beta name or no platform.
+    static func appleRuntime(_ version: String) -> (platform: String, number: String)? {
+        let first = ["iOS": 18, "tvOS": 18, "watchOS": 11, "visionOS": 2]
+        let words = version.split(separator: " ").map(String.init)
+        guard words.count == 2, let platform = first.keys.first(where: { $0.lowercased() == words[0].lowercased() }) else { return nil }
+        let parts = words[1].split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
+        guard let major = parts.first ?? nil, !parts.contains(nil), major >= first[platform] ?? .max else { return nil }
+        return (platform, words[1])
+    }
+
     public func download(_ version: String, config given: StorageConfig, runtime: Bool, dryRun: Bool,
                          cache: String = Self.downloadCache,
                          freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes) throws -> [String] {
@@ -85,8 +95,11 @@ extension XcodesCompatibilityActions {
         if !runtime, directory == config.appMount {
             try StorageTransfer.checkSpace(needed: required, available: freeBytes(directory), path: directory)
         }
+        let apple = runtime ? Self.appleRuntime(version) : nil
+        let target = parent + "/" + UUID().uuidString
+        let xcodebuild = apple.map { ["-downloadPlatform", $0.platform, "-exportPath", target, "-buildVersion", $0.number] } ?? []
         var warning: String?
-        if findExecutable("aria2c") == nil {
+        if apple == nil, findExecutable("aria2c") == nil {
             let advice = "Without aria2, xcodes keeps the running download on the internal disk in \(cache). To download straight to the SSD: brew install aria2"
             let (free, needed) = (try freeBytes(cache), Int64(16) * 1024 * 1024 * 1024)
             guard free >= needed else {
@@ -94,12 +107,15 @@ extension XcodesCompatibilityActions {
             }
             warning = advice
         }
-        let plan = (warning.map { [$0] } ?? []) + ["Stage xcodes HOME at \(staging) and TMPDIR at \(config.tmp)",
+        let tool = apple == nil ? "Stage xcodes HOME at \(staging) and TMPDIR at \(config.tmp)"
+            : "Run /usr/bin/xcodebuild \(xcodebuild.map(\.shellQuoted).joined(separator: " ")) with TMPDIR at \(config.tmp)"
+        let plan = (warning.map { [$0] } ?? []) + [tool,
                     "Download \(version) to \(parent)"] + (runtime ? [] : ["Install from the downloaded archive into \(directory)"])
         guard !dryRun else { return plan }
-        guard let cli = findExecutable("xcodes") else { throw CommandError("install the xcodes CLI first", exitCode: 69) }
-        let target = parent + "/" + UUID().uuidString
-        for path in [target, staging, config.tmp] + (runtime ? [] : [directory]) {
+        guard let cli = apple == nil ? findExecutable("xcodes") : "/usr/bin/xcodebuild" else {
+            throw CommandError("install the xcodes CLI first", exitCode: 69)
+        }
+        for path in [target, config.tmp] + (apple == nil ? [staging] : []) + (runtime ? [] : [directory]) {
             try fileManager.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         func running() -> Set<String> {
@@ -108,8 +124,9 @@ extension XcodesCompatibilityActions {
         }
         // Say it before a download that can take an hour, not after.
         if let warning { FileHandle.standardError.write(Data((warning + "\n").utf8)) }
-        let env = ["HOME": staging, "TMPDIR": config.tmp + "/", "XCODES_DIRECTORY": directory]
-        func xcodes(_ arguments: [String]) throws {
+        // Apple's tool keeps the real home, where its sign-in is.
+        let env = apple == nil ? ["HOME": staging, "TMPDIR": config.tmp + "/", "XCODES_DIRECTORY": directory] : ["TMPDIR": config.tmp + "/"]
+        func start(_ arguments: [String]) throws {
             let before = running()
             do { try interactive(cli, arguments, env: env) }
             catch let exit as ExitRequested {
@@ -119,18 +136,22 @@ extension XcodesCompatibilityActions {
                 left += running().subtracting(before).sorted()
                     .map { "An unfinished download may remain at \(cache)/\($0). Delete it if no other app is downloading." }
                 if left.isEmpty { throw exit }
-                throw CommandError((["xcodes stopped with exit code \(exit.code)."] + left).joined(separator: "\n"), exitCode: exit.code)
+                throw CommandError((["\((cli as NSString).lastPathComponent) stopped with exit code \(exit.code)."] + left).joined(separator: "\n"), exitCode: exit.code)
             }
         }
-        try xcodes((runtime ? ["runtimes"] : []) + ["download", version, "--directory", target])
-        if runtime { return ["Runtime installer downloaded to \(target)"] }
+        try start(apple == nil ? (runtime ? ["runtimes"] : []) + ["download", version, "--directory", target] : xcodebuild)
+        if runtime {
+            let images = ((try? fileManager.contentsOfDirectory(atPath: target)) ?? []).filter { $0.lowercased().hasSuffix(".dmg") }
+            return ["Runtime installer downloaded to \(target)"]
+                + images.map { "To install it on the internal disk: xcodebuild -importPlatform \((target + "/" + $0).shellQuoted)" }
+        }
         guard try storage(given, apps: true) == config else { throw CommandError("storage changed during download") }
         let archives = try StorageTransfer.entries(target).filter { ["xip","aea"].contains(($0 as NSString).pathExtension.lowercased()) }
         guard archives.count == 1, let name = archives.first,
               try StorageTransfer.info(target + "/" + name).map({ $0.st_mode & S_IFMT == S_IFREG }) == true else {
             throw CommandError("expected exactly one regular XIP or AEA archive in \(target)")
         }
-        try xcodes(["install", version, "--path", target + "/" + name, "--directory", directory])
+        try start(["install", version, "--path", target + "/" + name, "--directory", directory])
         return plan
     }
 
@@ -158,37 +179,52 @@ extension XcodesCompatibilityActions {
         let directory = try config.appsDirectory()
         let dest = directory + "/" + (path as NSString).lastPathComponent
         guard path.hasSuffix(".app"), try StorageTransfer.info(path).map({ $0.st_mode & S_IFMT == S_IFDIR }) == true,
-              !PathMatching.isDescendant(directory, of: path), try StorageTransfer.info(dest) == nil else {
-            throw CommandError("expected an Xcode.app folder and an unused destination: \(dest)", exitCode: 78)
+              !PathMatching.isDescendant(directory, of: path), !PathMatching.same(path, dest) else {
+            throw CommandError("expected an Xcode.app folder outside \(directory)", exitCode: 78)
         }
+        let copied = try StorageTransfer.info(dest) != nil
         try EjectPreparation(runner: runner).requireIdleSessions()
         let unfinished = unfinishedCopies(in: directory, prefix: ".offload-")
-        try requireSpace(StorageTransfer.bytes(path), on: config, unfinished: unfinished)
-        var plan = ["Copy \(path) to \(dest)", "Verify Apple signature, version and build before publishing"] + unfinished
+        if !copied { try requireSpace(StorageTransfer.bytes(path), on: config, unfinished: unfinished) }
+        var plan = (copied ? ["Use the copy that is already at \(dest)", "Verify its Apple signature, version and build"]
+            : ["Copy \(path) to \(dest)", "Verify Apple signature, version and build before publishing"]) + unfinished
         guard !dryRun else { return plan }
         let version = try verifyXcode(path)
         try fileManager.createDirectory(atPath: directory, withIntermediateDirectories: true)
-        let stage = directory + "/.offload-" + UUID().uuidString + ".app"
-        try publishCopy(of: path, to: dest, as: stage) {
-            guard try verifyXcode(stage) == version, try storage(given, apps: true) == config else {
-                throw CommandError("copy verification failed, original retained at \(path)")
+        if copied {
+            guard try verifyXcode(dest) == version else {
+                throw CommandError("another version of Xcode is at \(dest). Rename or remove it first. The original stays at \(path)", exitCode: 78)
+            }
+        } else {
+            let stage = directory + "/.offload-" + UUID().uuidString + ".app"
+            try publishCopy(of: path, to: dest, as: stage) {
+                guard try verifyXcode(stage) == version, try storage(given, apps: true) == config else {
+                    throw CommandError("copy verification failed, original retained at \(path)")
+                }
             }
         }
-        func canTrashOriginal() throws -> Bool {
-            guard environment["DEVELOPER_DIR"] == nil else { return false }
+        /// What stops the original from going, and the command that helps. Nil when nothing does.
+        func obstacle() throws -> (reason: String, step: String?)? {
+            guard environment["DEVELOPER_DIR"] == nil else { return ("DEVELOPER_DIR is set", "unset DEVELOPER_DIR") }
             let selected = try runner.run("/usr/bin/xcode-select", arguments: ["-p"], environment: [:])
             let developer = selected.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            return selected.succeeded && developer.hasPrefix("/") && !PathMatching.isDescendant(developer, of: path)
-                && !PathMatching.same(developer, path)
+            guard selected.succeeded, developer.hasPrefix("/") else { return ("xcode-select does not say which Xcode is in use", Self.recovery) }
+            return PathMatching.isDescendant(developer, of: path) || PathMatching.same(developer, path)
+                ? ("xcode-select uses it", Self.recovery) : nil
         }
-        if let confirmRemoval, try canTrashOriginal(), confirmRemoval(path) {
+        let kept = try obstacle() ?? ("its removal was not confirmed", nil)
+        if let confirmRemoval, try obstacle() == nil, confirmRemoval(path) {
             try EjectPreparation(runner: runner).requireIdleSessions()
-            guard try canTrashOriginal(), try verifyXcode(path) == version, try verifyXcode(dest) == version else {
+            guard try obstacle() == nil, try verifyXcode(path) == version, try verifyXcode(dest) == version else {
                 throw CommandError("Xcode changed during adoption, keeping original")
             }
             try fileManager.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
-            plan.append("Moved original to Trash")
-        } else { plan.append("Original retained at \(path)") }
+            plan.append("Moved original to Trash. Empty the Trash to free the space")
+        } else {
+            plan.append("Original retained at \(path), because \(kept.reason)")
+            plan.append("To free its space: " + (kept.step.map { $0 + ", then " } ?? "")
+                + "macos-offload xcodes adopt \(path.shellQuoted) in a terminal")
+        }
         return plan
     }
 
@@ -216,13 +252,20 @@ extension XcodesCompatibilityActions {
                 folder = mount.mountPoint
             }
             let dest = folder + "/" + (image ? "Runtime.dmg" : (path as NSString).lastPathComponent)
+            if image, try StorageTransfer.info(dest) != nil {
+                throw CommandError(try replaceSteps(dest, source: path, config: config), exitCode: 78)
+            }
             guard try StorageTransfer.info(dest) == nil, !PathMatching.isDescendant(folder, of: path) else {
                 throw CommandError("refusing to overwrite or nest a runtime at \(dest)", exitCode: 78)
             }
             let bytes = try image ? node.st_size : StorageTransfer.bytes(path)
             let unfinished = unfinishedCopies(in: folder, prefix: ".runtime-")
-            try requireSpace(bytes, on: config, unfinished: unfinished)
-            let plan = ["Copy and verify \(path) at \(dest)", "Keep the original runtime"] + unfinished
+            // Within one APFS volume the copy is a clone, which takes no space.
+            let clone = try image && StorageTransfer.info(config.root)?.st_dev == node.st_dev
+            if !clone { try requireSpace(bytes, on: config, unfinished: unfinished) }
+            let plan = ["\(clone ? "Clone" : "Copy") and verify \(path) at \(dest)", "Keep the original runtime"] + unfinished
+                + (image ? ["To use it: macos-offload mounts install --profile yolo --only runtime-image"] : [])
+                + ["Experimental: not tested with a real Apple runtime"]
             if dryRun { return plan }
             if image { try fileManager.createDirectory(atPath: folder, withIntermediateDirectories: true) }
             let stage = folder + "/.runtime-" + UUID().uuidString
@@ -238,6 +281,18 @@ extension XcodesCompatibilityActions {
         }
         if dryRun { return try work() }
         return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
+    }
+
+    /// One read-only image can be in use. Its replacement is never automatic.
+    private func replaceSteps(_ dest: String, source: String, config: StorageConfig) throws -> String {
+        let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+        let ids = try saved.map { try Components.installedIDs(saved: $0) } ?? []
+        let uninstall = "macos-offload mounts uninstall" + (ids.count > 1 ? " --only runtime-image" : "")
+        let steps = (ids.contains("runtime-image") ? [uninstall] : [])
+            + ["rm \(dest.shellQuoted)", "macos-offload xcodes runtime-import \(source.shellQuoted)",
+               "macos-offload mounts install --profile yolo --only runtime-image"]
+        return "a runtime image is already at \(dest). To replace it, run these one after the other:\n"
+            + steps.map { "  " + $0 }.joined(separator: "\n")
     }
 
     public func run(_ app: String, command: [String], config given: StorageConfig) throws {

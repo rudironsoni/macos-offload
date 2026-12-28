@@ -301,18 +301,20 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
     let shims = StorageActions(runner: EngineRunner())
     _ = try shims.installShims(config: old, toolPath: "/tmp/old-tool", dryRun: false)
     _ = try shims.installShims(config: new, toolPath: "/tmp/macos-offload", dryRun: false)
-    for shim in ShimTemplates.renderAll(config: new, toolPath: "/tmp/macos-offload") {
-        #expect(text(new.shimDirectory + "/" + shim.name) == shim.body)
+    let written = ShimTemplates.renderAll(config: new, toolPath: "/tmp/macos-offload")
+    for shim in written {
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: new.shimDirectory + "/" + shim.name) == "/tmp/macos-offload")
     }
     // 0.3.3 wrote no marker line.
     let legacy = "#!/bin/zsh\nset -euo pipefail\n\nexec /tmp/tool wrap-simctl --root \(old.root.shellQuoted) --home \(home.shellQuoted) \"$@\""
     #expect(ShimTemplates.matchesInstalled(legacy, name: "simctl", config: new))
 
     let path = new.shimDirectory + "/simctl"
-    let ours = try #require(text(path))
+    let ours = try #require(written.first { $0.name == "simctl" }).body
     let injected = ours.replacingOccurrences(of: "--root /tmp/new", with: "--root /tmp/new; touch /tmp/x; true")
     let otherHome = ours.replacingOccurrences(of: "--home \(home)", with: "--home /Users/somebody")
     for changed in [ours + "\necho edited", injected, otherHome] {
+        try FileManager.default.removeItem(atPath: path)
         try put(changed, at: path)
         #expect(throws: CommandError.self) { try shims.installShims(config: old, toolPath: "/tmp/macos-offload", dryRun: false) }
         #expect(text(path) == changed)
@@ -350,9 +352,12 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
             ? ProcessResult(exitCode: 0, stdout: "Volume UUID: SSD\nMount Point: \(current.root)\n", stderr: "") : nil
     }
     let shims = StorageActions(runner: runner)
-    _ = try shims.installShims(config: configured, toolPath: "/tmp/macos-offload", dryRun: false)
-    _ = try shims.installShims(config: current, toolPath: "/tmp/macos-offload", dryRun: false)
-    #expect(text(home + "/.local/bin/simctl")?.contains(configured.root) == true)
+    // Links carry no root. Only a script in another folder does.
+    for root in [configured.root, current.root] {
+        let place = StorageConfig(root: root, home: home, shimDirectory: home + "/other")
+        _ = try shims.installShims(config: place, toolPath: "/tmp/macos-offload", dryRun: false)
+    }
+    #expect(text(home + "/other/simctl")?.contains(configured.root) == true)
 
     _ = try MountActions(runner: runner, state: FakeMountState(), reserve: SpaceReserve(freeBytes: { _ in 0 }))
         .install(config: current, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false)

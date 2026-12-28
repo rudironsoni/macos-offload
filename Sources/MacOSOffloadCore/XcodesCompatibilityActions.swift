@@ -5,12 +5,16 @@ public struct XcodesCompatibilityActions {
     let runner: CommandRunning
     let fileManager: FileManager
     let environment: [String: String]
+    /// Runs a tool with the terminal attached, so that it can ask for a sign-in itself.
+    let attached: (String, [String], [String: String]) throws -> Int32
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),
         fileManager: FileManager = .default,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        attached: ((String, [String], [String: String]) throws -> Int32)? = nil
     ) {
+        self.attached = attached ?? { try SystemCommandRunner().runAttached($0, arguments: $1, environment: $2) }
         self.runner = runner
         self.fileManager = fileManager
         self.environment = environment
@@ -66,6 +70,9 @@ public struct XcodesCompatibilityActions {
         let directory = (try? config.appsDirectory()) ?? config.xcodeRoot
         var checks = [pathExists(directory, label: "External Xcode applications directory exists")]
         checks.append(xcodesExecutableCheck(requireXcodes: requireXcodes))
+        let aria2 = findExecutable("aria2c")
+        checks.append(DoctorCheck(aria2 == nil ? .warn : .pass, "aria2 downloads straight to the SSD",
+                                  detail: aria2 ?? "Without it xcodes keeps a running download on the internal disk. Run brew install aria2"))
         checks += XcodesSettings(config: config, runner: runner).checks(strict: strict)
         checks.append(xcodesDirectoryEnvironmentCheck(expectedDirectory: directory, strict: strict))
         checks.append(xcodeSelectCheck(expectedDirectory: directory, strict: strict))

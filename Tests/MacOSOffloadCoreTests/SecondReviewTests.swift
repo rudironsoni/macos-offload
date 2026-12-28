@@ -113,13 +113,15 @@ private func fakeXcode(at path: String) throws {
         for (name, body) in bodies { try put(body, at: config.shimDirectory + "/" + name, mode: 0o755) }
         let shims = StorageActions(runner: EngineRunner())
         _ = try shims.installShims(config: config, toolPath: "/opt/homebrew/bin/macos-offload", dryRun: false)
-        for shim in ShimTemplates.renderAll(config: config, toolPath: "/opt/homebrew/bin/macos-offload") {
-            #expect(text(config.shimDirectory + "/" + shim.name) == shim.body)
+        for name in bodies.keys {
+            let path = config.shimDirectory + "/" + name
+            #expect(try FileManager.default.destinationOfSymbolicLink(atPath: path) == "/opt/homebrew/bin/macos-offload")
         }
         // The path in an old shim is no way around the comparison.
         let path = config.shimDirectory + "/simctl"
         for changed in [bodies["simctl"]! + "\necho edited",
                         bodies["simctl"]!.replacingOccurrences(of: "exec ", with: "touch /tmp/x; exec ")] {
+            try FileManager.default.removeItem(atPath: path)
             try put(changed, at: path)
             #expect(throws: CommandError.self) {
                 try shims.installShims(config: config, toolPath: "/opt/homebrew/bin/macos-offload", dryRun: false)
@@ -199,13 +201,13 @@ func failedAdoptionAndImportRemoveOrNameTheirCopy(_ keeps: Bool) throws {
     #expect(text(oldApp + "/part") == "part" && text(oldImage) == "part")
 
     // They can be the reason that a new copy does not fit. A sparse file asks for too much.
-    let huge = config.home + "/Huge.dmg"
+    let huge = config.home + "/Huge.app"
     defer { try? FileManager.default.removeItem(atPath: huge) }
-    try put("", at: huge)
-    try #require(truncate(huge, 1 << 50) == 0)
-    try FileManager.default.removeItem(atPath: config.runtimeInstallers + "/Runtime.dmg")
-    let failure = #expect(throws: CommandError.self) { try tool.importRuntime(huge, config: config, dryRun: true) }
-    #expect(failure?.exitCode == 73 && failure?.message.contains(oldImage) == true)
+    try fakeXcode(at: huge)
+    try put("", at: huge + "/huge")
+    try #require(truncate(huge + "/huge", 1 << 50) == 0)
+    let failure = #expect(throws: CommandError.self) { try tool.adopt(huge, config: config, dryRun: true) }
+    #expect(failure?.exitCode == 73 && failure?.message.contains(oldApp) == true)
 }
 
 @Test func failedDownloadNamesWhatItLeftOnTheDisk() throws {
