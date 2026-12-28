@@ -1,0 +1,360 @@
+import Foundation
+import Testing
+@testable import MacOSOffloadCore
+
+/// A Mac with a login value and one shell file. zsh runs for real, the rest is made up.
+private struct XcodesWorld {
+    let config: StorageConfig
+    let login: LockedBox<String>
+    let zdotdir: LockedBox<String>
+    let runner: EngineRunner
+    var settings: XcodesSettings { XcodesSettings(config: config, runner: runner) }
+    var rc: String { config.home + "/.zshrc" }
+
+    init(login prior: String = "") throws {
+        config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+        let login = LockedBox(prior)
+        let zdotdir = LockedBox("")
+        self.login = login
+        self.zdotdir = zdotdir
+        runner = EngineRunner { exe, args in
+            if exe == "/usr/bin/env" { return ProcessResult(exitCode: 0, stdout: zdotdir.value + "\n", stderr: "") }
+            guard exe == "/bin/launchctl" else { return nil }
+            switch args.first {
+            case "getenv": return ProcessResult(exitCode: 0, stdout: login.value, stderr: "")
+            case "setenv": login.update { $0 = args.last ?? "" }
+            case "unsetenv": login.update { $0 = "" }
+            default: break
+            }
+            return nil
+        }
+        try FileManager.default.createDirectory(atPath: config.xcodeRoot, withIntermediateDirectories: true)
+    }
+
+    func unplug() throws { try FileManager.default.moveItem(atPath: config.root, toPath: config.root + ".away") }
+    func plug(at root: String? = nil) throws { try FileManager.default.moveItem(atPath: config.root + ".away", toPath: root ?? config.root) }
+
+    /// What a new shell gets. `launchctl` in the block is replaced by the made up value.
+    func shell(inherited: String? = nil, file: String? = nil) throws -> String {
+        let body = try String(contentsOfFile: file ?? rc, encoding: .utf8).replacingOccurrences(of: "/bin/launchctl", with: "fake")
+        let script = config.home + "/test.zsh"
+        try "fake() { print -r -- \(login.value.shellQuoted) }\n\(body)\nprint -r -- \"${XCODES_DIRECTORY-unset}|${offload_dir-clean}\"\n"
+            .write(toFile: script, atomically: true, encoding: .utf8)
+        let result = try SystemCommandRunner().run("/usr/bin/env", arguments: ["-i"] + (inherited.map { ["XCODES_DIRECTORY=" + $0] } ?? [])
+            + ["/bin/zsh", "-f", script], environment: [:])
+        #expect(result.stderr.isEmpty, "\(result.stderr)")
+        return result.stdout.trimmingCharacters(in: .newlines)
+    }
+}
+
+private func block(_ directory: String) -> String {
+    "\n# >>> macos-offload XCODES_DIRECTORY >>>\nexport XCODES_DIRECTORY=\(directory.shellQuoted)\n# <<< macos-offload XCODES_DIRECTORY <<<\n"
+}
+
+// MARK: - login value
+
+@Test(arguments: ["", "/Applications/Mine"])
+func theLoginValueFollowsTheDisk(_ prior: String) throws {
+    let w = try XcodesWorld(login: prior)
+    _ = try w.settings.configure(shell: false, app: false, dryRun: false)
+    #expect(w.login.value == w.config.xcodeRoot)
+    try w.unplug()
+    for _ in 0..<2 { try w.settings.refresh() }
+    #expect(w.login.value == prior)
+    // A value that the user set while the disk was away is not ours to clear.
+    w.login.update { $0 = "/elsewhere" }
+    try w.settings.refresh()
+    #expect(w.login.value == "/elsewhere")
+
+    try w.plug()
+    try w.settings.refresh()
+    #expect(w.login.value == w.config.xcodeRoot)
+    try w.unplug()
+    try w.settings.refresh()
+    _ = try w.settings.remove(dryRun: false)
+    #expect(w.login.value == prior)
+}
+
+@Test func theLoginValueFollowsARenamedDiskAndIsClearedAfterIt() throws {
+    let w = try XcodesWorld()
+    _ = try w.settings.configure(shell: true, app: false, dryRun: false)
+    let moved = w.config.replacingRoot(w.config.root + " 1")
+    try w.unplug()
+    try w.plug(at: moved.root)
+    let there = XcodesSettings(config: moved, runner: w.runner)
+    try there.refresh()
+    #expect(w.login.value == moved.xcodeRoot)
+    #expect(try w.shell(inherited: w.config.xcodeRoot) == moved.xcodeRoot + "|clean")
+    // The same command again is fine there, and the block does not need to change.
+    _ = try there.configure(shell: true, app: false, dryRun: false)
+    #expect(there.checks(strict: false).first { $0.label.contains(".zshrc") }?.status == .pass)
+    // Unplugged from there. The saved root is asked again.
+    try FileManager.default.moveItem(atPath: moved.root, toPath: w.config.root + ".away")
+    try w.settings.refresh()
+    #expect(w.login.value.isEmpty)
+}
+
+// MARK: - .zshrc
+
+@Test func theShellBlockIsSilentWithoutTheDisk() throws {
+    let w = try XcodesWorld()
+    try "export KEEP=1\n".write(toFile: w.rc, atomically: true, encoding: .utf8)
+    _ = try w.settings.configure(shell: true, app: false, dryRun: false)
+    #expect(try w.shell() == w.config.xcodeRoot + "|clean")
+    // Before the agent has set the login value, and with it.
+    w.login.update { $0 = "" }
+    #expect(try w.shell() == w.config.xcodeRoot + "|clean")
+    try w.unplug()
+    #expect(try w.shell() == "unset|clean")
+    // A terminal that was opened before the unplug hands on the old value.
+    #expect(try w.shell(inherited: w.config.xcodeRoot) == "unset|clean")
+    #expect(try w.shell(inherited: "/Applications") == "/Applications|clean")
+    _ = try w.settings.remove(dryRun: false)
+    #expect(try String(contentsOfFile: w.rc, encoding: .utf8) == "export KEEP=1\n")
+}
+
+@Test func anOldShellBlockIsReplacedOnceAndOnlyWhenItIsOurs() throws {
+    let w = try XcodesWorld()
+    let old = block(w.config.xcodeRoot)
+    // As 0.3.3 left it: no new fields in the record.
+    let record = w.config.applicationSupportDirectory + "/xcodes-settings.json"
+    func start(_ text: String) throws {
+        try FileManager.default.createDirectory(atPath: w.config.applicationSupportDirectory, withIntermediateDirectories: true)
+        let saved: [String: Any] = ["installed": w.config.xcodeRoot, "block": old, "createdShellFile": false]
+        try JSONSerialization.data(withJSONObject: saved).write(to: URL(fileURLWithPath: record))
+        try text.write(toFile: w.rc, atomically: true, encoding: .utf8)
+    }
+    try start("a=1\n\(old)b=2\n")
+    #expect(w.settings.checks(strict: false).contains { $0.status == .warn && $0.humanLine.contains("install-profile --shell") })
+    _ = try w.settings.configure(shell: true, app: false, dryRun: false)
+    let text = try String(contentsOfFile: w.rc, encoding: .utf8)
+    #expect(!text.contains(old) && text.hasPrefix("a=1\n") && text.hasSuffix("b=2\n"))
+    #expect(text.components(separatedBy: "# >>> macos-offload XCODES_DIRECTORY >>>").count == 2)
+    _ = try w.settings.configure(shell: true, app: false, dryRun: false)
+    #expect(try String(contentsOfFile: w.rc, encoding: .utf8) == text)
+    _ = try w.settings.remove(dryRun: false)
+    #expect(try String(contentsOfFile: w.rc, encoding: .utf8) == "a=1\nb=2\n")
+
+    // A later failure puts the old block back.
+    try start("a=1\n" + old)
+    var undo: (() throws -> Void)?
+    _ = try w.settings.configure(shell: true, app: false, dryRun: false) { undo = $0 }
+    try undo?()
+    #expect(try String(contentsOfFile: w.rc, encoding: .utf8) == "a=1\n" + old)
+
+    let edited = "a=1\n" + old.replacingOccurrences(of: "export", with: "typeset -x")
+    try start(edited)
+    #expect(throws: CommandError.self) { try w.settings.configure(shell: true, app: false, dryRun: false) }
+    #expect(try String(contentsOfFile: w.rc, encoding: .utf8) == edited)
+}
+
+@Test func theShellBlockGoesWhereZshReadsIt() throws {
+    let w = try XcodesWorld()
+    let folder = try engineTemporaryDirectory()
+    w.zdotdir.update { $0 = folder }
+    _ = try w.settings.configure(shell: true, app: false, dryRun: false)
+    #expect(!FileManager.default.fileExists(atPath: w.rc))
+    #expect(try w.shell(file: folder + "/.zshrc") == w.config.xcodeRoot + "|clean")
+    // The setting changed later. The block is still found, and doctor says what to do.
+    w.zdotdir.update { $0 = "" }
+    let check = try #require(w.settings.checks(strict: false).first { $0.label.contains(".zshrc") })
+    #expect(check.status == .warn && check.humanLine.contains("uninstall-profile"))
+    _ = try w.settings.remove(dryRun: false)
+    #expect(!FileManager.default.fileExists(atPath: folder + "/.zshrc"))
+}
+
+@Test func doctorSaysHowToMoveTheXcodesAppFolders() throws {
+    let w = try XcodesWorld()
+    let app = LockedBox<[String: String]>([:])
+    let runner = EngineRunner { exe, args in
+        guard exe == "/usr/bin/defaults" else { return nil }
+        if args.first == "write" { app.update { $0[args[2]] = args.last } }
+        let data = try? PropertyListSerialization.data(fromPropertyList: app.value, format: .xml, options: 0)
+        return ProcessResult(exitCode: 0, stdout: String(decoding: data ?? Data(), as: UTF8.self), stderr: "")
+    }
+    _ = try XcodesSettings(config: w.config, runner: runner).configure(shell: false, app: true, dryRun: false)
+    let moved = w.config.replacingRoot(w.config.root + " 1")
+    try w.unplug()
+    try w.plug(at: moved.root)
+    let there = XcodesSettings(config: moved, runner: runner)
+    func check() -> DoctorCheck? { there.checks(strict: false).first { $0.label.contains("Xcodes.app") } }
+    #expect(check()?.status == .fail && check()?.humanLine.contains("xcodes install-profile --app") == true)
+    try there.refresh()
+    _ = try there.configure(shell: false, app: true, dryRun: false)
+    #expect(app.value["installPath"] == moved.xcodeRoot && check()?.status == .pass)
+}
+
+// MARK: - runtimes
+
+private func lab() throws -> (config: StorageConfig, bin: String) {
+    (StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory()), try engineTemporaryDirectory())
+}
+
+@Test(arguments: [("iOS 18.0", "iOS", "18.0"), ("ios 26.2", "iOS", "26.2"), ("tvOS 18", "tvOS", "18"), ("watchOS 11.1", "watchOS", "11.1"), ("visionOS 2.0", "visionOS", "2.0")])
+func newRuntimesAreDownloadedByXcodeItself(_ version: String, _ platform: String, _ number: String) throws {
+    let (config, bin) = try lab()
+    let calls = LockedBox<[(String, [String], [String: String])]>([])
+    let tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin, "HOME": "/Users/someone"]) { exe, args, env in
+        calls.update { $0.append((exe, args, env)) }
+        try Data().write(to: URL(fileURLWithPath: args[3] + "/Runtime Name.dmg"))
+        return 0
+    }
+    let plan = try tool.download(version, config: config, runtime: true, dryRun: true, cache: bin, freeBytes: { _ in .max })
+    #expect(plan.contains { $0.contains("/usr/bin/xcodebuild -downloadPlatform \(platform) -exportPath") && $0.contains("-buildVersion \(number)") })
+    #expect(calls.value.isEmpty && !FileManager.default.fileExists(atPath: config.runtimeInstallers))
+
+    // No xcodes and no aria2 here, and neither is needed.
+    let done = try tool.download(version, config: config, runtime: true, dryRun: false, cache: bin, freeBytes: { _ in .max })
+    let call = try #require(calls.value.first)
+    #expect(call.0 == "/usr/bin/xcodebuild")
+    #expect(call.1.prefix(3) == ["-downloadPlatform", platform, "-exportPath"] && call.1.suffix(2) == ["-buildVersion", number])
+    #expect(call.1[3].hasPrefix(config.runtimeInstallers + "/"))
+    // Apple's tool signs in and keeps its settings as always. Only its temporary files move.
+    #expect(call.2["TMPDIR"] == config.tmp + "/" && call.2["HOME"] == "/Users/someone")
+    #expect(done.contains { $0.contains("xcodebuild -importPlatform") && $0.contains("/Runtime\\ Name.dmg") || $0.contains("/Runtime Name.dmg'") })
+}
+
+@Test(arguments: ["iOS 17.5", "watchOS 10.0", "visionOS 1.2", "iOS 18.0 beta", "iOS", "27.0"])
+func otherRuntimesStillComeFromXcodes(_ version: String) throws {
+    let (config, bin) = try lab()
+    for name in ["xcodes", "aria2c"] {
+        try "#!/bin/sh\n".write(toFile: bin + "/" + name, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin + "/" + name)
+    }
+    let calls = LockedBox<[String]>([])
+    let tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin]) { exe, args, _ in
+        calls.update { $0.append(([exe] + args.prefix(3)).joined(separator: " ")) }
+        return 0
+    }
+    _ = try tool.download(version, config: config, runtime: true, dryRun: false, cache: bin, freeBytes: { _ in .max })
+    #expect(calls.value == ["\(bin)/xcodes runtimes download \(version)"])
+}
+
+@Test func aFailedAppleDownloadKeepsItsExitCodeAndNamesTheTool() throws {
+    let (config, bin) = try lab()
+    let leaves = LockedBox(false)
+    let tool = XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin]) { _, args, _ in
+        if leaves.value { try Data().write(to: URL(fileURLWithPath: args[3] + "/part")) }
+        return 70
+    }
+    func download() throws { _ = try tool.download("iOS 26.0", config: config, runtime: true, dryRun: false, cache: bin, freeBytes: { _ in .max }) }
+    let clean = #expect(throws: ExitRequested.self) { try download() }
+    #expect(clean?.code == 70)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: config.runtimeInstallers).isEmpty)
+    leaves.update { $0 = true }
+    let partial = #expect(throws: CommandError.self) { try download() }
+    #expect(partial?.exitCode == 70 && partial?.message.hasPrefix("xcodebuild stopped") == true)
+}
+
+@Test func anInstallerOnTheSameVolumeNeedsNoSpace() throws {
+    let (config, _) = try lab()
+    let source = config.root + "/Huge.dmg"
+    try Data("image".utf8).write(to: URL(fileURLWithPath: source))
+    try #require(truncate(source, 1 << 50) == 0)
+    defer { try? FileManager.default.removeItem(atPath: source) }
+    let plan = try XcodesCompatibilityActions(runner: EngineRunner()).importRuntime(source, config: config, dryRun: true)
+    #expect(plan.contains { $0.contains("Clone") })
+    #expect(plan.contains { $0.contains("not tested with a real Apple runtime") })
+}
+
+@Test func aSecondRuntimeImageNamesTheSteps() throws {
+    let (config, _) = try lab()
+    let source = config.home + "/New.dmg"
+    try "new".write(toFile: source, atomically: true, encoding: .utf8)
+    let tool = XcodesCompatibilityActions(runner: EngineRunner())
+    let first = try tool.importRuntime(source, config: config, dryRun: false)
+    #expect(first.contains { $0.contains("mounts install --profile yolo --only runtime-image") })
+    func refusal(_ ids: [String]?) throws -> String {
+        try ids.map {
+            try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: config.root, volumeUUID: "local:" + config.root, components: $0),
+                                          config: config, fileManager: .default)
+        }
+        return #expect(throws: CommandError.self) { try tool.importRuntime(source, config: config, dryRun: false) }?.message ?? ""
+    }
+    let none = try refusal(nil)
+    #expect(none.contains(config.runtimeInstallers + "/Runtime.dmg") && none.contains("runtime-import") && !none.contains("mounts uninstall"))
+    #expect(try refusal(["devices", "runtime-image"]).contains("macos-offload mounts uninstall --only runtime-image"))
+    // It is the whole install, and --only does not remove the last component.
+    let only = try refusal(["runtime-image"])
+    #expect(only.contains("macos-offload mounts uninstall") && !only.contains("uninstall --only"))
+    #expect(try String(contentsOfFile: config.runtimeInstallers + "/Runtime.dmg", encoding: .utf8) == "new")
+}
+
+@Test func untestedComponentsSaySo() {
+    for id in ["runtimes", "runtime-image", "xcode-apps"] {
+        #expect(Components.all.first { $0.id == id }?.title.contains("experimental, not tested with a real") == true, "\(id)")
+    }
+}
+
+// MARK: - adopt
+
+private func xcode(at path: String, build: String = "27000") throws {
+    try FileManager.default.createDirectory(atPath: path + "/Contents/Developer", withIntermediateDirectories: true)
+    let info = ["CFBundleIdentifier": "com.apple.dt.Xcode", "CFBundleShortVersionString": "27", "CFBundleVersion": build]
+    try PropertyListEncoder().encode(info).write(to: URL(fileURLWithPath: path + "/Contents/Info.plist"))
+}
+
+private final class TrashFiles: FileManager, @unchecked Sendable {
+    let trashed = LockedBox<[String]>([])
+    override func trashItem(at url: URL, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?) throws {
+        trashed.update { $0.append(url.path) }
+        try removeItem(at: url)
+    }
+}
+
+@Test func adoptSaysWhyTheOriginalStaysAndFinishesLater() throws {
+    let (config, _) = try lab()
+    let app = config.home + "/Xcode 27.app"
+    try xcode(at: app)
+    let selected = LockedBox(app + "/Contents/Developer")
+    let runner = EngineRunner { exe, _ in exe == "/usr/bin/xcode-select" ? ProcessResult(exitCode: 0, stdout: selected.value + "\n", stderr: "") : nil }
+    let files = TrashFiles()
+    func adopt(_ environment: [String: String] = [:], confirm: ((String) -> Bool)? = { _ in true }) throws -> String {
+        try XcodesCompatibilityActions(runner: runner, fileManager: files, environment: environment)
+            .adopt(app, config: config, dryRun: false, confirmRemoval: confirm).joined(separator: "\n")
+    }
+    let again = "macos-offload xcodes adopt \(app.shellQuoted)"
+    let inUse = try adopt()
+    #expect(inUse.contains(XcodesCompatibilityActions.recovery) && inUse.contains(again))
+    #expect(FileManager.default.fileExists(atPath: config.xcodeRoot + "/Xcode 27.app"))
+    selected.update { $0 = "/Library/Developer/CommandLineTools" }
+    let variable = try adopt(["DEVELOPER_DIR": app])
+    #expect(variable.contains("unset DEVELOPER_DIR") && variable.contains(again) && variable.contains("already"))
+    #expect(try adopt(confirm: { _ in false }).contains(again))
+    #expect(files.trashed.value.isEmpty)
+
+    let done = try adopt()
+    #expect(files.trashed.value == [app] && done.contains("Empty the Trash"))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: config.xcodeRoot) == ["Xcode 27.app"])
+}
+
+@Test func adoptNeverTrustsADifferentCopy() throws {
+    let (config, _) = try lab()
+    let app = config.home + "/Xcode.app"
+    let dest = config.xcodeRoot + "/Xcode.app"
+    try xcode(at: app)
+    try xcode(at: dest, build: "26000")
+    let files = TrashFiles()
+    let bad = LockedBox(false)
+    let runner = EngineRunner { exe, args in
+        exe == "/usr/bin/codesign" && bad.value && args.last == dest ? ProcessResult(exitCode: 1, stdout: "", stderr: "bad") : nil
+    }
+    let tool = XcodesCompatibilityActions(runner: runner, fileManager: files, environment: [:])
+    #expect(throws: CommandError.self) { try tool.adopt(app, config: config, dryRun: false) { _ in true } }
+    try xcode(at: dest)
+    bad.update { $0 = true }
+    #expect(throws: CommandError.self) { try tool.adopt(app, config: config, dryRun: false) { _ in true } }
+    #expect(files.trashed.value.isEmpty)
+}
+
+@Test func doctorWarnsWithoutAria2() throws {
+    let (config, bin) = try lab()
+    func check() -> DoctorCheck? {
+        XcodesCompatibilityActions(runner: EngineRunner(), environment: ["PATH": bin]).doctor(config: config, requireXcodes: false, strict: false)
+            .checks.first { $0.label.contains("aria2") }
+    }
+    #expect(check()?.status == .warn && check()?.humanLine.contains("brew install aria2") == true)
+    try "#!/bin/sh\n".write(toFile: bin + "/aria2c", atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin + "/aria2c")
+    #expect(check()?.status == .pass)
+}

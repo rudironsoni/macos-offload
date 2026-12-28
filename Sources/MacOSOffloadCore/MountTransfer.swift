@@ -293,7 +293,7 @@ extension MountActions {
                 }
                 try journal.finish(config)
                 plans += ToolLaunchers(config: given, ids: ids).remove()
-                if remaining.isEmpty { plans += ShellSettings.remove(config: given, runner: runner) }
+                if remaining.isEmpty { plans += StorageActions.removeShims(config: given) + ShellSettings.remove(config: given, runner: runner) }
             } catch {
                 try failAndUndo(error, journal, config)
             }

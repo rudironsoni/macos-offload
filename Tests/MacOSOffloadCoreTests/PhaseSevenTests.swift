@@ -117,7 +117,9 @@ private func sevenConfig() throws -> StorageConfig {
     valid.update { $0 = true }
     _ = try tool.adopt(source, config: c, dryRun: false)
     #expect(FileManager.default.fileExists(atPath: source) && FileManager.default.fileExists(atPath: dest))
-    #expect(throws: CommandError.self) { try tool.adopt(source, config: c, dryRun: false) }
+    // Again finds the same copy and keeps both.
+    _ = try tool.adopt(source, config: c, dryRun: false)
+    #expect(FileManager.default.fileExists(atPath: source) && FileManager.default.fileExists(atPath: dest))
     #expect(runner.commands.filter { $0.contains("codesign") }.count >= 3)
 }
 

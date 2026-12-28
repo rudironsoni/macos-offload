@@ -45,7 +45,7 @@ public struct MountActions {
     private let images: DiskImageTool
     private let releaser: ImageReleasing
     private let reserve: SpaceReserve
-    private let probe: MountProbing
+    let probe: MountProbing
     /// The used bytes of the volume at a mount point. Nil when none is mounted there.
     var volumeUse: @Sendable (String) -> Int64? = VolumeUse.used
     /// Called before each long copy.
@@ -269,7 +269,7 @@ public struct MountActions {
         guard (try? MountOperation.requireClear(config)) != nil,
               let snapshot = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager),
               snapshot.state == .ready, snapshot.lastError == nil,
-              let current = try? resolvedConfig(config),
+              let current = try? quickConfig(config),
               let mounts = try? ManagedMounts.installed(config: current, fileManager: fileManager),
               (try? verifiedMountedIDs(mounts: mounts)) != nil else { return false }
         return !mounts.contains { probe.isDead(mountPoint: $0.mountPoint) }
@@ -723,7 +723,7 @@ public struct MountActions {
                 }
                 var actions = try scope == .system ? uninstallAll() : retiringLegacyAgents(config, dryRun: dryRun, uninstallAll)
                 try journal?.finish(config)
-                if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() + ShellSettings.remove(config: config, runner: runner) }
+                if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() + StorageActions.removeShims(config: config) + ShellSettings.remove(config: config, runner: runner) }
                 return actions
             } catch {
                 guard journal != nil else { throw error }

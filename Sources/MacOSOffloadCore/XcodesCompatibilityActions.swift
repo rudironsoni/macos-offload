@@ -5,12 +5,16 @@ public struct XcodesCompatibilityActions {
     let runner: CommandRunning
     let fileManager: FileManager
     let environment: [String: String]
+    /// Runs a tool with the terminal attached, so that it can ask for a sign-in itself.
+    let attached: (String, [String], [String: String]) throws -> Int32
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),
         fileManager: FileManager = .default,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        attached: ((String, [String], [String: String]) throws -> Int32)? = nil
     ) {
+        self.attached = attached ?? { try SystemCommandRunner().runAttached($0, arguments: $1, environment: $2) }
         self.runner = runner
         self.fileManager = fileManager
         self.environment = environment
@@ -66,9 +70,13 @@ public struct XcodesCompatibilityActions {
         let directory = (try? config.appsDirectory()) ?? config.xcodeRoot
         var checks = [pathExists(directory, label: "External Xcode applications directory exists")]
         checks.append(xcodesExecutableCheck(requireXcodes: requireXcodes))
+        let aria2 = findExecutable("aria2c")
+        checks.append(DoctorCheck(aria2 == nil ? .warn : .pass, "aria2 downloads straight to the SSD",
+                                  detail: aria2 ?? "Without it xcodes keeps a running download on the internal disk. Run brew install aria2"))
         checks += XcodesSettings(config: config, runner: runner).checks(strict: strict)
         checks.append(xcodesDirectoryEnvironmentCheck(expectedDirectory: directory, strict: strict))
         checks.append(xcodeSelectCheck(expectedDirectory: directory, strict: strict))
+        if let check = developerDirCheck() { checks.append(check) }
         checks.append(appleToolCheck(executable: "/usr/bin/xcrun", arguments: ["-f", "xcodebuild"], label: "xcrun resolves xcodebuild"))
         checks.append(appleToolCheck(executable: "/usr/bin/xcodebuild", arguments: ["-version"], label: "xcodebuild responds"))
         let profiles = (try? ManagedMounts.installed(config: config).profileArguments(config)) ?? []
@@ -115,7 +123,13 @@ public struct XcodesCompatibilityActions {
 
     func selectionWarning(_ config: StorageConfig) -> DoctorCheck? {
         let result = xcodeSelectCheck(expectedDirectory: (try? config.appsDirectory()) ?? config.xcodeRoot, strict: false)
-        return result.detail?.contains(Self.recovery) == true ? result : nil
+        return result.detail?.contains(Self.recovery) == true ? result : developerDirCheck()
+    }
+
+    /// A folder in DEVELOPER_DIR that does not exist breaks every Apple tool.
+    private func developerDirCheck() -> DoctorCheck? {
+        guard let folder = environment["DEVELOPER_DIR"], !folder.isEmpty, !fileManager.fileExists(atPath: folder) else { return nil }
+        return DoctorCheck(.fail, "DEVELOPER_DIR is not there", detail: "\(folder)\nReconnect the SSD or run: unset DEVELOPER_DIR")
     }
 
     private func xcodeSelectCheck(expectedDirectory: String, strict: Bool) -> DoctorCheck {
@@ -130,14 +144,14 @@ public struct XcodesCompatibilityActions {
                 return DoctorCheck(.fail, "xcode-select reports selected developer directory")
             }
 
-            if selected == "/Library/Developer/CommandLineTools" || selected.hasPrefix("/Applications/") && fileManager.fileExists(atPath: selected) {
+            if selected != "/Library/Developer/CommandLineTools", !fileManager.fileExists(atPath: selected) {
+                return DoctorCheck(.fail, "Selected Xcode is unavailable", detail: "\(selected)\nReconnect the SSD or run " + Self.recovery)
+            }
+            if selected == "/Library/Developer/CommandLineTools" || selected.hasPrefix("/Applications/") {
                 return DoctorCheck(.pass, "xcode-select keeps internal tools available", detail: selected)
             }
             let expectedPrefix = URL(fileURLWithPath: expectedDirectory).standardizedFileURL.path + "/"
             if selected.hasPrefix(expectedPrefix) {
-                guard fileManager.fileExists(atPath: selected) else {
-                    return DoctorCheck(.fail, "Selected Xcode is unavailable", detail: "Reconnect the SSD or run " + Self.recovery)
-                }
                 return DoctorCheck(.pass, "xcode-select uses managed Xcode apps", detail: selected)
             }
 

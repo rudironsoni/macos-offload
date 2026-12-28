@@ -3,14 +3,20 @@ import Foundation
 public struct SimulatorActions {
     private let runner: CommandRunning
     private var simctl = ["simctl"]
+    /// Throws when the simulators are on a disk that is not ready. simctl would print an empty list.
+    private var requireDevices: () throws -> Void = {}
 
-    public static func installed(home: String) throws -> SimulatorActions {
-        var actions = SimulatorActions()
+    public static func installed(home: String, runner: CommandRunning = SystemCommandRunner()) throws -> SimulatorActions {
+        var actions = SimulatorActions(runner: runner)
         let lookup = StorageConfig(root: "/", home: home)
-        guard let saved = try MountLifecycleFiles.loadConfiguration(config: lookup, fileManager: .default),
-              try Components.installedIDs(saved: saved).contains("runtime-image") else { return actions }
+        guard let saved = try MountLifecycleFiles.loadConfiguration(config: lookup, fileManager: .default) else { return actions }
+        let ids = try Components.installedIDs(saved: saved)
         let config = StorageConfig(root: saved.rootPath, home: home)
-        let mounts = MountActions()
+        let mounts = MountActions(runner: runner)
+        if ids.contains("devices") {
+            actions.requireDevices = { try mounts.requireSimulators(config) }
+        }
+        guard ids.contains("runtime-image") else { return actions }
         let current = try mounts.resolvedConfig(config)
         let runtime = Components.mounts(ids: ["runtime-image"], config: current)
         _ = try mounts.verifiedMountedIDs(mounts: runtime)
@@ -27,6 +33,7 @@ public struct SimulatorActions {
     }
 
     public func listDevices(availableOnly: Bool) throws -> String {
+        try requireDevices()
         var arguments = ["list", "devices"]
         if availableOnly {
             arguments.append("available")
@@ -61,6 +68,7 @@ public struct SimulatorActions {
         guard !name.isEmpty, !name.hasPrefix("-"), bootTimeoutSeconds > 0 else {
             throw CommandError("expected a simulator name and a positive boot timeout", exitCode: 64)
         }
+        try requireDevices()
         let output = try runSimctl(["list","devices","-j"])
         let inventory = try JSONDecoder().decode(Inventory.self, from: Data(output.utf8))
         let devices = inventory.devices.values.flatMap { $0 }
@@ -258,6 +266,7 @@ public struct SimulatorActions {
     }
 
     private func resolveDevice(name: String?, udid explicitUDID: String?) throws -> SimulatorDevice {
+        try requireDevices()
         if let explicitUDID {
             return SimulatorDevice(name: explicitUDID, udid: explicitUDID, state: "")
         }
@@ -336,6 +345,24 @@ public struct SimulatorActions {
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
         return output.isEmpty ? "simctl command failed" : output
+    }
+}
+
+private extension MountActions {
+    func requireSimulators(_ config: StorageConfig) throws {
+        do {
+            let mounts = Components.mounts(ids: ["devices"], config: try quickConfig(config))
+            _ = try verifiedMountedIDs(mounts: mounts)
+            guard let mount = mounts.first, !probe.isDead(mountPoint: mount.mountPoint) else {
+                throw CommandError("the simulator storage does not answer", exitCode: 69)
+            }
+        } catch let error as CommandError where error.exitCode == 69 {
+            throw CommandError("""
+            the simulators are stored on the external disk, and it is not ready.
+            Reason: \(error.message)
+            Connect the disk and run the command again. If it is connected: macos-offload mounts repair
+            """, exitCode: 69)
+        }
     }
 }
 

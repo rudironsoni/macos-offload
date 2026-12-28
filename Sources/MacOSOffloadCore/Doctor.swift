@@ -87,7 +87,7 @@ public struct Doctor {
         }
         let toolIDs = Set(ToolStorage.all.map(\.id))
         let onlyTools = saved?.components?.allSatisfy(toolIDs.contains) == true
-        if !onlyTools, let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(given) { checks.append(warning) }
+        if let warning = XcodesCompatibilityActions(runner: runner).selectionWarning(given) { checks.append(warning) }
         let config: StorageConfig
         do {
             config = try actions.resolvedConfig(given)
@@ -120,10 +120,11 @@ public struct Doctor {
 
         if requireShims {
             for (path, name) in [(config.xcrunShim, "xcrun"), (config.simctlShim, "simctl"), (config.xcodebuildShim, "xcodebuild")] {
-                checks.append(executableExists(path, label: "\(name) wrapper exists"))
-                if let check = shimToolCheck(path, name: name) {
-                    checks.append(check)
-                }
+                let tool = shimToolCheck(path, name: name)
+                // A link to a missing tool is there. The second check says what is wrong with it.
+                checks.append(tool?.status == .fail ? DoctorCheck(.pass, "\(name) wrapper exists", detail: path)
+                    : executableExists(path, label: "\(name) wrapper exists"))
+                if let tool { checks.append(tool) }
             }
         }
 
@@ -146,8 +147,8 @@ public struct Doctor {
     /// A shim whose tool is gone runs the real command with no check at all. That keeps
     /// builds working, and it must not look healthy.
     private func shimToolCheck(_ path: String, name: String) -> DoctorCheck? {
-        guard let body = try? String(contentsOfFile: path, encoding: .utf8),
-              let tool = ShimTemplates.toolPath(inShim: body) else {
+        let link = ToolLaunchers.isLauncher(path) ? try? fileManager.destinationOfSymbolicLink(atPath: path) : nil
+        guard let tool = link ?? (try? String(contentsOfFile: path, encoding: .utf8)).flatMap(ShimTemplates.toolPath(inShim:)) else {
             return nil
         }
         if fileManager.isExecutableFile(atPath: tool) {

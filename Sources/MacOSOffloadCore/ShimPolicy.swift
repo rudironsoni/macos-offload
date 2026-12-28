@@ -89,7 +89,12 @@ public enum ShimPolicy {
     }
 
     /// `mounts` is what this install manages. Left out, it is the default profile.
-    public static func xcodebuild(_ arguments: [String], config: StorageConfig, mounts: [ManagedMount]? = nil) -> ShimNeed {
+    public static func xcodebuild(
+        _ arguments: [String],
+        config: StorageConfig,
+        mounts: [ManagedMount]? = nil,
+        derivedData: String? = nil
+    ) -> ShimNeed {
         let words = xcodebuildWords(arguments)
         if words.contains(where: xcodebuildPassThrough.contains) {
             return .passThrough
@@ -97,14 +102,16 @@ public enum ShimPolicy {
         if words.contains(where: xcodebuildPrefers.contains) {
             return .prefersStorage
         }
-        return xcodebuildBlocker(arguments, config: config, mounts: mounts) == nil ? .prefersStorage : .requiresStorage
+        return xcodebuildBlocker(arguments, config: config, mounts: mounts, derivedData: derivedData) == nil ? .prefersStorage : .requiresStorage
     }
 
     /// For a command that builds: what ties it to the disk, or nil when nothing does.
+    /// `derivedData` is the folder that is set in Xcode, when it is not the default one.
     public static func xcodebuildBlocker(
         _ arguments: [String],
         config: StorageConfig,
-        mounts: [ManagedMount]? = nil
+        mounts: [ManagedMount]? = nil,
+        derivedData custom: String? = nil
     ) -> XcodebuildBlocker? {
         let mounts = mounts ?? ManagedMounts.user(config: config)
         // The simulators are on the disk wherever the build data goes.
@@ -116,7 +123,7 @@ public enum ShimPolicy {
         }
         // A build needs the disk when its data goes to a managed folder or to the disk. Without
         // -derivedDataPath that is Xcode's own DerivedData folder.
-        let derivedData = value(of: "-derivedDataPath", in: arguments) ?? config.mountDerivedDataMount
+        let derivedData = value(of: "-derivedDataPath", in: arguments) ?? custom ?? config.mountDerivedDataMount
         if isManagedOrOnDisk(derivedData, config: config, mounts: mounts) {
             return .buildData
         }
@@ -127,6 +134,21 @@ public enum ShimPolicy {
             }
         }
         return nil
+    }
+
+    /// What to add about simulators when the disk is away and the command does not say whether it
+    /// uses one. Nil when there is nothing to add.
+    static func simulatorHint(_ arguments: [String], config: StorageConfig, mounts: [ManagedMount]) -> String? {
+        guard isManagedOrOnDisk(config.deviceMount, config: config, mounts: mounts) else { return nil }
+        if xcodebuildWords(arguments).contains("-showdestinations") {
+            return "simulators on the external disk are not listed"
+        }
+        let unclear = values(of: "-destination", in: arguments).contains { destination in
+            let keys = destination.split(separator: ",").compactMap { $0.split(separator: "=").first }
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            return !destination.contains("platform=") && (keys.contains("id") || keys.contains("name"))
+        }
+        return unclear ? "If the destination is a simulator, connect the disk: the simulators are stored there" : nil
     }
 
     /// True when the command loads a project, and so may resolve Swift packages.
