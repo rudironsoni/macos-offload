@@ -268,6 +268,7 @@ extension XcodesCompatibilityActions {
             return PathMatching.isDescendant(developer, of: path) || PathMatching.same(developer, path)
                 ? ("xcode-select uses it", Self.recovery) : nil
         }
+        var last: [String] = []
         let kept = try obstacle() ?? ("its removal was not confirmed", nil)
         if let confirmRemoval, try obstacle() == nil, confirmRemoval(path) {
             try EjectPreparation(runner: runner).requireIdleSessions()
@@ -275,13 +276,14 @@ extension XcodesCompatibilityActions {
                 throw CommandError("Xcode changed during adoption, keeping original")
             }
             try fileManager.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
-            plan.append("Moved original to Trash. Empty the Trash to free the space")
+            plan.append("Moved original to Trash")
+            last = ["Then start the copy, build and run a simulator. Empty the Trash only when that works. That frees the space."]
         } else {
             plan.append("Original retained at \(path), because \(kept.reason)")
             plan.append("To free its space: " + (kept.step.map { $0 + ", then " } ?? "")
                 + "macos-offload xcodes adopt \(path.shellQuoted) in a terminal")
         }
-        return plan + lastSteps([(dest as NSString).lastPathComponent], config)
+        return plan + lastSteps([(dest as NSString).lastPathComponent], config) + last
     }
 
     public func importRuntime(_ source: String, config given: StorageConfig, dryRun: Bool) throws -> [String] {

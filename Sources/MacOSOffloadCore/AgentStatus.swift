@@ -152,6 +152,14 @@ extension MountActions {
 
     /// Everything on this Mac that can be wrong with or without the SSD.
     func localChecks(config: StorageConfig) -> [DoctorCheck] {
+        findLocalChecks(config: config).map { check in
+            var check = check
+            check.isAboutThisMac = true
+            return check
+        }
+    }
+
+    private func findLocalChecks(config: StorageConfig) -> [DoctorCheck] {
         let file = config.mountUserLaunchAgentPath
         var checks: [DoctorCheck] = []
         if fileManager.fileExists(atPath: file) {
@@ -178,9 +186,7 @@ extension MountActions {
     private func productChecks(_ saved: MountConfiguration, config: StorageConfig) -> [DoctorCheck] {
         var checks: [DoctorCheck] = []
         let home = config.home
-        let usesOrbStack = saved.components?.contains("orbstack") == true && VMData.hasOrbStack(home: home)
-        if usesOrbStack || VMData.isOnDisk("orbstack", home: home, root: saved.rootPath),
-           let problem = VMData.orbStackProblem(home: home) {
+        if let problem = VMData.orbStackProblem(home: home, ids: saved.components ?? [], root: saved.rootPath) {
             checks.append(DoctorCheck(.warn, problem.label, detail: problem.detail))
         }
         guard saved.components?.contains("ollama") == true,
@@ -194,7 +200,8 @@ extension MountActions {
             checks.append(DoctorCheck(.warn, "Ollama is set to another folder", detail: "OLLAMA_MODELS is set to \(path), "
                 + "but the SSD is used at \(folder). To use it, remove that setting and restart Ollama"))
         }
-        if let path = OllamaApp.models(home: home), isOther(path) {
+        // The app ignores a folder that is not there.
+        if let path = OllamaApp.models(home: home), isOther(path), fileManager.fileExists(atPath: path) {
             checks.append(DoctorCheck(.warn, "The Ollama app is set to another folder", detail: "It uses \(path), "
                 + "but the SSD is used at \(folder). To use it, choose \(folder) as the model location in the settings of the Ollama app"))
         }
@@ -319,6 +326,12 @@ enum VMData {
     }
 
     private static func orbStackApps(home: String) -> [String] { [home, ""].map { $0 + "/Applications/OrbStack.app" } }
+
+    /// Only for an install that uses OrbStack, or when its data is on the disk already.
+    static func orbStackProblem(home: String, ids: [String], root: String) -> (label: String, detail: String)? {
+        let isSelected = ids.contains("orbstack") && hasOrbStack(home: home)
+        return isSelected || isOnDisk("orbstack", home: home, root: root) ? orbStackProblem(home: home) : nil
+    }
 
     /// Why this OrbStack must not keep its data on a disk that can be unplugged. The release notes
     /// of 2.2.4 say: "Fixed disconnected data drives being replaced with an empty disk".

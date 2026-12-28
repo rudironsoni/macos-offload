@@ -519,7 +519,12 @@ private final class TrashFiles: FileManager, @unchecked Sendable {
     #expect(files.trashed.value.isEmpty)
 
     let done = try adopt()
-    #expect(files.trashed.value == [app] && done.contains("Empty the Trash"))
+    #expect(files.trashed.value == [app])
+    // In the order of the steps that setup prints: the space goes free last.
+    let order = ["Moved original to Trash", "xcodebuild -runFirstLaunch", "build and run a simulator", "Empty the Trash only when that works"]
+    let places = order.compactMap { done.range(of: $0)?.lowerBound }
+    #expect(places.count == order.count && places == places.sorted(), "\(done)")
+    #expect(done.components(separatedBy: "Empty the Trash").count == 2)
     #expect(try FileManager.default.contentsOfDirectory(atPath: config.xcodeRoot) == ["Xcode 27.app"])
 }
 

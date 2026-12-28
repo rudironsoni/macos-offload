@@ -276,8 +276,11 @@ struct CLI {
             onReboot: onReboot,
             dryRun: dryRun
         )
-        printActions(actions, verbose: verbose)
+        // The advice about open terminals is the last line.
+        let isAdvice = { (line: String) in line == MountActions.reopenTerminal }
+        printActions(actions.filter { !isAdvice($0) }, verbose: verbose)
         left.forEach { print($0) }
+        show(actions.filter(isAdvice))
     }
 
     private func daemon(arguments: inout Arguments) throws {
@@ -451,18 +454,21 @@ struct CLI {
             onReboot: onReboot,
             dryRun: dryRun
         )
-        printActions(actions, verbose: verbose)
+        // The advice about open terminals is the last line.
+        let isAdvice = { (line: String) in line == MountActions.reopenTerminal }
+        printActions(actions.filter { !isAdvice($0) }, verbose: verbose)
         left.forEach { print($0) }
+        show(actions.filter(isAdvice))
     }
 
     /// Lists what can be moved to the disk, and what this install has.
     private func components(arguments: inout Arguments) throws {
         let json = arguments.popFlag("--json")
         let explicitHome = arguments.popOption("--home")
-        _ = arguments.popOption("--root")
+        let root = arguments.popOption("--root")
         try arguments.rejectUnknown()
-        // The list does not depend on the root: no disk is needed to print it.
-        let config = StorageConfig(root: "/Volumes/ExternalDisk", home: explicitHome ?? NSHomeDirectory())
+        // No disk is needed to print the list. With one the notes also know its files.
+        let config = StorageConfig(root: root ?? "/Volumes/ExternalDisk", home: explicitHome ?? NSHomeDirectory())
         let statuses = try MountActions().componentStatuses(config: config)
         if json {
             let encoder = JSONEncoder()

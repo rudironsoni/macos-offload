@@ -421,8 +421,7 @@ private let onlyCopy = "These files are then only on the SSD:"
         #expect(lines.contains { $0.contains("These files are not copied") && $0.contains("download or build them again") }, place)
         #expect(lines.contains { $0.contains("macos-offload tools import ID PATH") }, place)
         #expect(lines.contains { $0.contains("macos-offload tools import pip \(pip.shellQuoted)") }, place)
-        // The folder of go on the SSD has another layout.
-        #expect(!lines.contains { $0.contains("tools import go") }, place)
+        #expect(lines.contains { $0.contains("macos-offload tools import go \((world.config.home + "/go/pkg/mod").shellQuoted)") }, place)
     }
     check(try setupLines(world), "setup")
     // An optional one is only deleted when it is chosen.

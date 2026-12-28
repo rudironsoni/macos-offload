@@ -102,7 +102,7 @@ struct OldCaches {
         ("homebrew", "Library/Caches/Homebrew"), ("cargo", ".cargo/registry"), ("cargo", ".cargo/git"), ("uv", ".cache/uv"),
         ("go", "Library/Caches/go-build"), ("go", "go/pkg/mod"), ("pip", "Library/Caches/pip"),
         ("swiftpm", "Library/Caches/org.swift.swiftpm"), ("bun", ".bun/install/cache"),
-        ("gradle", ".gradle/caches"), ("gradle", ".gradle/wrapper/dists"), ("npm", ".npm/_cacache")
+        ("gradle", ".gradle/caches"), ("gradle", ".gradle/wrapper/dists"), ("cocoapods", "Library/Caches/CocoaPods"), ("npm", ".npm/_cacache")
     ]
 
     func find(_ ids: [String]) -> [Folder] {
@@ -137,14 +137,12 @@ struct OldCaches {
         } catch { return "it cannot be read" }
     }
 
-    /// Whose cache has the same layout as the folder on the SSD. Of npm it is the folder above.
-    private static let importable = ["homebrew", "uv", "pip", "swiftpm", "bun", "npm"]
-
     /// What to know before the first cache is deleted. `tools import` only fills an empty folder.
-    func keepAdvice(_ folders: [Folder], isEmpty: (String) -> Bool) -> [String] {
+    func keepAdvice(_ folders: [Folder], canImport: (Folder) -> Bool) -> [String] {
         guard !folders.isEmpty else { return [] }
         let home = PathMatching.same(config.home, NSHomeDirectory()) ? "" : " --home " + config.home.shellQuoted
-        let commands = folders.filter { Self.importable.contains($0.id) && isEmpty($0.id) }.map { folder -> String in
+        let commands = folders.filter(canImport).map { folder -> String in
+            // The store of npm is the folder above its cache.
             let source = folder.id == "npm" ? (folder.path as NSString).deletingLastPathComponent : folder.path
             return "  macos-offload tools import \(folder.id) \(source.shellQuoted)" + home
         }
@@ -163,6 +161,9 @@ struct OldCaches {
         if folder.id == "cargo", ToolStorage.cargoSettingsHaveRelativePath(home: config.home) {
             return "~/.cargo has settings with relative paths, so cargo still uses it for projects outside your home"
         }
+        if folder.id == "cocoapods", ToolStorage.podSettingsNameCache(home: config.home) {
+            return "~/.cocoapods/config.yaml sets the cache folder, so pod can still use it"
+        }
         return try EjectPreparation(runner: actions.runner).user(of: folder.path, tools: Self.programs[folder.id] ?? []).map {
             "\($0) uses it. Quit it and run macos-offload tools clean"
         }
@@ -172,6 +173,7 @@ struct OldCaches {
     private static let programs = [
         "homebrew": ["brew", "brew.rb"], "cargo": ["cargo", "rustc"], "uv": ["uv", "uvx"], "go": ["go"], "pip": ["pip", "pip3"],
         "swiftpm": ["swift-build", "swift-package", "swift-run", "swift-test"], "bun": ["bun", "bunx"], "gradle": ["gradle", "gradlew"],
+        "cocoapods": ["pod"],
         "npm": ["npm", "npx", "npm-cli.js", "npx-cli.js"]
     ]
 
@@ -201,10 +203,7 @@ struct OldCaches {
                 } catch { lines.append("Warning: could not delete all of the old \(what): \(actions.describe(error))") }
             }
             if dryRun {
-                lines += keepAdvice(found) { id in
-                    guard let path = try? ready.first(where: { $0.id == id })?.directory(current, saved) else { return false }
-                    return (try? StorageTransfer.entries(path))?.isEmpty == true
-                }
+                lines += keepAdvice(found) { actions.canImport($0, current, saved) }
             }
             return lines.isEmpty ? ["No old caches to delete"] : lines
         }
@@ -245,9 +244,9 @@ struct ShellSettings {
     }
 
     /// Also from ~/.zshrc, because the setting can be newer than the block.
-    static func remove(config: StorageConfig, runner: CommandRunning) -> [String] {
-        let other = folder(config: config, runner: runner).map { ShellSettings(config: config, folder: $0).remove() } ?? []
-        return ShellSettings(config: config).remove() + other
+    static func remove(config: StorageConfig, runner: CommandRunning, dryRun: Bool = false) -> [String] {
+        let other = folder(config: config, runner: runner).map { ShellSettings(config: config, folder: $0).remove(dryRun: dryRun) } ?? []
+        return ShellSettings(config: config).remove(dryRun: dryRun) + other
     }
     private static let start = "# >>> macos-offload >>>"
     private static let end = "# <<< macos-offload <<<"
@@ -314,12 +313,12 @@ struct ShellSettings {
         try save(text)
     }
 
-    func remove() -> [String] {
+    func remove(dryRun: Bool = false) -> [String] {
         do {
             var text = try text()
             guard let range = try range(in: text) else { return [] }
             text.removeSubrange(range)
-            try save(text)
+            if !dryRun { try save(text) }
             return ["Remove the macos-offload block from \(file)"]
         } catch {
             // Nothing of ours is in a file that cannot be read this way.

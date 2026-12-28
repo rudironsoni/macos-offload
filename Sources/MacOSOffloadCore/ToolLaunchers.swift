@@ -140,15 +140,33 @@ struct ToolLaunchers {
         return plan
     }
 
-    func remove() -> [String] {
-        var warnings: [String] = []
+    /// Says what it removed and what it left.
+    func remove(dryRun: Bool = false) -> [String] {
+        var lines: [String] = []
         for (_, name) in commands {
             do {
                 guard try existing(name) != nil else { continue }
-                try FileManager.default.removeItem(atPath: directory + "/" + name)
-            } catch { warnings.append("Kept \(directory)/\(name): \(error)") }
+                if !dryRun { try FileManager.default.removeItem(atPath: directory + "/" + name) }
+                lines.append("Remove the \(name) launcher")
+            } catch { lines.append("Kept \(directory)/\(name): \(error)") }
         }
-        return warnings
+        return lines
+    }
+}
+
+extension MountActions {
+    /// Shells remember where they found a command.
+    public static let reopenTerminal = "Open a new terminal. Terminals that are open now still look for the removed wrappers."
+
+    /// Takes away the launchers of `ids`, and with a whole install also the wrappers and the lines
+    /// in the shell file. `advice` belongs at the very end, and is empty when nothing was removed.
+    func removeCommands(_ ids: [String], whole: Bool, config: StorageConfig, dryRun: Bool) -> (lines: [String], advice: [String]) {
+        var lines = ToolLaunchers(config: config, ids: ids).remove(dryRun: dryRun)
+        if whole {
+            lines += StorageActions.removeShims(config: config, dryRun: dryRun)
+            lines += ShellSettings.remove(config: config, runner: runner, dryRun: dryRun)
+        }
+        return (lines, lines.contains { $0.hasPrefix("Remove the ") } ? [Self.reopenTerminal] : [])
     }
 }
 

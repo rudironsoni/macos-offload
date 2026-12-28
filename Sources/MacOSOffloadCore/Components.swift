@@ -270,14 +270,30 @@ public enum Components {
         otherDeviceSupport("macos", "macOS", "Mac", "another Mac")
     ]
 
-    /// Whether setup and the profiles leave it out. By name it can always be installed.
-    static func isUnused(_ id: String, config: StorageConfig) -> Bool {
-        guard let component = otherDeviceSupport.first(where: { $0.id == id }) else { return false }
-        return component.mounts(config: config).allSatisfy { (try? StorageTransfer.entries($0.mountPoint))?.isEmpty != false }
+    /// Why setup and the profiles leave out one of these parts.
+    enum LeftOut: Equatable {
+        /// By name it can be installed.
+        case empty
+        /// With the reason. An install by name stops at it too.
+        case unusable(String)
     }
 
-    static func unusedNote(_ id: String) -> String {
-        "Not offered, because its folder on this Mac is missing or empty. To use the SSD for it anyway: \(installCommand([id]))"
+    /// Looks only at this Mac. `MountActions.leftOut` also knows the SSD.
+    static func leftOut(_ id: String, config: StorageConfig) -> LeftOut? {
+        guard let path = otherDeviceSupport.first(where: { $0.id == id })?.mounts(config: config).first?.mountPoint else { return nil }
+        if let link = link(at: path, below: config.home) { return .unusable("\(link.path) is your own link to \(link.target)") }
+        do {
+            guard let node = try StorageTransfer.info(path) else { return .empty }
+            guard node.st_mode & S_IFMT == S_IFDIR else { return .unusable("\(path) is not a folder") }
+            return try StorageTransfer.entries(path).isEmpty ? .empty : nil
+        } catch { return .unusable("\(path) cannot be read") }
+    }
+
+    static func note(_ id: String, _ reason: LeftOut) -> String {
+        switch reason {
+        case .empty: "Not offered while its folder on this Mac is missing or empty and the SSD has no files of it. To use the SSD for it anyway: \(installCommand([id]))"
+        case .unusable(let why): "Not offered, because \(why). To use the SSD for it, solve this first."
+        }
     }
 
     /// Like `device-support`. Xcode keeps a folder for each platform that it can debug on a device.
@@ -553,4 +569,6 @@ public struct ComponentStatus: Codable, Equatable, Sendable {
     /// The user keeps it on this Mac.
     public var pinned: Bool = false
     public var note: String?
+    /// Setup and the profiles leave it out, so nothing advises it.
+    public var isLeftOut: Bool = false
 }

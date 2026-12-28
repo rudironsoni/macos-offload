@@ -339,7 +339,7 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
     #expect(target() == "/new/macos-offload")
     for revert in undo.reversed() { try revert() }
     #expect(target() == "/old/macos-offload")
-    #expect(launchers.remove().isEmpty)
+    #expect(launchers.remove() == ["brew", "npm", "npx"].map { "Remove the \($0) launcher" })
     #expect(target() == nil)
 }
 

@@ -231,7 +231,7 @@ public struct MountActions {
         let notes = kept.isEmpty ? [] : [
             "\(kept.joined(separator: ", ")) stays installed. To remove it: macos-offload mounts uninstall --only \(kept.joined(separator: ","))"
         ]
-        return (target, notes + moveBack + pinnedNotes(pinned, config: config, saved: saved))
+        return (target, notes + moveBack + pinnedNotes(pinned, config: config, saved: saved, adding: target))
     }
 
     /// The components of one reconcile, and the profile name to save with them.
@@ -699,8 +699,8 @@ public struct MountActions {
                 actions += try XcodesSettings(config: config, runner: runner).remove(dryRun: dryRun)
             }
             try journal?.finish(config)
-            if !dryRun { actions += ToolLaunchers(config: given, ids: removed).remove() }
-            return actions + switchedOffNotes(removed, left: left, config: config, saved: saved)
+            let gone = removeCommands(removed, whole: false, config: given, dryRun: dryRun)
+            return actions + gone.lines + switchedOffNotes(removed, left: left, config: config, saved: saved) + gone.advice
         }
         // Under the lock, so that the agent does not mount a folder again while it is removed.
         return try dryRun ? work() : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
@@ -738,7 +738,12 @@ public struct MountActions {
                 }
                 var actions = try scope == .system ? uninstallAll() : retiringLegacyAgents(config, dryRun: dryRun, uninstallAll)
                 try journal?.finish(config)
-                if let journal { actions += ToolLaunchers(config: config, ids: journal.ids).remove() + StorageActions.removeShims(config: config) + ShellSettings.remove(config: config, runner: runner) }
+                // A dry run has no journal, and has left the saved list in place.
+                let saved = dryRun && scope != .system ? try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) : nil
+                if let ids = try journal?.ids ?? saved.map({ try Components.installedIDs(saved: $0) }) {
+                    let gone = removeCommands(ids, whole: true, config: config, dryRun: dryRun)
+                    actions += gone.lines + gone.advice
+                }
                 return actions
             } catch {
                 guard journal != nil else { throw error }
@@ -940,9 +945,10 @@ public struct MountActions {
     public func componentStatuses(config: StorageConfig) throws -> [ComponentStatus] {
         let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
         let installed = try saved.map { try Components.installedIDs(saved: $0) } ?? []
+        let current = saved.map { config.replacingRoot($0.rootPath) } ?? config
         return Components.all.map { component in
             let mounts = component.mounts(config: config)
-            let isUnused = !installed.contains(component.id) && Components.isUnused(component.id, config: config)
+            let reason = installed.contains(component.id) ? nil : leftOut(component.id, current, saved)
             return ComponentStatus(
                 id: component.id,
                 title: component.title,
@@ -955,7 +961,8 @@ public struct MountActions {
                 data: component.data,
                 testedMacOS: component.testedMacOS,
                 pinned: saved?.pinned?.contains(component.id) == true,
-                note: isUnused ? Components.unusedNote(component.id) : Components.note(component.id)
+                note: reason.map { Components.note(component.id, $0) } ?? Components.note(component.id),
+                isLeftOut: reason != nil
             )
         }
     }

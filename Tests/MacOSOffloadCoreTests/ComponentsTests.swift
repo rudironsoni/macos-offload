@@ -319,7 +319,7 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
     let healthy = MountStatusReport(checks: [DoctorCheck(.pass, "Mount derived-data is mounted at /x")], components: report.components)
     let lines = MountStatusFormatter.messages(for: healthy)
     #expect(lines.first == "OK Xcode DerivedData is mounted")
-    #expect(lines.contains("NOTE not installed: devices, archives, device-support, device-support-watchos, device-support-tvos, device-support-visionos, device-support-macos, previews, test-devices, runtime-installers, homebrew, cargo, uv, go, pip, swiftpm, bun, gradle, cocoapods. To add: macos-offload mounts install --only devices,archives,device-support,device-support-watchos,device-support-tvos,device-support-visionos,device-support-macos,previews,test-devices,runtime-installers,homebrew,cargo,uv,go,pip,swiftpm,bun,gradle,cocoapods"))
+    #expect(lines.contains("NOTE not installed: devices, archives, device-support, previews, test-devices, runtime-installers, homebrew, cargo, uv, go, pip, swiftpm, bun, gradle, cocoapods. To add: macos-offload mounts install --only devices,archives,device-support,previews,test-devices,runtime-installers,homebrew,cargo,uv,go,pip,swiftpm,bun,gradle,cocoapods"))
     // Nothing installed at all: no advice about adding.
     let none = MountStatusReport(checks: [], components: report.components?.map {
         ComponentStatus(id: $0.id, title: $0.title, tier: $0.tier, installed: false, whenUnplugged: "", mountPoints: [])
