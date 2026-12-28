@@ -10,7 +10,7 @@
 # WARNING: pulling a cable can damage files that OTHER programs are writing to that disk. This script
 # cannot protect them. Use a spare APFS disk or USB stick. If you must use your normal disk, make sure
 # that you have a backup, and close everything that uses it.
-# PULL and PLUG can name commands that replace your hands. The automatic checks use them.
+# PULL and PLUG can name commands that replace your hands, and MOST_LOST a limit in seconds. The automatic checks use them.
 set -euo pipefail
 mode=pull
 if [ "${1:-}" = --sleep ]; then mode=sleep; shift; fi
@@ -104,7 +104,10 @@ else
     if [ "$(cat "$file")" = "${file##*write-}" ]; then kept=$((kept + 1)); else damaged=$((damaged + 1)); fi
   done
   step "Reconnected without help. Of $written small files, $kept are whole, $damaged are damaged and $((written - kept - damaged)) are lost"
-  echo "    The lost ones are the last $(((written - kept) / 5)) seconds or so before the pull."
+  tenths=$(((written - kept) * 2))
+  echo "    The lost ones are the last $((tenths / 10)).$((tenths % 10)) seconds or so before the pull."
+  # The agent flushes every second. Without that, everything since the start is lost.
+  [ -z "${MOST_LOST:-}" ] || [ "$tenths" -le $((MOST_LOST * 10)) ] || fail "more than $MOST_LOST seconds are lost"
 fi
 
 step "Clean up"

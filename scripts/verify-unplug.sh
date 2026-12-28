@@ -26,4 +26,5 @@ trap cleanup EXIT
 export disk image
 PULL='hdiutil detach -quiet -force "$disk"' \
 PLUG='hdiutil attach -quiet -nobrowse -owners on -mountpoint "$disk" "$image"' \
+MOST_LOST=4 \
   bash "$here/try-unplug.sh" "$disk"

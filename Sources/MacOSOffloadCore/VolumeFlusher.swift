@@ -49,7 +49,7 @@ final class FlushesInProgress: @unchecked Sendable {
 
 /// Writes inside a mounted sparsebundle stay in memory for a while. If the disk is pulled in
 /// that window they are lost, even after fsync. One full sync makes everything before it safe,
-/// so the agent flushes every mounted image every few seconds.
+/// so the agent flushes every mounted image every second.
 public struct MountFlusher: Sendable {
     private let state: MountStateReading
     private let syncer: VolumeSyncing
