@@ -96,6 +96,11 @@ public struct DiskImageTool: Sendable {
         }
     }
 
+    public func attachWithoutMountCommand(imagePath: String) -> [String] {
+        backend == .diskutil ? ["/usr/sbin/diskutil", "image", "attach", "--noMount", imagePath]
+            : ["/usr/bin/hdiutil", "attach", "-nomount", imagePath]
+    }
+
     /// `target` is a mount point or a device node. Ejecting releases the whole image.
     public func ejectCommand(target: String, force: Bool) -> [String] {
         switch backend {

@@ -113,6 +113,8 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     /// Why a component is not mounted while the others are.
     public internal(set) var failures: [String: String]?
     var attachedRoots: AttachedRoots?
+    /// Images that were in use when the disk went away. They are checked before they are mounted again.
+    var unchecked: [String]?
 
     public init(
         schemaVersion: Int = 1,
@@ -243,10 +245,7 @@ enum MountLifecycleFiles {
             atPath: config.applicationSupportDirectory,
             withIntermediateDirectories: true
         )
-        try encoder.encode(snapshot).write(
-            to: URL(fileURLWithPath: config.mountStatePath),
-            options: .atomic
-        )
+        try writeDurably(encoder.encode(snapshot), to: config.mountStatePath)
     }
 
     /// Whoever changes mounts needs the lock alone. A flush, and a tool that only checks that

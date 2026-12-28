@@ -456,6 +456,11 @@ final class ComponentWorld: @unchecked Sendable {
                 attachHook.value()
                 return nil
             }
+            if arguments.starts(with: ["image", "attach", "--noMount"]), let mount = all.first(where: { $0.imagePath == arguments.last }) {
+                state.attach(mount)
+                state.keepOnlyTheImage(mount)
+                return nil
+            }
             if arguments.starts(with: ["image", "resize", "--size"]), let image = arguments.last {
                 guard (try? state.attachments().attachments(of: image).isEmpty) == true else {
                     return ProcessResult(exitCode: 35, stdout: "", stderr: "Resource temporarily unavailable")
@@ -537,7 +542,8 @@ final class ComponentWorld: @unchecked Sendable {
 
 final class LiveState: MountStateReading, @unchecked Sendable {
     private let lock = NSLock()
-    private var mounted: [ManagedMount] = []
+    /// A disk keeps its number while others come and go.
+    private var mounted: [(mount: ManagedMount, number: Int)] = []
     private var withoutVolume: Set<String> = []
     private var others: [DiskImageAttachment] = []
 
@@ -551,34 +557,38 @@ final class LiveState: MountStateReading, @unchecked Sendable {
     }
 
     func attach(_ mount: ManagedMount) {
-        lock.withLock { mounted.append(mount) }
+        lock.withLock {
+            withoutVolume.remove(mount.id)
+            let number = (20...).first { number in !mounted.contains { $0.number == number } } ?? 20
+            mounted.append((mount, number))
+        }
     }
 
     func detach(_ mount: ManagedMount) {
-        lock.withLock { mounted.removeAll { $0.id == mount.id } }
+        lock.withLock { mounted.removeAll { $0.mount.id == mount.id } }
     }
 
     /// The one whose image has this whole disk.
     func mount(on device: String) -> ManagedMount? {
-        lock.withLock { mounted.indices.first { device == "/dev/disk\(20 + $0)" }.map { mounted[$0] } }
+        lock.withLock { mounted.first { device == "/dev/disk\($0.number)" }?.mount }
     }
 
     func isMounted(at path: String) -> Bool {
-        lock.withLock { mounted.contains { $0.mountPoint == path } }
+        lock.withLock { mounted.contains { $0.mount.mountPoint == path } }
     }
 
     func mounts() throws -> [MountEntry] {
         lock.withLock {
-            mounted.enumerated().filter { !withoutVolume.contains($0.element.id) }.map { index, mount in
-                MountEntry(device: "/dev/disk\(20 + index)s1", mountPoint: mount.mountPoint, fileSystem: "apfs", ownersIgnored: false)
+            mounted.filter { !withoutVolume.contains($0.mount.id) }.map { mount, number in
+                MountEntry(device: "/dev/disk\(number)s1", mountPoint: mount.mountPoint, fileSystem: "apfs", ownersIgnored: false)
             }
         }
     }
 
     func attachments() throws -> [DiskImageAttachment] {
         lock.withLock {
-            mounted.enumerated().map { index, mount in
-                DiskImageAttachment(imagePath: mount.imagePath, devices: ["/dev/disk\(20 + index)", "/dev/disk\(20 + index)s1"], mountPoints: withoutVolume.contains(mount.id) ? [] : [mount.mountPoint])
+            mounted.map { mount, number in
+                DiskImageAttachment(imagePath: mount.imagePath, devices: ["/dev/disk\(number)", "/dev/disk\(number)s1"], mountPoints: withoutVolume.contains(mount.id) ? [] : [mount.mountPoint])
             } + others
         }
     }

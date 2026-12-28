@@ -49,6 +49,7 @@ public struct MountActions {
     let release: ManagedRelease
     let reserve: SpaceReserve
     let probe: MountProbing
+    let logger = Logger(subsystem: "io.github.rudironsoni.macos-offload", category: "mount-agent")
     /// The used bytes of the volume at a mount point. Nil when none is mounted there.
     var volumeUse: @Sendable (String) -> Int64? = VolumeUse.used
     var writeProbe: @Sendable (MountEntry) throws -> Void = WriteProbe.run
@@ -581,7 +582,9 @@ public struct MountActions {
                 if dryRun {
                     actions.append("release \(managedMountPoints.joined(separator: ", ")) if it no longer answers")
                 } else if managedMountPoints.allSatisfy({ probe.isDead(mountPoint: $0) }) {
-                    for mount in managedMounts where managedMountPoints.contains(where: { PathMatching.same($0, mount.mountPoint) }) {
+                    let dead = managedMounts.filter { mount in managedMountPoints.contains { PathMatching.same($0, mount.mountPoint) } }
+                    markForCheck(dead, config: config)
+                    for mount in dead {
                         try stopZombies(in: mount, attachment: attachment)
                     }
                     guard try state.attachments().contains(attachment) else { continue }
@@ -1223,7 +1226,7 @@ public struct MountActions {
                     try Components.refuseLink(at: mount.mountPoint, below: config.home)
                     try validateMountPaths(mount)
                     try requireImage(mount)
-                    actions += try self.mount(managedMount: mount, dryRun: dryRun, rollback: nil, onAttach: onAttach)
+                    actions += try self.mount(managedMount: mount, config: config, dryRun: dryRun, rollback: nil, onAttach: onAttach)
                 } catch {
                     try PowerWindow.check()
                     onFailure(mount, error)
@@ -1244,6 +1247,7 @@ public struct MountActions {
             try PowerWindow.check()
             actions += try mount(
                 managedMount: managedMount,
+                config: config,
                 dryRun: dryRun,
                 rollback: rollback,
                 onAttach: onAttach
@@ -1486,6 +1490,7 @@ public struct MountActions {
             snapshot.lastSleep = history
         }
         snapshot.attachedRoots = attachedRoots(for: snapshot, previous: previous?.knownRoots)
+        snapshot.unchecked = previous?.unchecked
         if let previous, previous.lastSleep == snapshot.lastSleep,
            previous.verifiedEjectionAt == snapshot.verifiedEjectionAt, previous.failures == snapshot.failures,
            previous.state == snapshot.state,
@@ -1536,6 +1541,7 @@ public struct MountActions {
 
     func mount(
         managedMount: ManagedMount,
+        config: StorageConfig,
         dryRun: Bool,
         rollback: AdditionRollback?,
         onAttach: (String) -> Void = { _ in }
@@ -1578,6 +1584,7 @@ public struct MountActions {
                     exitCode: 78
                 )
             }
+            markForCheck([managedMount], config: config)
             for occupant in occupants {
                 try stopZombies(in: managedMount, attachment: occupant)
                 guard try state.attachments().contains(occupant) else { continue }
@@ -1608,6 +1615,7 @@ public struct MountActions {
                 rollback: rollback
             )
         )
+        actions += try checkAfterLoss(managedMount, config: config, dryRun: dryRun)
         let command = images.attachCommand(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime)
         actions.append(command.map(\.shellQuoted).joined(separator: " "))
         if !dryRun {
@@ -1662,12 +1670,11 @@ public struct MountActions {
         } catch {
             // CoreSimulator can no longer read the set. Do not trap a dead image
             // indefinitely or try an unscoped shutdown against another set.
-            let logger = Logger(subsystem: "io.github.rudironsoni.macos-offload", category: "mount-agent")
             logger.error("dead device set shutdown failed: \(describe(error), privacy: .public)")
         }
     }
 
-    private func eject(_ attachment: DiskImageAttachment, force: Bool, dryRun: Bool) throws -> [String] {
+    func eject(_ attachment: DiskImageAttachment, force: Bool, dryRun: Bool) throws -> [String] {
         guard let device = attachment.wholeDisk ?? attachment.devices.first else {
             throw CommandError("attached image has no device to eject: \(attachment.imagePath)", exitCode: 70)
         }

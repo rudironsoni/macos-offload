@@ -41,6 +41,7 @@ extension MountActions {
             }
         }
         try requireIdle(mounted, table: table, config: config)
+        for mount in mounts where !mounted.contains(mount) { _ = try checkAfterLoss(mount, config: config, dryRun: false) }
 
         // Before the detach, because that can already give space back.
         let sizes = mounts.map { DiskUsage.bytes($0.imagePath) }
@@ -83,7 +84,7 @@ extension MountActions {
     }
 
     private func finishCompact(_ journal: MountOperation?, mounted: [ManagedMount], config: StorageConfig) -> (problems: [String], notes: [String]) {
-        journal.map { finishCompact($0, config: config) } ?? (mountAgain(mounted), [])
+        journal.map { finishCompact($0, config: config) } ?? (mountAgain(mounted, config: config), [])
     }
 
     private func putSizeBack(_ mount: ManagedMount, _ size: ImageSize) throws {
@@ -95,10 +96,10 @@ extension MountActions {
         }
     }
 
-    private func mountAgain(_ mounts: [ManagedMount]) -> [String] {
+    private func mountAgain(_ mounts: [ManagedMount], config: StorageConfig) -> [String] {
         var problems: [String] = []
         for mount in mounts {
-            do { _ = try self.mount(managedMount: mount, dryRun: false, rollback: nil) }
+            do { _ = try self.mount(managedMount: mount, config: config, dryRun: false, rollback: nil) }
             catch { problems.append("\(mount.id) is not mounted: \(describe(error))") }
         }
         return problems.isEmpty ? [] : problems + ["Run macos-offload mounts repair to mount it again."]
@@ -143,7 +144,7 @@ extension MountActions {
             problems.append("Run macos-offload mounts recover --root \(config.root.shellQuoted) --home \(config.home.shellQuoted)")
         }
         let ready = mounts.filter { journal.completed.contains($0.id) && journal.priorMounts.contains($0.id) }
-        return (problems + mountAgain(ready), notes)
+        return (problems + mountAgain(ready, config: config), notes)
     }
 
     private func requireIdle(_ mounts: [ManagedMount], table: [MountEntry], config: StorageConfig) throws {

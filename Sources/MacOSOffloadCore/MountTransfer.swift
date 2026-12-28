@@ -492,7 +492,7 @@ extension MountActions {
         if journal.previous != nil, journal.kind != .install, !journal.priorMounts.isEmpty {
             let prior = Components.mounts(ids: journal.priorMounts, config: config)
             for mount in prior {
-                _ = try self.mount(managedMount: mount, dryRun: false, rollback: nil)
+                _ = try self.mount(managedMount: mount, config: config, dryRun: false, rollback: nil)
             }
             _ = try verifiedMountedIDs(mounts: prior)
         }
