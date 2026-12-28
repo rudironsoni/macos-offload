@@ -187,7 +187,8 @@ online() { # a word for the projects of this pass
   cd "$work"
 }
 
-snapshot() { (cd "$work" && find home projects -not -type d | LC_ALL=C sort); }
+# macOS keeps folders at the top of a volume that find may not read.
+snapshot() { (cd "$work" && find home projects \( -name .fseventsd -o -name .Spotlight-V100 -o -name .Trashes \) -prune -o -not -type d -print | LC_ALL=C sort); }
 
 online first
 snapshot >"$work/before"

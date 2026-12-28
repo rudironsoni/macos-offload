@@ -45,10 +45,24 @@ stop_agent() {
   if [ $load = 1 ]; then launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
   elif [ -n "$agent" ]; then kill "$agent" 2>/dev/null || true; kill -CONT "$agent" 2>/dev/null || true; wait "$agent" 2>/dev/null || true; agent=; fi
 }
+# After a failure: is the image damaged, or did macOS not let go of it?
+examine() {
+  echo "--- attached images"; hdiutil info
+  local image device
+  image=$(find "$first/offload" "$second/offload" "$work/edit/offload" -maxdepth 4 -name '*.sparsebundle' -type d 2>/dev/null | grep -i archives | head -1)
+  [ -n "$image" ] || { echo "the disk is not mounted"; return; }
+  echo "--- $image"; ls -la "$image"
+  hdiutil attach -nomount "$image" || return 0
+  device=$(hdiutil info | awk -v image="$image" '/^image-path/ { own = index($0, image) } own && /^\/dev\/disk[0-9]+[ \t]/ { print $1; exit }')
+  diskutil list "$device" || true
+  for container in $(diskutil list "$device" | awk '/Apple_APFS/ { print $NF }'); do fsck_apfs -n "/dev/r$container" || true; done
+  hdiutil detach "$device" || true
+}
 cleanup() {
   result=$?
   trap - EXIT
   stop_agent
+  [ $result = 0 ] || examine >&2 || true
   mounted && hdiutil detach -quiet "$archives" || true
   for folder in "$first" "$second" "$work/edit"; do
     if mount | grep -Fq " on $folder ("; then hdiutil detach -quiet "$folder" || result=1; fi

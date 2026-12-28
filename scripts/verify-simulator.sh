@@ -154,6 +154,8 @@ wait_for 180 "the simulator folder did not come back after eject" mounted
 
 step "restore to the internal disk"
 "$bin" mounts restore --unload
+# This shell still remembers the wrappers that are gone now.
+hash -r
 grep -q macos-offload "$HOME/.zshrc" && fail "restore left lines in .zshrc"
 unmounted || fail "still mounted after restore"
 grep -Fxq kept "$devices/$kept/data/Documents/marker" || fail "restore lost data"
