@@ -128,7 +128,7 @@ final class AgentLifecycle {
         for mount in sets where before.entry(at: mount.mountPoint) != now.entry(at: mount.mountPoint) {
             // A fresh attach already refreshes CoreSimulator's view.
             forget(mount.id)
-            stopOutlivedSimulators(mount, profiles: installed.profileArguments(current))
+            stopOutlivedSimulators(mount, prep: actions.preparation(current, mounts: installed))
         }
         try checkRuntimes(sets, current: current, saved: saved)
     }
@@ -317,7 +317,7 @@ final class AgentLifecycle {
                         throw CommandError("sleep flush failed for \(current.root)")
                     }
                     try record()
-                    let prep = EjectPreparation(runner: actions.runner, profiles: mounts.profileArguments(current))
+                    let prep = actions.preparation(current, mounts: mounts)
                     let busy = try prep.busyComponents()
                     let ordered = active.detachOrder
                     // A fifth of the time belongs to the last flush.
@@ -403,9 +403,9 @@ final class AgentLifecycle {
 
     /// macOS 26 keeps a simulator running after its disk was pulled. It still writes to the dead disk,
     /// so what its apps save would be lost. Right after an attach, every running one is such a leftover.
-    private func stopOutlivedSimulators(_ mount: ManagedMount, profiles: [String]) {
+    private func stopOutlivedSimulators(_ mount: ManagedMount, prep: EjectPreparation) {
         guard FileManager.default.fileExists(atPath: mount.mountPoint + "/device_set.plist") else { return }
-        do { try EjectPreparation(runner: actions.runner, profiles: profiles).stopSimulators(at: mount.mountPoint) }
+        do { try prep.stopSimulators(at: mount.mountPoint) }
         catch {
             logger.error("cannot stop simulators from before the disconnection: \(self.actions.describe(error), privacy: .public)")
         }
@@ -421,28 +421,28 @@ final class AgentLifecycle {
         let runtimes: [Runtime]
     }
 
-    private func available(at path: String, profiles: [String]) throws -> Set<String> {
+    private func available(at path: String, prep: EjectPreparation) throws -> Set<String> {
+        guard let environment = prep.developer() else { throw LocalXcode.notFound }
         let result = try actions.runner.run("/usr/bin/xcrun",
-            arguments: ["simctl"] + profiles + ["--set", path, "list", "runtimes", "-j"], environment: EjectPreparation.simctlEnvironment(), timeoutSeconds: 10)
+            arguments: ["simctl"] + prep.profiles + ["--set", path, "list", "runtimes", "-j"], environment: environment, timeoutSeconds: 10)
         guard result.succeeded else { throw CommandError(result.stderr) }
         let listing = try JSONDecoder().decode(Listing.self, from: Data(result.stdout.utf8))
         return Set(listing.runtimes.filter(\.isAvailable).map(\.identifier))
     }
 
     private func checkRuntimes(_ sets: [ManagedMount], current: StorageConfig, saved: MountConfiguration) throws {
-        let profiles = try ManagedMounts.installed(config: current).profileArguments(current)
+        let prep = actions.preparation(current, mounts: try ManagedMounts.installed(config: current))
         for mount in sets {
             let id = mount.id
             let path = mount.mountPoint
             guard FileManager.default.fileExists(atPath: path + "/device_set.plist") else { continue }
             // A failed listing is not evidence that a runtime disappeared.
-            guard let live = try? available(at: path, profiles: profiles) else { continue }
+            guard let live = try? available(at: path, prep: prep) else { continue }
             if let prior = runtimes[id] { missing[id, default: []].formUnion(prior.subtracting(live)) }
             runtimes[id] = live
             // Keep a return pending while the set is busy, but recheck that
             // the same runtime is still available before detaching anything.
             guard !missing[id, default: []].isDisjoint(with: live) else { continue }
-            let prep = EjectPreparation(runner: actions.runner, profiles: profiles)
             guard (try? prep.requireShutdown(at: path)) != nil,
                   try actions.state.mounts().nested(under: path).isEmpty else { continue }
             _ = try actions.verifiedMountedIDs(mounts: [mount])

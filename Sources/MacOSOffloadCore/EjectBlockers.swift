@@ -114,9 +114,21 @@ extension MountActions {
     }
 }
 
+extension MountActions {
+    /// For everything that asks simctl.
+    func preparation(_ config: StorageConfig, mounts: [ManagedMount]) -> EjectPreparation {
+        var prep = EjectPreparation(runner: runner, profiles: mounts.profileArguments(config))
+        prep.developer = { [runner, xcodes] in EjectPreparation.simctlEnvironment(config, runner: runner, places: xcodes) }
+        return prep
+    }
+}
+
 extension EjectPreparation {
-    /// The developer folder for our calls to simctl. Every one of them goes through here.
-    static func simctlEnvironment() -> [String: String] { [:] }
+    /// The developer folder for our calls to simctl. Every one of them goes through here. Nil without
+    /// an Xcode: then no simulator runs, and macOS would only offer to install its tools.
+    static func simctlEnvironment(_ config: StorageConfig, runner: CommandRunning, places: XcodePlaces) -> [String: String]? {
+        LocalXcode.developerFolder(config: config, runner: runner, places: places).map { ["DEVELOPER_DIR": $0] }
+    }
 
     /// Simulators and builds that use these images. Nobody stops them when Finder ejects the SSD.
     func sessions(using mounts: [ManagedMount], use: DiskUse) throws -> [String] {

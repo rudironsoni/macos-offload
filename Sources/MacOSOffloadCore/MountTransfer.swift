@@ -5,7 +5,7 @@ extension MountActions {
     private func requireIdle(_ config: StorageConfig, moving ids: [String]) throws {
         try StorageTransfer.requireIdle(runner)
         try EjectPreparation(runner: runner).requireIdleTools(ids, home: config.home)
-        let prep = EjectPreparation(runner: runner, profiles: try ManagedMounts.installed(config: config).profileArguments(config))
+        let prep = preparation(config, mounts: try ManagedMounts.installed(config: config))
         try requireShutdown(prep, moving: ids, config)
     }
 
@@ -203,7 +203,7 @@ extension MountActions {
         let selected = try ids ?? Components.installedIDs(saved: saved)
         let mounts = Components.mounts(ids: selected, config: verified)
         if mounts.contains(where: \.isRuntime) {
-            let prep = EjectPreparation(runner: runner, profiles: mounts.profileArguments(verified))
+            let prep = preparation(verified, mounts: mounts)
             try requireShutdown(prep, moving: selected, verified)
         }
         var journal = try MountOperation(kind: .uninstall, config: verified, uuid: saved.volumeUUID,

@@ -5,6 +5,8 @@ struct EjectPreparation {
     let runner: CommandRunning
     var timeout: TimeInterval = 60
     var profiles: [String] = []
+    /// Asked for every call of simctl, because the Xcode can be on the SSD.
+    var developer: () -> [String: String]? = { [:] }
     var parent: @Sendable (pid_t) -> pid_t? = { EjectPreparation.parent(of: $0) }
 
     struct Tool: Equatable {
@@ -146,8 +148,14 @@ struct EjectPreparation {
     }
 
     private func active(at path: String) throws -> [Listing.Device] {
-        let output = try checked("/usr/bin/xcrun", ["simctl"] + profiles + ["--set", path, "list", "devices", "-j"],
-                                 environment: Self.simctlEnvironment())
+        guard let environment = developer() else {
+            // Somebody removed the Xcode while they ran.
+            guard try !processes().contains(where: \.isSimulator) else {
+                throw CommandError("a simulator is running, and no Xcode is there to shut it down. Restart the Mac and try again.", exitCode: 75)
+            }
+            return []
+        }
+        let output = try checked("/usr/bin/xcrun", ["simctl"] + profiles + ["--set", path, "list", "devices", "-j"], environment: environment)
         return try JSONDecoder().decode(Listing.self, from: Data(output.utf8)).devices.values.flatMap { $0 }
             .filter { $0.state != "Shutdown" }
     }
@@ -163,7 +171,7 @@ struct EjectPreparation {
         let devices = try active(at: path)
         guard !devices.isEmpty else { return }
         for device in devices where device.state != "Shutting Down" {
-            _ = try checked("/usr/bin/xcrun", prefix + ["shutdown", device.udid], environment: Self.simctlEnvironment())
+            _ = try checked("/usr/bin/xcrun", prefix + ["shutdown", device.udid], environment: developer() ?? [:])
         }
         try waitUntil("simulator shutdown timed out for \(path)") { try active(at: path).isEmpty }
     }
@@ -414,7 +422,7 @@ extension MountActions {
             let mounts = installed.filter { table.entry(at: $0.mountPoint) != nil }
             _ = try verifiedMountedIDs(mounts: mounts)
             let vms = machines(on: volume.MountPoint, home: config.home, saved: saved)
-            let prep = EjectPreparation(runner: runner, profiles: installed.profileArguments(config))
+            let prep = preparation(config, mounts: installed)
             // Folders whose programs are stopped below. Everything else has to leave by itself.
             let toolFolders = mounts.filter { $0.id == "xcode-apps" || $0.imagePath.hasPrefix(config.root + "/Tools/") }.map(\.mountPoint)
                 + [volume.MountPoint]

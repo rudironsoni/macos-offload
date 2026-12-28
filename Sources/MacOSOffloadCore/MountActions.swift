@@ -58,6 +58,8 @@ public struct MountActions {
     var ejectPatience: TimeInterval = 10
     /// Other volumes on the disk of this device. Only tests set it.
     var diskSiblings: @Sendable (String, [MountEntry]) -> [MountEntry] = { DiskFamily.siblings(of: $0, in: $1) }
+    /// Where this Mac has its Xcodes.
+    var xcodes = XcodePlaces()
     /// Called for each mount that was cut off by force because its disk is gone.
     var onForcedRelease: (@Sendable (DiskImageAttachment) -> Void)?
     /// Called before each long copy.
@@ -1652,7 +1654,10 @@ public struct MountActions {
         guard mount.isDeviceSet, try state.mounts().entry(at: mount.mountPoint) != nil,
               try state.attachments().contains(attachment) else { return }
         do {
-            try EjectPreparation(runner: runner, timeout: 5).stopSimulators(at: mount.mountPoint)
+            // The SSD is gone, so only an Xcode of this Mac can help.
+            var prep = preparation(StorageConfig(root: root(of: mount), home: "/"), mounts: [])
+            prep.timeout = 5
+            try prep.stopSimulators(at: mount.mountPoint)
         } catch {
             // CoreSimulator can no longer read the set. Do not trap a dead image
             // indefinitely or try an unscoped shutdown against another set.

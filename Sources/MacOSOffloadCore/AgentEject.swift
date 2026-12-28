@@ -165,7 +165,7 @@ extension MountAgentContext {
         try lock.run {
             try MountOperation.requireClear(config)
             let mine = try attached(installed)
-            let prep = EjectPreparation(runner: actions.runner, profiles: installed.profileArguments(job.config))
+            let prep = actions.preparation(job.config, mounts: installed)
             let scope = EjectScope(volume: job.mountPoint, device: job.device, mounts: mine, installed: installed,
                                    config: job.config, saved: job.saved)
             func inTheWay() throws -> String {

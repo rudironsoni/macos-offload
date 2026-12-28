@@ -85,7 +85,7 @@ extension MountActions {
 
     private func requireIdle(_ mounts: [ManagedMount], table: [MountEntry], config: StorageConfig) throws {
         let installed = try ManagedMounts.installed(config: config, fileManager: fileManager)
-        let prep = EjectPreparation(runner: runner, profiles: installed.profileArguments(config))
+        let prep = preparation(config, mounts: installed)
         // Simulators need their runtimes, and Xcode, as much as their own folder.
         let needsSimulatorsOff = mounts.contains { $0.isDeviceSet || $0.isRuntime || $0.id == "xcode-apps" }
         for set in installed where needsSimulatorsOff && set.isDeviceSet { try prep.requireShutdown(at: set.mountPoint) }

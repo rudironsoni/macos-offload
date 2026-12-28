@@ -470,11 +470,14 @@ final class ComponentWorld: @unchecked Sendable {
     }
     private let patience = LockedBox<TimeInterval>(0)
     var diskSiblings: @Sendable (String, [MountEntry]) -> [MountEntry] = { _, _ in [] }
+    /// So that no test depends on the Xcodes of this Mac.
+    var xcodes: XcodePlaces? = try? placesWithAnXcode()
 
     var actions: MountActions {
         var actions = MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: StaticMountProbe(dead: []))
         actions.ejectPatience = ejectPatience
         actions.diskSiblings = diskSiblings
+        if let xcodes { actions.xcodes = xcodes }
         return actions
     }
 
