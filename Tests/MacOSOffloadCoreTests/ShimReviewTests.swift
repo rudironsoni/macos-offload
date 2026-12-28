@@ -1227,11 +1227,18 @@ private func cache(_ folder: String) throws -> String {
         #expect(result.stdout.contains("relative paths") && !result.stdout.contains("secret"), "\(result)")
         for folder in [modules, registry, uv] { #expect(FileManager.default.fileExists(atPath: folder + "/file"), "\(folder)") }
     }
+    // Another test can run a pip3 or go at this moment, and then the cache stays.
+    func cleanAgain(_ folder: String, _ environment: [String: String]) throws {
+        for _ in 0..<20 where FileManager.default.fileExists(atPath: folder) {
+            #expect(try run(tool, clean, environment: environment).exitCode == 0)
+        }
+    }
+    try cleanAgain(pip, settings)
     #expect(!FileManager.default.fileExists(atPath: pip))
 
     server.terminate()
     server.waitUntilExit()
-    #expect(try run(tool, clean, environment: env).exitCode == 0)
+    for folder in [uv, modules] { try cleanAgain(folder, env) }
     #expect(!FileManager.default.fileExists(atPath: uv) && !FileManager.default.fileExists(atPath: modules))
     #expect(FileManager.default.fileExists(atPath: registry))
 }
