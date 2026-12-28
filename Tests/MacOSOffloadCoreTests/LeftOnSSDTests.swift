@@ -107,6 +107,8 @@ func thePrintedStepsBringTheFilesBackWithARealImage() throws {
     try put(file, "mine")
     _ = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false,
                             components: ComponentRequest(only: ["archives", "previews"]), localData: .migrate)
+    let plan = try actions.uninstall(components: ComponentRequest(only: ["archives"]), config: config, dryRun: true)
+    #expect(commands(plan, after: "To use them again") == ["macos-offload mounts install --only archives"])
     let lines = try actions.uninstall(components: ComponentRequest(only: ["archives"]), config: config, dryRun: false)
     #expect(lines.contains { $0.contains("Turn off archives. Its files stay") && $0.contains("folder on this Mac is empty") }, "\(lines)")
     #expect(!FileManager.default.fileExists(atPath: file))
@@ -246,6 +248,16 @@ func thePrintedStepsBringTheFilesBackWithARealImage() throws {
     try put(store)
     _ = try world.restore(["pip"])
     #expect(world.saved()?.components == ["archives"])
+}
+
+@Test func uninstallDoesNotCallALinkedToolFolderEmpty() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "gradle"]))
+    let store = world.config.root + "/Tools/gradle"
+    try FileManager.default.removeItem(atPath: store)
+    try FileManager.default.createSymbolicLink(atPath: store, withDestinationPath: try engineTemporaryDirectory())
+    let line = try #require(try world.remove(["gradle"]).first { $0.hasPrefix("Turn off gradle") })
+    #expect(line.contains("is a link or damaged") && !line.contains("no files"))
 }
 
 // MARK: - the first setup, and doctor

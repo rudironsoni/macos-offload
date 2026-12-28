@@ -689,7 +689,7 @@ public struct MountActions {
             }
             try journal?.finish(config)
             if !dryRun { actions += ToolLaunchers(config: given, ids: removed).remove() }
-            return actions + switchedOffNotes(removed, left: left, config: config, dryRun: dryRun)
+            return actions + switchedOffNotes(removed, left: left, config: config, saved: saved)
         }
         // Under the lock, so that the agent does not mount a folder again while it is removed.
         return try dryRun ? work() : MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)

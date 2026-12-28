@@ -55,9 +55,13 @@ extension MountActions {
         return left
     }
 
+    /// A folder with a mounted image shows the files of the image, not those of this Mac.
     private func localFolderIsEmpty(_ id: String, _ config: StorageConfig) -> Bool {
         let mounts = Components.component(id)?.mounts(config: config) ?? []
-        return mounts.allSatisfy { ((try? StorageTransfer.entries($0.mountPoint)) ?? []).isEmpty }
+        let table = try? state.mounts()
+        return mounts.allSatisfy { mount in
+            table?.entry(at: mount.mountPoint) != nil || ((try? StorageTransfer.entries(mount.mountPoint)) ?? []).isEmpty
+        }
     }
 
     /// The commands that bring back a component whose files are only on the SSD.
@@ -72,13 +76,15 @@ extension MountActions {
         return isImage ? [again, "  To move them to this Mac: run that first, then macos-offload mounts restore --only \(id)"] : [again]
     }
 
-    /// What `uninstall --only` did, for each component. Call it while nothing is mounted any more,
-    /// or for a dry run.
-    func switchedOffNotes(_ ids: [String], left: [String: String], config: StorageConfig, dryRun: Bool) -> [String] {
+    /// What `uninstall --only` does, for each component.
+    func switchedOffNotes(_ ids: [String], left: [String: String], config: StorageConfig, saved: MountConfiguration) -> [String] {
         ids.map { id in
-            guard let relative = left[id] else { return "Turn off \(id). It has no files on the SSD." }
+            guard let relative = left[id] else {
+                return place(id, config, saved) == nil ? "Turn off \(id). Its folder on the SSD is a link or damaged, and is left as it is."
+                    : "Turn off \(id). It has no files on the SSD."
+            }
             let isImage = Components.component(id)?.mounts(config: config).isEmpty == false
-            let isEmpty = isImage && (dryRun || localFolderIsEmpty(id, config))
+            let isEmpty = isImage && localFolderIsEmpty(id, config)
             let first = "Turn off \(id). Its files stay on the SSD in \(config.root)/\(relative)"
                 + (isEmpty ? ", and its folder on this Mac is empty" : "")
             return ([first] + waysBack(id, relative, config)).joined(separator: "\n")
