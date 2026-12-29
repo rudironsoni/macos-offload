@@ -19,6 +19,7 @@ final class AgentLifecycle {
     private var refusal: String?
     private var stuck: String?
     private let cutOff = CutOffMounts()
+    let homebrew: HomebrewLine
     /// This agent had the lock and found the journal of an operation that ended halfway.
     private var interrupted = false
     /// After a start or a wake the disk can still be on its way.
@@ -30,6 +31,7 @@ final class AgentLifecycle {
     init(config: StorageConfig, actions: MountActions, flusher: MountFlusher, grace: TimeInterval = 60,
          lockTimeout: TimeInterval = 180) {
         self.config = config
+        homebrew = HomebrewLine(config)
         var actions = actions
         actions.onForcedRelease = { [cutOff] in cutOff.add($0) }
         self.actions = actions
@@ -52,6 +54,8 @@ final class AgentLifecycle {
     func reconcile() throws {
         guard !sleeping else { return }
         interrupted = false
+        // Not under the lock, which a long copy can hold while the disk goes away.
+        refreshHomebrew()
         do {
             try reconcileMounts()
             refusal = nil
@@ -62,6 +66,11 @@ final class AgentLifecycle {
             announceRefusal(error)
             throw error
         }
+    }
+
+    private func refreshHomebrew() {
+        do { try homebrew.set(actions.homebrewStore(config)) }
+        catch { logger.error("Homebrew settings were not changed: \(self.actions.describe(error), privacy: .public)") }
     }
 
     private func reconcileMounts() throws {
@@ -137,6 +146,7 @@ final class AgentLifecycle {
     /// event. Check those two cases without reattaching or probing every image.
     func poll() throws {
         guard !sleeping else { return }
+        refreshHomebrew()
         try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 1) {
             try MountOperation.requireClear(config)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) else { return }

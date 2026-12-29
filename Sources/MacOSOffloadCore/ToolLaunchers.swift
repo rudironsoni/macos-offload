@@ -162,6 +162,11 @@ extension MountActions {
     /// in the shell file. `advice` belongs at the very end, and is empty when nothing was removed.
     func removeCommands(_ ids: [String], whole: Bool, config: StorageConfig, dryRun: Bool) -> (lines: [String], advice: [String]) {
         var lines = ToolLaunchers(config: config, ids: ids).remove(dryRun: dryRun)
+        if ids.contains("homebrew") {
+            let settings = HomebrewSettings(config: config)
+            do { if try settings.remove(dryRun: dryRun) { lines.append("Take HOMEBREW_CACHE out of \(settings.file)") } }
+            catch { lines.append("Kept \(settings.file): \(describe(error))") }
+        }
         if whole {
             lines += StorageActions.removeShims(config: config, dryRun: dryRun)
             lines += ShellSettings.remove(config: config, runner: runner, dryRun: dryRun)

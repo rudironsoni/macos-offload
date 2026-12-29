@@ -184,6 +184,7 @@ public struct MountActions {
                                                        agentWasLoaded: wasLoaded, dryRun: dryRun, committed: interrupts.release) {
                     let setup = try beforeCommit()
                     let scripts = try launchers.install(toolPath, dryRun: dryRun, undo: &undo)
+                        + planHomebrewSettings(plan.target, config: config, dryRun: dryRun)
                     if load, !dryRun { interrupts.begin() }
                     undoesAgent = try StorageTransfer.info(MountOperation.path(config)) == nil
                     return try setup + scripts + installLaunchd(config: scripted, toolPath: toolPath, scope: scope, load: load, dryRun: dryRun)

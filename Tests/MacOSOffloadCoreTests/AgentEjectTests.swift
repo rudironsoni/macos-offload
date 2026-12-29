@@ -537,6 +537,19 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         install.release()
     }
 
+    /// Without the agent nobody sees the disk go, and Homebrew stops when its cache is away.
+    @Test func theEndOfTheAgentTakesTheLineOfHomebrewAway() throws {
+        let desk = try Desk()
+        let settings = HomebrewSettings(config: desk.world.config, shared: [])
+        try settings.set("/x")
+        desk.context.stop()
+        #expect(!FileManager.default.fileExists(atPath: settings.file))
+        // A round that was still running.
+        try desk.context.lifecycle.homebrew.set("/x")
+        #expect(!FileManager.default.fileExists(atPath: settings.file))
+        waitFor("the exit") { !desk.exits.value.isEmpty }
+    }
+
     @Test func theEndOfTheAgentTouchesNoDiskThatIsBeingEjected() throws {
         let desk = try Desk()
         #expect(desk.ask().text == nil)

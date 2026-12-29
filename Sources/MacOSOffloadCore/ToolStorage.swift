@@ -374,6 +374,9 @@ extension MountActions {
         }
         // Your own settings win, unless tools env made them. With nothing left to set, the disk is not needed.
         let own = shim ? tools[0].ownSettings(current, given) : []
+        let brew = shim && ids == ["homebrew"] ? HomebrewSettings(config: given) : nil
+        // The settings file would win over the shell.
+        if let brew, brew.isChosen(current, made: own.isEmpty) { try? brew.keepChoice() }
         if !own.isEmpty, Set(own) == Set(tools[0].settings) {
             try WrapperRunner().exec(command[0], arguments: Array(command.dropFirst()), environment: [:],
                                      removing: tools[0].madeSettings(current, given))
@@ -412,6 +415,8 @@ extension MountActions {
                 // Everything in these stores can be made again, and brew may be what reinstalls
                 // or repairs this tool. Never stop a build over them.
                 let name = ids == ["homebrew"] ? "Homebrew" : ids.joined(separator: ",")
+                // An agent that was killed can have left it.
+                try? brew?.set(nil)
                 let (isAway, reason) = storageProblem(error, config: given)
                 let line = isAway
                     ? "SSD offline, \(name) is using normal cache"

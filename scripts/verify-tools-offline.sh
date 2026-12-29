@@ -3,7 +3,8 @@
 # unplug by force, and after a reconnect. The home is temporary, and a server on this Mac stands in
 # for the package registries. Tools that are not installed are skipped.
 #
-# NETWORK=1 also lets uv download a Python, which has no offline source.
+# NETWORK=1 also lets uv download a Python, which has no offline source, and Homebrew download a package.
+# NEEDED names tools that must be there.
 set -euo pipefail
 bin="$PWD/.build/debug/macos-offload"
 [ -x "$bin" ] || { echo "run swift build first" >&2; exit 66; }
@@ -20,7 +21,7 @@ mkdir -p "$ssd" "$home" "$real" "$projects" "$work/tmp" "$work/registry"
 
 # The real programs, never a launcher of an install on this Mac.
 have=" "
-for name in brew cargo rustc rustup go uv pip3 python3 bun npm node pnpm mise git; do
+for name in brew cargo rustc rustup go uv pip3 python3 bun npm node pnpm mise git gradle; do
   while read -r path; do
     [ "$(basename "$(readlink "$path" || true)")" != macos-offload ] || continue
     ln -s "$path" "$real/$name"
@@ -29,19 +30,21 @@ for name in brew cargo rustc rustup go uv pip3 python3 bun npm node pnpm mise gi
   done < <(type -aP "$name")
 done
 has() { case "$have" in *" $1 "*) return 0;; esac; return 1; }
-for name in go uv bun cargo rustup pip3 brew npm pnpm mise; do has "$name" || echo "SKIP $name is not installed"; done
+for name in go uv bun cargo rustup pip3 brew npm pnpm mise gradle; do has "$name" || echo "SKIP $name is not installed"; done
+# A tool that is missing by accident must not make this pass.
+for name in ${NEEDED:-}; do has "$name" || { echo "$name is needed here and not installed" >&2; exit 69; }; done
 has python3 && has git || { echo "python3 and git are needed" >&2; exit 69; }
 sysroot=
 if has rustup && has rustc; then sysroot=$(rustc --print sysroot 2>/dev/null) || sysroot=; fi
 
 # Settings of this Mac must not reach the tools.
 for name in $(compgen -e); do
-  case "$name" in LANG|LC_ALL|USER|LOGNAME|SHELL|TERM|DEVELOPER_DIR) ;; *) unset "$name" ;; esac
+  case "$name" in LANG|LC_ALL|USER|LOGNAME|SHELL|TERM|DEVELOPER_DIR|JAVA_HOME) ;; *) unset "$name" ;; esac
 done
 export HOME="$home" CFFIXED_USER_HOME="$home" TMPDIR="$work/tmp/" PATH="$home/.local/bin:$real:/usr/bin:/bin:/usr/sbin:/sbin"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 GOTOOLCHAIN=local MISE_OFFLINE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_BREAK_SYSTEM_PACKAGES=1
 
-agent= server=
+agent= server= building=
 step() { echo "==> $*"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 wait_for() { # seconds, description, command
@@ -60,8 +63,10 @@ cleanup() {
   trap - EXIT
   [ -z "$server" ] || { kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; }
   [ -z "$agent" ] || { kill "$agent" 2>/dev/null || true; wait "$agent" 2>/dev/null || true; }
+  [ -z "$building" ] || { kill "$building" 2>/dev/null || true; wait "$building" 2>/dev/null || true; }
   images | sed -E 's/^.* on (.*) \([^(]*$/\1/' | while read -r folder; do hdiutil detach -quiet "$folder" || true; done
-  if mount | grep -Fq " on $ssd ("; then hdiutil detach -quiet "$ssd" || result=1; fi
+  # An idle Gradle daemon keeps files open.
+  if mount | grep -Fq " on $ssd ("; then hdiutil detach -quiet "$ssd" || hdiutil detach -quiet -force "$ssd" || result=1; fi
   if [ $result = 0 ]; then rm -f "$disk"; else echo "Kept $work" >&2; cat "$work/out" "$work/err" "$work/agent.log" >&2 2>/dev/null || true; fi
   exit $result
 }
@@ -115,12 +120,30 @@ git -C "$work/dep" add .
 git -C "$work/dep" -c user.name=lab -c user.email=lab@example.invalid commit -qm lab
 printf '[package]\nname = "lab"\nversion = "1.0.0"\nedition = "2021"\n[dependencies]\ndep = { git = "file://%s" }\n' "$work/dep" >"$projects/crate/Cargo.toml"
 printf 'fn main() {}\n' >"$projects/crate/src/main.rs"
+# A Java program, and a task that is still running when the disk goes away.
+mkdir -p "$projects/gradle/src/main/java"
+: >"$projects/gradle/settings.gradle"
+printf 'class Lab { }\n' >"$projects/gradle/src/main/java/Lab.java"
+# The daemon outlives each build, also the disk, but not this script for long.
+mkdir -p "$home/.gradle"
+echo org.gradle.daemon.idletimeout=60000 >"$home/.gradle/gradle.properties"
+cat >"$projects/gradle/build.gradle" <<'GRADLE'
+plugins { id 'java' }
+tasks.register('slow') {
+    def flag = file('running')
+    doLast { flag.text = 'x'; for (int i = 0; i < 100; i++) Thread.sleep(100) }
+}
+tasks.register('late', JavaCompile) {
+    dependsOn 'slow'
+    source = sourceSets.main.java; classpath = files(); destinationDirectory = file('build/late')
+}
+GRADLE
 printf '#!/bin/sh\necho lab-node\n' >"$work/lab-node/bin/node"
 chmod +x "$work/lab-node/bin/node"
 
 ids=
 add() { ids="$ids${ids:+,}$1"; }
-for pair in brew:homebrew cargo:cargo uv:uv uv:uv-python go:go pip3:pip bun:bun npm:npm rustup:rustup pnpm:pnpm mise:mise; do
+for pair in brew:homebrew cargo:cargo uv:uv uv:uv-python go:go pip3:pip bun:bun npm:npm rustup:rustup pnpm:pnpm mise:mise gradle:gradle; do
   has "${pair%%:*}" && add "${pair#*:}"
 done
 mounts=0
@@ -132,8 +155,11 @@ connect
 mkdir "$root"
 "$bin" mounts install --profile yolo --only "$ids" --root "$root" --home "$home" >"$work/out" 2>"$work/err" || fail "install"
 all_mounted || fail "not every tool folder is mounted"
-"$bin" mounts agent --root "$root" --home "$home" >"$work/agent.log" 2>&1 &
-agent=$!
+start_agent() {
+  "$bin" mounts agent --root "$root" --home "$home" >>"$work/agent.log" 2>&1 &
+  agent=$!
+}
+start_agent
 
 # try EXIT NAME COMMAND: the output is in out and err.
 try() {
@@ -177,7 +203,14 @@ online() { # a word for the projects of this pass
     try 0 "pip3 cache" pip3 cache dir; says "$(place pip)" "pip3 cache"
   fi
   if has bun; then new_project "bun-$1"; try 0 bun bun add --registry "$registry" offload-lab; quiet bun; filled "$(store bun)"; fi
-  if has brew; then cd "$projects"; try 0 brew brew --cache; quiet brew; says "$(place homebrew)" brew; fi
+  if has brew; then
+    cd "$projects"
+    try 0 brew brew --cache; quiet brew; says "$(place homebrew)" brew
+    # Another program starts Homebrew with its full path, so no launcher is asked.
+    wait_for 30 "Homebrew does not know the disk" brew_uses "$(place homebrew)"
+    [ "$network" = 0 ] || { try 0 "brew fetch" "$real/brew" fetch --force hello; filled "$(store homebrew)/downloads"; }
+  fi
+  if has gradle; then cd "$projects/gradle"; try 0 gradle gradle --offline --console=plain clean build; quiet gradle; filled "$(store gradle)/caches"; fi
   if has npm; then new_project "npm-$1"; try 0 npm npm install --no-audit --no-fund --registry "$registry" offload-lab; quiet npm; filled "$(store npm)"; fi
   if has pnpm; then new_project "pnpm-$1"; try 0 pnpm pnpm add --registry "$registry" offload-lab; quiet pnpm; filled "$home/Library/pnpm/store"; fi
   if has mise; then
@@ -190,7 +223,16 @@ online() { # a word for the projects of this pass
 # macOS keeps folders at the top of a volume that find may not read.
 snapshot() { (cd "$work" && find home projects \( -name .fseventsd -o -name .Spotlight-V100 -o -name .Trashes \) -prune -o -not -type d -print | LC_ALL=C sort); }
 
+brew_uses() { "$real/brew" --cache 2>/dev/null | grep -Fq "$1"; }
+
 online first
+if has gradle; then
+  cd "$projects/gradle"
+  gradle --offline --console=plain late >"$work/gradle" 2>&1 </dev/null &
+  building=$!
+  wait_for 60 "the slow Gradle build did not start" test -e running
+  cd "$work"
+fi
 snapshot >"$work/before"
 
 step "unplug by force"
@@ -200,6 +242,13 @@ hdiutil detach -quiet -force "$ssd" || echo "    hdiutil answered $?"
 unplugged() { ! mount | grep -Fq " on $ssd ("; }
 wait_for 30 "the disk is still there after the unplug" unplugged
 wait_for 60 "dead mounts were not released" none_mounted
+
+if has gradle; then
+  step "the Gradle build that was running ends"
+  wait_for 120 "Gradle hangs after the unplug" eval '! kill -0 "$building" 2>/dev/null'
+  code=0; wait "$building" || code=$?
+  echo "    it ended with $code: $(grep -A1 -E 'BUILD|What went wrong' "$work/gradle" | head -2 | tr '\n' ' ')"
+fi
 
 step "without the disk"
 fallback() { says "SSD offline" "$1"; says "using normal cache" "$1"; }
@@ -220,7 +269,13 @@ if has uv; then
 fi
 if has pip3; then cd "$projects/pip-first"; try 0 pip3 pip3 install --upgrade --index-url "$registry/simple" --target out offload-lab; fallback pip3; fi
 if has bun; then cd "$projects/bun-first"; try 0 bun bun install --force --registry "$registry"; fallback bun; fi
-if has brew; then cd "$projects"; try 0 brew brew --cache; fallback brew; says "$home/Library/Caches/Homebrew" brew; fi
+if has brew; then
+  cd "$projects"
+  try 0 brew brew --cache; fallback brew; says "$home/Library/Caches/Homebrew" brew
+  wait_for 30 "Homebrew still looks for the disk" brew_uses "$home/Library/Caches/Homebrew"
+  [ "$network" = 0 ] || try 0 "brew fetch without the disk" "$real/brew" fetch --force hello
+fi
+if has gradle; then cd "$projects/gradle"; try 0 gradle gradle --offline --console=plain clean build; fallback gradle; fi
 if has npm; then new_project npm-none; try 69 npm npm install --registry "$registry" offload-lab; says "npm offline" npm; fi
 if has pnpm; then
   new_project pnpm-none; try 69 pnpm pnpm add --registry "$registry" offload-lab; says "pnpm store is on the SSD" pnpm
@@ -242,7 +297,7 @@ done
 # Only the normal caches of the tools that go on without the disk can grow, and one empty project each.
 snapshot >"$work/after"
 unexpected=$(LC_ALL=C comm -13 "$work/before" "$work/after" | grep -Ev \
-  -e '^home/Library/Caches/(go-build|pip|Homebrew|mise)/' -e '^home/\.(cache/uv|bun/install/cache)/' \
+  -e '^home/Library/Caches/(go-build|pip|Homebrew|mise)/' -e '^home/\.(cache/uv|bun/install/cache|gradle)/' -e '^projects/gradle/' \
   -e '^home/Library/Application Support/(go/telemetry|macos-offload)/' -e '^projects/(npm|pnpm)-none/package\.json$' \
   -e '^projects/(pip|bun|uv)-first/' || true)
 [ -z "$unexpected" ] || fail "unexpected files: $unexpected"
@@ -251,6 +306,24 @@ step "reconnect"
 connect
 wait_for 60 "the tool folders did not come back" all_mounted
 online again
+
+if has brew; then
+  step "Homebrew works without the agent"
+  settings="$home/.homebrew/brew.env"
+  kill "$agent"; wait "$agent" 2>/dev/null || true
+  [ ! -e "$settings" ] || fail "the agent left $settings"
+  # Killed, it cannot clean up. launchd starts it again, and the disk can be gone by then.
+  start_agent
+  wait_for 30 "the agent did not set the cache" test -e "$settings"
+  kill -9 "$agent"; wait "$agent" 2>/dev/null || true
+  [ -e "$settings" ] || fail "nothing was left to clean up"
+  hdiutil detach -quiet -force "$ssd" || echo "    hdiutil answered $?"
+  wait_for 30 "the disk is still there" unplugged
+  start_agent
+  wait_for 60 "a new agent left the old cache" brew_uses "$home/Library/Caches/Homebrew"
+  connect
+  wait_for 60 "the tool folders did not come back" all_mounted
+fi
 
 step "uninstall"
 kill "$agent"; wait "$agent" 2>/dev/null || true; agent=

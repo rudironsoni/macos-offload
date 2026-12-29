@@ -408,6 +408,8 @@ extension MountAgentContext {
     /// SIGTERM comes from an upgrade, a repair, a logout and a shutdown. Builds keep their folders.
     func stop() {
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + limits.stop) { [hooks] in hooks.exit(0) }
+        // After this nobody sees the disk go.
+        try? lifecycle.homebrew.end()
         send(.stop)
     }
 
