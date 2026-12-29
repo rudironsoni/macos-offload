@@ -196,20 +196,24 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   mkdir -p "$work/Package/Sources/Lab"
   printf '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "Lab", platforms: [.iOS(.v15)], products: [.library(name: "Lab", targets: ["Lab"])], targets: [.target(name: "Lab")])\n' >"$work/Package/Package.swift"
   echo 'import UIKit; public let lab = UIDevice.current.name' >"$work/Package/Sources/Lab/Lab.swift"
-  # Xcode 26 offers no single simulator while the runtime of its SDK is only in the user's folder.
-  # It builds for any simulator, and simctl runs the result. Xcode 27 can do both.
+  # Xcode 26 builds for no simulator while the runtime of its SDK is only in the user's folder, and
+  # says that it is not installed. That is documented. simctl works all the same.
   destination="platform=iOS Simulator,id=$udid"
   xcode=$(xcodebuild -version | awk 'NR == 1 { print $2 }')
   [ "${xcode%%.*}" -ge 27 ] || destination="generic/platform=iOS Simulator"
   echo "    Xcode $xcode, destination $destination"
   build() { (cd "$work/Package" && limited 600 xcodebuild -quiet -scheme Lab -destination "$destination" -derivedDataPath "$work/DerivedData" clean build); }
   can_build=1
-  build >"$work/build" 2>&1 || {
+  if ! build >"$work/build" 2>&1; then
     can_build=
-    problem "Xcode does not build for the runtime on the disk"
-    tail -c 6000 "$work/build"
-    (cd "$work/Package" && limited 200 xcodebuild -scheme Lab -showdestinations) || true
-  }
+    if [ "${xcode%%.*}" -lt 27 ] && grep -q "is not installed" "$work/build"; then
+      echo "    Xcode $xcode does not build for a runtime that is only on the disk, as documented"
+    else
+      problem "Xcode does not build for the runtime on the disk"
+      tail -c 6000 "$work/build"
+      (cd "$work/Package" && limited 200 xcodebuild -scheme Lab -showdestinations) || true
+    fi
+  fi
 
   step "start a simulator with the runtime on the disk"
   limited 900 xcrun simctl bootstatus "$udid" -b

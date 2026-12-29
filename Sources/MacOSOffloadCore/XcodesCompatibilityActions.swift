@@ -9,7 +9,7 @@ public struct XcodesCompatibilityActions {
     let attached: (String, [String], [String: String]) throws -> Int32
     /// Where the Xcodes of this Mac are.
     var places = XcodePlaces()
-    /// Saves the mounted images during a long copy. Only tests set it.
+    /// Looks after the mounts during an import or a long copy. Only tests set it.
     var saver: MountActions?
     /// The free space for a runtime from Apple's image. Only tests set it.
     var freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes

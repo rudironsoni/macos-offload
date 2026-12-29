@@ -400,7 +400,7 @@ extension XcodesCompatibilityActions {
         }
         func work() throws -> [String] {
             let config = try storage(given, apps: false)
-            let actions = MountActions(runner: runner)
+            let actions = saver ?? MountActions(runner: runner)
             if image, let mount = try ManagedMounts.installed(config: config).first(where: { $0.id == "runtimes" }) {
                 return try unpackRuntimes(from: path, into: mount, given: given, config: config, dryRun: dryRun)
             }
@@ -442,6 +442,9 @@ extension XcodesCompatibilityActions {
                 + ["Experimental: not tested with a real Apple runtime"]
             if dryRun { return plan }
             if image { try fileManager.createDirectory(atPath: folder, withIntermediateDirectories: true) }
+            if let shown = try ManagedMounts.installed(config: config).first(where: { !image && $0.id == "runtimes" }) {
+                actions.markRuntimesUnseen(shown, config: config)
+            }
             let stage = folder + "/.runtime-" + UUID().uuidString
             try publishCopy(of: path, to: dest, as: stage, config: config) {
                 if image {
@@ -451,7 +454,7 @@ extension XcodesCompatibilityActions {
                 }
                 guard try storage(given, apps: false) == config else { throw CommandError("storage changed during import") }
             }
-            return plan + internalRuntimes(config)
+            return plan + (image ? [] : showToService(config)) + internalRuntimes(config)
         }
         if dryRun { return try work() }
         return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
@@ -470,15 +473,15 @@ extension XcodesCompatibilityActions {
     }
 
     /// Measured on macOS 26 and 27: Xcode 26 asks its own list of installed platforms, which has only
-    /// what macOS installed. Without the runtime of its SDK there it hides every simulator.
+    /// what macOS installed. Without the runtime of its SDK there it hides every simulator and refuses to build for any.
     static let xcode26Limit = "With Xcode 27 or later you can choose the simulators of these runtimes. Xcode 26 shows no simulator "
-        + "unless the runtime of its own iOS version is also installed on this Mac. It only builds for any simulator."
+        + "and does not build for one unless the runtime of its own iOS version is also installed on this Mac."
 
     /// Copies the runtimes out of Apple's image into the sparsebundle in the folder where macOS
     /// itself looks for them, so Xcode finds them too.
     private func unpackRuntimes(from image: String, into mount: ManagedMount, given: StorageConfig, config: StorageConfig, dryRun: Bool) throws -> [String] {
         let folder = mount.mountPoint
-        let actions = MountActions(runner: runner)
+        let actions = saver ?? MountActions(runner: runner)
         func requireReady() throws {
             try StorageTransfer.checkPath(folder, below: config.home)
             _ = try actions.verifiedMountedIDs(mounts: [mount])
@@ -513,6 +516,7 @@ extension XcodesCompatibilityActions {
             // A runtime has very many small files, and each one takes whole blocks and an entry.
             // A full SSD would also stop the writes to the other images on it.
             try requireSpace(bytes + bytes / 20 + 64 << 20, on: config, and: folder, unfinished: unfinished, freeBytes: freeBytes)
+            actions.markRuntimesUnseen(mount, config: config)
             for name in missing {
                 let stage = folder + "/.runtime-" + UUID().uuidString
                 try publishCopy(of: source + "/" + name, to: folder + "/" + name, as: stage, config: config) {
@@ -523,7 +527,13 @@ extension XcodesCompatibilityActions {
             }
             return (missing, there)
         }
-        return plan + copied.map { "Copied \($0)" } + skipped.map { "Already there: \($0)" } + internalRuntimes(config)
+        return plan + copied.map { "Copied \($0)" } + skipped.map { "Already there: \($0)" } + showToService(config) + internalRuntimes(config)
+    }
+
+    /// What the user has to do before a new runtime works. Nothing in most cases.
+    private func showToService(_ config: StorageConfig) -> [String] {
+        (saver ?? MountActions(runner: runner)).showRuntimesToService(config) ? []
+            : ["No simulator starts with the new runtime yet, because a simulator or a build is running. Shut down the simulators. It works within a minute after that."]
     }
 
     /// A beta and the final version of a runtime have the same name.

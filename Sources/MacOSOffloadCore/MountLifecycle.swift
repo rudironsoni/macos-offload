@@ -121,6 +121,8 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     /// Images whose check gave no answer, until they are mounted, the disk comes back or the user runs
     /// repair. They are still in `unchecked`.
     var unanswered: [String]?
+    /// Apple's simulator service has not read the runtimes since they changed.
+    var runtimesUnseen: Bool?
 
     public init(
         schemaVersion: Int = 1,

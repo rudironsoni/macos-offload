@@ -313,7 +313,9 @@ macos-offload xcodes runtime-import "/path/to/Runtime.dmg" --dry-run
 
 A runtime needs more space unpacked than its installer: iOS 26.5 needs about 22 GB. When the runtime works, you can delete the installer. If the same runtime is also installed on the internal disk, delete that one: the import prints the commands.
 
-With Xcode 27 or later you can choose the simulators of these runtimes as usual. Xcode 26 shows no simulator unless the runtime of its own iOS version is also installed on the internal disk. Without it, Xcode 26 only builds for any simulator (`-destination 'generic/platform=iOS Simulator'`), and `simctl` runs the app.
+With Xcode 27 or later you can choose the simulators of these runtimes as usual. Xcode 26 shows no simulator and does not build for one unless the runtime of its own iOS version is also installed on the internal disk. `simctl` works with both.
+
+Apple's simulator service reads the runtimes only when it starts. macos-offload restarts it after an import and when the SSD returns, but not while a simulator or a build runs. Then it waits until they end.
 
 An unpacked `.simruntime` folder works too, if you can read all of it. The folders that macOS shows for its own runtimes have protected parts, so use the installer for those. Existing user runtime folders require an explicit migration choice.
 

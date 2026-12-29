@@ -64,6 +64,8 @@ public struct MountActions {
     var diskExit: DiskExiting
     /// Where this Mac has its Xcodes.
     var xcodes = XcodePlaces()
+    /// The home folder whose runtimes Apple's simulator service reads.
+    var serviceHome = NSHomeDirectory()
     /// Called for each mount that was cut off by force because its disk is gone.
     var onForcedRelease: (@Sendable (DiskImageAttachment) -> Void)?
     /// Called before each long copy.
@@ -1525,6 +1527,7 @@ public struct MountActions {
         }
         snapshot.attachedRoots = attachedRoots(for: snapshot, previous: previous?.knownRoots)
         snapshot.unchecked = previous?.unchecked
+        snapshot.runtimesUnseen = previous?.runtimesUnseen
         // The next connection of the disk asks again.
         snapshot.damaged = snapshot.state == .waitingForVolume ? nil : previous?.damaged
         snapshot.unanswered = snapshot.state == .waitingForVolume ? nil : previous?.unanswered
@@ -1660,6 +1663,7 @@ public struct MountActions {
             let wasOwed = isCheckOwed(managedMount, config: config)
             // Before the attach, because the disk can go away right after it.
             markInUse(managedMount, config: config)
+            markRuntimesUnseen(managedMount, config: config)
             var ranOut = false
             do {
                 try images.attach(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime) {
@@ -1683,6 +1687,7 @@ public struct MountActions {
                 }
             }
             forgetUnanswered(managedMount, config: config)
+            if managedMount.id == "runtimes" { showRuntimesToService(config) }
             onAttach(managedMount.id)
         }
         return actions

@@ -9,6 +9,7 @@
 - Move Rust, Python and Node toolchains, the pnpm store, the Android SDK and virtual devices, Playwright browsers, Hugging Face and Ollama models, Colima and JetBrains caches as disk images at their normal paths. They work from every terminal, editor and the Dock.
 - Show an unplugged SSD as `OFFLINE` with exit code 69 in `mounts status` and `doctor`, and notify once when it disconnects.
 - Eject the SSD from Finder or Disk Utility. The agent saves and closes the images first, or says which program is in the way.
+- Restart Apple's simulator service after a runtime import and when the SSD returns, because it does not see the runtime otherwise. Wait while a simulator or a build runs.
 - Wait for macOS when it keeps a simulator runtime on the SSD open after the last simulator, and say what it is doing or which simulators to shut down.
 - Mount the images again when Ctrl-C stops an `eject`.
 - Name the programs that keep the SSD in use before `eject` stops anything.

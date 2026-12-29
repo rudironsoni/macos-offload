@@ -161,7 +161,7 @@ extension MountActions {
     }
 
     /// `orNew`: also without a snapshot, because this may be the only place that remembers it.
-    private func change(_ config: StorageConfig, orNew: Bool = false, _ change: (inout MountLifecycleSnapshot) -> Void) throws {
+    func change(_ config: StorageConfig, orNew: Bool = false, _ change: (inout MountLifecycleSnapshot) -> Void) throws {
         let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
         guard var snapshot = try previous ?? (orNew ? newSnapshot(config) : nil) else { return }
         change(&snapshot)

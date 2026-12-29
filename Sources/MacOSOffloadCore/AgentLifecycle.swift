@@ -129,6 +129,7 @@ final class AgentLifecycle {
 
     /// After a mount round. `before` is the mount table from before it.
     private func lookAfterSimulators(before: [MountEntry], saved: MountConfiguration) throws {
+        actions.showRuntimesToService(config)
         let now = try actions.state.mounts()
         // Without a set there is no reason to look for the disk.
         guard try ManagedMounts.installed(config: config).contains(where: { $0.isDeviceSet && now.entry(at: $0.mountPoint) != nil }) else { return }
@@ -151,6 +152,7 @@ final class AgentLifecycle {
         try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 1) {
             try MountOperation.requireClear(config)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) else { return }
+            actions.showRuntimesToService(config)
             let mounts = try ManagedMounts.installed(config: config)
             let table = try actions.state.mounts()
             if mounts.contains(where: { table.entry(at: $0.mountPoint) == nil }) {
