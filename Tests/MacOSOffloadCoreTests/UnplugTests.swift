@@ -118,7 +118,7 @@ struct ReusedDiskNumberTests {
     private func detachAll() {
         for path in [image, ssd] {
             for attached in (try? state.attachments().attachments(of: path)) ?? [] {
-                try? hdiutil("detach", "-force", attached.wholeDisk ?? "")
+                try? detachImage(attached.wholeDisk ?? "", force: true)
             }
             try? FileManager.default.removeItem(atPath: path)
         }
