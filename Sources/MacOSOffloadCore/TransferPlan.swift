@@ -2,9 +2,11 @@ import Foundation
 
 extension Components {
     static func installCommand(_ ids: [String]) -> String {
-        let risky = ids.contains { component($0)?.tier == .yolo }
-        return "macos-offload mounts install\(risky ? " --profile yolo" : "") --only \(ids.joined(separator: ","))"
+        "macos-offload mounts install\(needsYolo(ids) ? " --profile yolo" : "") --only \(ids.joined(separator: ","))"
     }
+
+    /// These are only installed with `--profile yolo`.
+    static func needsYolo(_ ids: [String]) -> Bool { ids.contains { component($0)?.tier == .yolo } }
 
     static let unplugRisk = "A pull without macos-offload eject can lose the last seconds and damage a file that is being written. "
         + "For a virtual disk that can be everything in it, so quit the programs that use these files before you unplug."

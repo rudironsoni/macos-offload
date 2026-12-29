@@ -15,15 +15,20 @@ struct MissingSavedState {
         guard try MountLifecycleFiles.loadConfiguration(config: given, fileManager: .default) == nil else { return nil }
         let agent = try StorageTransfer.info(given.mountUserLaunchAgentPath) != nil
         let attachments = try state.attachments()
+        // Another home can have the same SSD, and its images then have the same paths. The folder where
+        // one is mounted tells whose it is. Without one it is ours when this home had an install.
+        let hadInstall = try agent || StorageTransfer.info(given.mountStatePath) != nil
+        let table = try state.mounts()
         var found: String?
         let images = ManagedMounts.catalogue(config: given).filter { mount in
             let below = mount.imagePath.dropFirst(given.root.count)
             return attachments.contains { attachment in
-                if PathMatching.same(attachment.imagePath, mount.imagePath) { return true }
-                // Our folder and our file name, on a disk that is not the given one.
-                guard attachment.imagePath.hasSuffix(below),
+                let isSame = PathMatching.same(attachment.imagePath, mount.imagePath)
+                if isSame, attachment.mountPoints.isEmpty { return hadInstall || table.entry(at: mount.mountPoint) != nil }
+                // Or our folder and our file name, on a disk that is not the given one.
+                guard isSame || attachment.imagePath.hasSuffix(below),
                       attachment.mountPoints.contains(where: { PathMatching.same($0, mount.mountPoint) }) else { return false }
-                found = found ?? String(attachment.imagePath.dropLast(below.count))
+                if !isSame { found = found ?? String(attachment.imagePath.dropLast(below.count)) }
                 return true
             }
         }
@@ -47,7 +52,7 @@ struct MissingSavedState {
             : "Still attached: \(ids.joined(separator: ", "))."
         let only = ids.isEmpty ? "COMPONENTS" : ids.joined(separator: ",")
         return "\(config.mountConfigurationPath) is gone. \(what) Nothing was removed. To save the list again, name everything that was installed: "
-            + "macos-offload mounts repair --load --only \(only) --root \(config.root.shellQuoted) --home \(config.home.shellQuoted)"
+            + "macos-offload mounts repair --load\(Components.needsYolo(ids) ? " --profile yolo" : "") --only \(only) --root \(config.root.shellQuoted) --home \(config.home.shellQuoted)"
     }
 
     var check: DoctorCheck {

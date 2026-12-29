@@ -119,6 +119,8 @@ public struct MountActions {
             try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
             let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
             let plan = try installTarget(request, config: config, installed: saved?.components ?? [])
+            // A new list without them would make everybody forget images that are still attached.
+            if let missing = try missingSavedState(config), !Set(missing.images.map(\.id)).isSubset(of: plan.target) { throw missing.error }
             // Without a saved install, repair would install the default components, not the chosen ones.
             let next = saved == nil ? "the same macos-offload command again" : "macos-offload mounts repair --load"
             for mount in Components.mounts(ids: plan.target, config: config) {
@@ -886,7 +888,12 @@ public struct MountActions {
             }
             if !alreadyDetached {
                 // Attempts every mount, but keeps the agent and records if any stays.
-                let mounts = try ManagedMounts.installed(config: config, fileManager: fileManager)
+                var mounts = try ManagedMounts.installed(config: config, fileManager: fileManager)
+                if try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) == nil {
+                    // MissingSavedState found nothing of this home, so what is attached is of another one.
+                    let attached = try state.attachments()
+                    mounts.removeAll { !attached.attachments(of: $0, probe: probe).isEmpty }
+                }
                 let result = unmount(mounts, dryRun: dryRun, closed: didDetach)
                 if let failure = result.first { throw failure }
                 actions += result.actions

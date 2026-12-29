@@ -54,6 +54,54 @@ private func namesBoth(_ text: String?) -> Bool {
     #expect(!world.status().checks.contains { $0.label == MissingSavedState.label })
 }
 
+/// A shorter list would make everybody forget the rest, which is still attached.
+@Test(arguments: [true, false]) func aShorterListIsRefusedWhileMoreIsAttached(dryRun: Bool) throws {
+    let world = try worldWithoutItsList()
+    for request in [ComponentRequest(only: ["archives"]), ComponentRequest(only: ["derived-data"])] {
+        let error = #expect(throws: CommandError.self) { try world.install(request, dryRun: dryRun) }
+        #expect(error?.exitCode == 78 && namesBoth(error?.message))
+        #expect(world.saved() == nil)
+        #expect(world.attached == ["archives", "previews"])
+    }
+    // More than what is attached is fine.
+    _ = try world.install(ComponentRequest(only: ["archives", "previews", "derived-data"]))
+    #expect(world.saved()?.components == ["derived-data", "archives", "previews"])
+}
+
+/// repair refuses some components without this word, so the advice needs it.
+@Test func theAdviceWorksForComponentsThatNeedTheYoloProfile() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(profile: .yolo, only: ["archives", "runtimes"]))
+    try FileManager.default.removeItem(atPath: world.config.mountConfigurationPath)
+    let missing = try #require(try world.actions.missingSavedState(world.config))
+    #expect(missing.detail.contains("mounts repair --load --profile yolo --only runtimes,archives --root"))
+}
+
+/// Both homes use the same SSD, so the images have the same paths.
+@Test func theImagesOfAnotherHomeAreNotOurs() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    let other = StorageConfig(root: world.config.root, home: try engineTemporaryDirectory())
+    #expect(try world.actions.missingSavedState(other) == nil)
+    #expect(!world.actions.status(config: other, scope: .user).checks.contains { $0.label == MissingSavedState.label })
+    _ = try world.actions.uninstall(config: other, scope: .user, unload: false, dryRun: false)
+
+    // Nor while one of them is attached without its volume, as in a check.
+    let archives = Components.mounts(ids: ["archives"], config: world.config)[0]
+    world.state.keepOnlyTheImage(archives)
+    #expect(try world.actions.missingSavedState(other) == nil)
+    _ = try world.actions.uninstall(config: other, scope: .user, unload: false, dryRun: false)
+    #expect(try world.state.attachments().count == 2)
+    #expect(world.saved()?.components == ["archives", "previews"])
+
+    // The home that it belongs to still names it when its list is lost.
+    try FileManager.default.removeItem(atPath: world.config.mountConfigurationPath)
+    try FileManager.default.removeItem(atPath: world.config.mountUserLaunchAgentPath)
+    world.state.detach(Components.mounts(ids: ["previews"], config: world.config)[0])
+    #expect(try world.actions.missingSavedState(world.config)?.images.map(\.id) == ["archives"])
+    #expect(try world.actions.missingSavedState(other) == nil)
+}
+
 @Test func onlyTheAgentFileIsEnoughToMissTheList() throws {
     let world = try worldWithoutItsList()
     world.detachAll()
