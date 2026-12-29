@@ -270,6 +270,9 @@ public enum Components {
         otherDeviceSupport("macos", "macOS", "Mac", "another Mac")
     ]
 
+    /// The files that Xcode copies from devices, of every kind.
+    static let deviceSupport = ["device-support"] + otherDeviceSupport.map(\.id)
+
     /// Why setup and the profiles leave out one of these parts.
     enum LeftOut: Equatable {
         /// By name it can be installed.

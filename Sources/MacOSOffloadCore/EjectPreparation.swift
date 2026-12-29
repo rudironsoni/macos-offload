@@ -60,9 +60,9 @@ struct EjectPreparation {
         switch (tool.path as NSString).lastPathComponent {
         case "xcodebuild", "swift-build", "swift-frontend": return ["archives", "derived-data", "previews", "test-devices"]
         case "swift-test", "xctest": return ["derived-data", "test-devices", "devices"]
-        case "devicectl", "ios-deploy": return ["device-support"]
+        case "devicectl", "ios-deploy": return Components.deviceSupport
         case "XCPreviewAgent", "XCPreviewAgentRunner": return ["previews"]
-        case "Xcode": return ["derived-data", "archives", "previews", "device-support"]
+        case "Xcode": return ["derived-data", "archives", "previews"] + Components.deviceSupport
         default: return []
         }
     }

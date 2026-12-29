@@ -45,6 +45,7 @@
 - Never eject a reconnected SSD that got the disk number of an image left behind by its unplug.
 - Keep retrying a failed image attach while the SSD is connected.
 - Mount and eject while macOS shows a password window for another disk image. `diskutil` answers nobody until that window is closed.
+- Count Xcode, `devicectl` and `ios-deploy` as users of the watchOS, tvOS, visionOS and macOS device files too, before an eject and before sleep.
 - Never make macOS ask for an admin password: stop with a message when a folder to mount on is owned by another user or is on a disk that ignores ownership.
 - Move folders without write permission during migration, restore and recovery. macOS 15 refused this.
 - Let `xcodes` ask for input and receive Ctrl-C. Remove failed Xcode and runtime copies, or name what could not be removed.

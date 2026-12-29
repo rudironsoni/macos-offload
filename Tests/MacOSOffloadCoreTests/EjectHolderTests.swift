@@ -432,3 +432,12 @@ func aProgramThatIsEndingDoesNotStopAnEject(_ name: String) {
     errno = EBUSY
     #expect(SystemVolumeSyncer.reason(-1) == String(cString: strerror(EBUSY)))
 }
+
+/// Every kind of device has a folder and an image of its own, and Xcode writes to all of them.
+@Test(arguments: ["Xcode", "devicectl", "ios-deploy"])
+func aProgramForDevicesUsesTheFilesOfEveryKindOfDevice(_ name: String) {
+    let ids = Components.all.map(\.id).filter { $0.hasPrefix("device-support") }
+    #expect(ids.count == 5)
+    let used = EjectPreparation.components(usedBy: .init(uid: getuid(), pid: 50, path: "/somewhere/" + name))
+    #expect(Set(ids).isSubset(of: used))
+}
