@@ -500,6 +500,8 @@ final class ComponentWorld: @unchecked Sendable {
         actions.ejectPatience = ejectPatience
         actions.diskSiblings = diskSiblings
         if let xcodes { actions.xcodes = xcodes }
+        // A signal that another test sends to this process must not stop a compact.
+        actions.isStopped = { false }
         return actions
     }
 

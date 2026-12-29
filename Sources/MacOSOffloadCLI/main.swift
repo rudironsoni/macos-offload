@@ -338,7 +338,11 @@ struct CLI {
             let config = try makeConfig(arguments: &arguments)
             try arguments.rejectUnknown()
             log?.start()
-            show(try MountActions().compact(config: config, only: only, dryRun: dryRun, detach: detach))
+            let reporter = reporter()
+            defer { reporter.finish() }
+            var actions = MountActions()
+            actions.onStep = { reporter.step($0) }
+            show(try actions.compact(config: config, only: only, dryRun: dryRun, detach: detach))
         case "flush":
             try mountsFlush(arguments: &arguments)
         case "reserve":

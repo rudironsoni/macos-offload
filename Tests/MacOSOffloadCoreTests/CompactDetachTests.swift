@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import MacOSOffloadCore
@@ -376,4 +377,145 @@ func aRealImageThatStayedSmallGetsItsSizeBack(_ command: String, isKilledResize:
     #expect(try String(contentsOfFile: marker, encoding: .utf8) == "kept")
     #expect(try actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint))
     print("resized with", shrink)
+}
+
+// MARK: - who still has the image open
+
+private let helper = "/System/Library/PrivateFrameworks/DiskImages.framework/Resources/diskimages-helper"
+
+/// hdiutil that died leaves its helper, and that one keeps the image. Nothing can resize it then.
+@Test(arguments: ["recover", "repair"], [ComponentWorld.capacity, 600_000_000])
+func aHelperThatKeepsTheImageIsNamedAndTheJournalStays(_ command: String, _ size: Int64) throws {
+    let held = LockedBox("")
+    let world = try compactWorld { exe, args in
+        guard !held.value.isEmpty else { return nil }
+        if exe == "/usr/sbin/lsof" {
+            let isAsked = args.contains(held.value + "/token")
+            return ProcessResult(exitCode: 0, stdout: isAsked ? "p222\nu501\nf5\nG0x3;0x0\nn\(held.value)/token\n" : "", stderr: "")
+        }
+        if exe == "/bin/ps" { return ProcessResult(exitCode: 0, stdout: "\(getuid()) 222 \(helper)\n", stderr: "") }
+        guard args.contains("resize"), args.last == held.value else { return nil }
+        return ProcessResult(exitCode: 35, stdout: "", stderr: "Resource temporarily unavailable")
+    }
+    let mount = Components.mounts(ids: ["archives"], config: world.config)[0]
+    var journal = try MountOperation(kind: .compact, config: world.config, uuid: try #require(world.saved()).volumeUUID,
+                                     previous: world.saved(), mounts: [mount], table: world.state.mounts())
+    journal.sizes = ["archives": ImageSize(bytes: ComponentWorld.capacity, sectors: nil)]
+    try journal.save(world.config)
+    world.state.detach(mount)
+    try writeCapacity(size, volume: 600_000_000, of: mount.imagePath)
+    held.update { $0 = mount.imagePath }
+    func goOn() throws {
+        _ = try command == "recover" ? world.actions.recover(config: world.config, dryRun: false) : world.install()
+    }
+
+    let error = #expect(throws: CommandError.self) { try goOn() }
+    #expect(error?.message.contains("diskimages-helper (PID 222)") == true)
+    #expect(error?.message.contains(mount.imagePath) == true && error?.message.contains("kill -9 222") == true)
+    #expect(error?.message.contains("macos-offload mounts recover") == true)
+    #expect(FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+    #expect(world.attached == ["previews"])
+    #expect(!world.runner.commands.contains { $0.contains("kill") })
+
+    held.update { $0 = "" }
+    try goOn()
+    #expect(try volumeSize(mount.imagePath) == ComponentWorld.capacity)
+    #expect(world.attached == ["archives", "previews"])
+    #expect(!FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+}
+
+/// Ctrl-C while hdiutil works. The images get their size back and are mounted before we go.
+@Test func aStopInTheMiddleOfACompactPutsEverythingBack() throws {
+    let stopped = LockedBox(false)
+    let cutOff = LockedBox<[Bool]>([])
+    let world = try compactWorld { _, args in
+        // The runner ends a command whose window is not valid any more.
+        guard args.first == "compact" else { return nil }
+        stopped.update { $0 = true }
+        let isEnded = PowerWindow.current?.valid() == false
+        cutOff.update { $0.append(isEnded) }
+        return isEnded ? ProcessResult(exitCode: 124, stdout: "", stderr: "canceled") : nil
+    }
+    let said = LockedBox<[String]>([])
+    var actions = world.actions
+    actions.isStopped = { stopped.value }
+    actions.onStep = { line in said.update { $0.append(line) } }
+    let error = #expect(throws: CommandError.self) { try actions.compact(config: world.config, only: nil, dryRun: false, detach: true) }
+    #expect(cutOff.value == [true])
+    #expect(error?.message.contains("Stopped") == true)
+    #expect(said.value.contains { $0.contains("Stopped") })
+    #expect(world.attached == ["archives", "previews"])
+    #expect(try volumeSize(world.config.mountArchivesImage) == ComponentWorld.capacity)
+    #expect(!FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+}
+
+/// A real compact is over in a moment, and ps is too slow to see it.
+private func isCompacting(below parent: pid_t) -> Bool {
+    var children = [pid_t](repeating: 0, count: 32)
+    let count = Int(proc_listchildpids(parent, &children, Int32(children.count * MemoryLayout<pid_t>.size)))
+    return children.prefix(max(0, count)).contains { child in
+        var name: [Int32] = [CTL_KERN, KERN_PROCARGS2, child]
+        var size = 65_536
+        var data = [UInt8](repeating: 0, count: size)
+        guard sysctl(&name, 3, &data, &size, nil, 0) == 0 else { return false }
+        let words = data.prefix(size).split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        return words.contains("compact") && words.contains { $0.hasSuffix("hdiutil") }
+    }
+}
+
+/// Stops the built tool while hdiutil compacts a real image. Temporary root and home only.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"), arguments: [SIGTERM, SIGHUP, SIGKILL])
+func aRealCompactThatIsStoppedCanBeFinished(_ signal: Int32) throws {
+    let tool = try #require(builtTool(), "macos-offload is not built next to the tests")
+    let c = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    let actions = MountActions(reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    let mount = try #require(Components.mounts(ids: ["device-support"], config: c).first)
+    defer {
+        if (try? actions.unmount(managedMount: mount, dryRun: false)) != nil { try? FileManager.default.removeItem(atPath: c.root) }
+    }
+    _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false,
+                            components: ComponentRequest(only: [mount.id]))
+    let marker = mount.mountPoint + "/marker"
+    try "kept".write(toFile: marker, atomically: true, encoding: .utf8)
+    let part = Data((0..<1_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+    #expect(FileManager.default.createFile(atPath: mount.mountPoint + "/big", contents: nil))
+    let file = try #require(FileHandle(forWritingAtPath: mount.mountPoint + "/big"))
+    for _ in 0..<600 { try file.write(contentsOf: part) }
+    try file.close()
+    try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
+    try FileManager.default.removeItem(atPath: mount.mountPoint + "/big")
+    let (bytes, volume) = (try capacity(mount.imagePath), try mountedSize(mount.mountPoint))
+
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: tool)
+    child.arguments = ["mounts", "compact", "--detach", "--root", c.root, "--home", c.home]
+    child.standardOutput = FileHandle.nullDevice
+    child.standardError = FileHandle.nullDevice
+    try child.run()
+    let end = Date() + 60
+    while child.isRunning, Date() < end, !isCompacting(below: child.processIdentifier) { usleep(1_000) }
+    try #require(child.isRunning, "it was too fast")
+    kill(child.processIdentifier, signal)
+    child.waitUntilExit()
+
+    if signal == SIGKILL {
+        // Nobody can hold this one back. Whoever goes on is told who has the image, and what to do.
+        for _ in 0..<5 {
+            do { _ = try actions.recover(config: c, dryRun: false); break } catch {
+                let text = actions.describe(error)
+                print("recover:", text)
+                let step = try #require(text.firstMatch(of: /kill -9 (\d+)/))
+                // Only the helper of this test: it has this image open.
+                kill(try #require(pid_t(step.1)), SIGKILL)
+                usleep(300_000)
+            }
+        }
+    } else {
+        #expect(child.terminationReason == .uncaughtSignal && child.terminationStatus == signal)
+    }
+    #expect(!FileManager.default.fileExists(atPath: MountOperation.path(c)))
+    #expect(try capacity(mount.imagePath) >= bytes)
+    #expect(try actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint))
+    #expect(try mountedSize(mount.mountPoint) == volume)
+    #expect(try String(contentsOfFile: marker, encoding: .utf8) == "kept")
 }

@@ -65,6 +65,8 @@ public struct MountActions {
     var onForcedRelease: (@Sendable (DiskImageAttachment) -> Void)?
     /// Called before each long copy.
     public var onStep: (@Sendable (String) -> Void)?
+    /// Whether the user wants to stop, while Ctrl-C is held.
+    var isStopped: @Sendable () -> Bool = { InterruptHold.isPending }
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),

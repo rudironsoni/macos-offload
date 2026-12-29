@@ -26,7 +26,13 @@ extension MountActions {
             return try compact(mounts, config: config, saved: saved, dryRun: dryRun)
         }
         if dryRun { return try work() }
-        return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager) { try pausingLegacyAgents(given, work) }
+        return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager) {
+            // Ctrl-C waits until every image has its size back and is mounted again.
+            let interrupts = InterruptHold()
+            interrupts.begin()
+            defer { interrupts.release() }
+            return try pausingLegacyAgents(given, work)
+        }
     }
 
     private func compact(_ mounts: [ManagedMount], config: StorageConfig, saved: MountConfiguration, dryRun: Bool) throws -> [String] {
@@ -58,6 +64,7 @@ extension MountActions {
             try record.save(config)
             journal = record
             for (index, mount) in mounts.enumerated() {
+                guard !isStopped() else { throw Self.stopped }
                 let current = try requireDetached(mount, config: config)
                 guard let size = record.sizes?[mount.id], originals[index].st_dev == current.st_dev,
                       originals[index].st_ino == current.st_ino else {
@@ -65,7 +72,7 @@ extension MountActions {
                 }
                 // A large image can take hours. Stopping it halfway frees nothing.
                 try runOrThrow(DiskImageTool.shrinkCommand(imagePath: mount.imagePath, from: size), timeoutSeconds: .infinity)
-                try runOrThrow(DiskImageTool.compactCommand(imagePath: mount.imagePath), timeoutSeconds: .infinity)
+                try compactUntilStopped(mount)
                 try putSizeBack(mount, size)
                 try record.record(mount.id, config: config)
                 journal = record
@@ -75,12 +82,45 @@ extension MountActions {
         } catch {
             // Whatever happened, no image may stay small or detached.
             let end = finishCompact(journal, mounted: mounted, config: config)
-            throw CommandError(([describe(error)] + end.problems + end.notes + results).joined(separator: "\n"),
-                               exitCode: (error as? CommandError)?.exitCode ?? 75)
+            let text = ([describe(error)] + end.problems + end.notes + results).joined(separator: "\n")
+            // The signal that waits ends this process before anybody can print the error.
+            if isStopped() { onStep?(text) }
+            throw CommandError(text, exitCode: (error as? CommandError)?.exitCode ?? 75)
         }
         let end = finishCompact(journal, mounted: mounted, config: config)
         guard end.problems.isEmpty else { throw CommandError((end.problems + results).joined(separator: "\n"), exitCode: 75) }
         return results
+    }
+
+    private static let stopped = CommandError("Stopped before everything was compacted.", exitCode: 130)
+
+    /// hdiutil cleans up when somebody asks it to stop. When its parent dies instead, its helper stays
+    /// and keeps the image. So a stop goes to hdiutil first, and we wait for its end.
+    private func compactUntilStopped(_ mount: ManagedMount) throws {
+        do {
+            try PowerWindow.$current.withValue(PowerWindow(deadline: nil, valid: { [isStopped] in !isStopped() })) {
+                try runOrThrow(DiskImageTool.compactCommand(imagePath: mount.imagePath), timeoutSeconds: .infinity)
+            }
+        } catch where isStopped() { throw Self.stopped }
+    }
+
+    /// Nobody can resize an image that another process has open. The caller proved that it is not attached.
+    private func requireNobodyHasOpen(_ mount: ManagedMount, config: StorageConfig) throws {
+        let image = mount.imagePath
+        let files = [image] + ["token", "lock", "bands", "Info.plist"].map { image + "/" + $0 }
+        let prep = preparation(config, mounts: [])
+        let deadline = ContinuousClock.now + .seconds(ejectPatience)
+        while let use = prep.diskUse(on: files) {
+            guard let holder = use.running.first(where: { use.used[$0.pid] != nil && $0.pid != getpid() }) else { return }
+            // Without hdiutil its helper never ends. Others can still be at work for a moment.
+            let isHelper = holder.name == "diskimages-helper"
+            if ContinuousClock.now >= deadline || isHelper && !use.running.contains(where: { $0.name == "hdiutil" }) {
+                let step = isHelper ? "It was left behind when a compact was stopped. To end it: kill -9 \(holder.pid)"
+                    : "Wait until it ends, or quit it."
+                throw CommandError("\(holder.name) (PID \(holder.pid)) still has \(image) open. \(step)", exitCode: 75)
+            }
+            usleep(200_000)
+        }
     }
 
     private func finishCompact(_ journal: MountOperation?, mounted: [ManagedMount], config: StorageConfig) -> (problems: [String], notes: [String]) {
@@ -117,6 +157,7 @@ extension MountActions {
             do {
                 guard let size = journal.sizes?[mount.id] else { throw CommandError("no saved size") }
                 _ = try requireDetached(mount, config: config)
+                try requireNobodyHasOpen(mount, config: config)
                 let wasSmall = try DiskImageTool.capacity(of: mount.imagePath) < size.bytes
                 var refusal: Error?
                 // A killed resize can leave an image with its old size and a small volume in it. Growing
