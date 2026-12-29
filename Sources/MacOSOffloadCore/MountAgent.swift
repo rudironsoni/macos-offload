@@ -114,7 +114,7 @@ extension MountAgent {
             do {
                 failure = try PowerWindow.$current.withValue(window) {
                     try MountLifecycleFiles.withLock(config: config, fileManager: .default, timeoutSeconds: 0, shared: true) {
-                        let current = effectiveRoot.value { actions.effectiveConfig(config) }
+                        let current = effectiveRoot.value { actions.savingConfig(config) }
                         return try flusher.flush(config: current)
                             .compactMap { outcome in outcome.error.map { "\(outcome.path): \($0)" } }
                             .first

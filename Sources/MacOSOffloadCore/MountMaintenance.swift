@@ -61,6 +61,7 @@ extension MountActions {
             // stop finds the old sizes here.
             var record = try MountOperation(kind: .compact, config: config, uuid: saved.volumeUUID, previous: saved,
                                             mounts: mounts, table: table)
+            record.images = Dictionary(uniqueKeysWithValues: zip(mounts, originals).map { ($0.id, UInt64($1.st_ino)) })
             record.sizes = Dictionary(uniqueKeysWithValues: try mounts.map { ($0.id, try images.size(imagePath: $0.imagePath)) })
             try record.save(config)
             journal = record
@@ -75,6 +76,7 @@ extension MountActions {
                 try savingOthers(config) {
                     try runOrThrow(DiskImageTool.shrinkCommand(imagePath: mount.imagePath, from: size), timeoutSeconds: .infinity)
                     try compactUntilStopped(mount)
+                    try requireSame(mount, as: UInt64(current.st_ino))
                     try putSizeBack(mount, size)
                 }
                 try record.record(mount.id, config: config)
@@ -97,8 +99,7 @@ extension MountActions {
 
     /// Resizing moves data. That can make damage worse, so here a check without an answer is not enough.
     private func requireChecked(_ mount: ManagedMount, config: StorageConfig) throws {
-        guard try !checkAfterLoss(mount, config: config, dryRun: false).isEmpty,
-              MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.unchecked?.contains(mount.id) == true else { return }
+        guard try checkAfterLoss(mount, config: config) == .unanswered else { return }
         throw CommandError("\(mount.id) was not checked for damage after the SSD went away, because the check did not finish. "
             + "Nothing was compacted. Run the command again to check it again.", exitCode: 75)
     }
@@ -146,6 +147,13 @@ extension MountActions {
         journal.map { finishCompact($0, config: config) } ?? (mountAgain(mounted, config: config), [])
     }
 
+    /// The work can take long, and the old size belongs to the image that we began with.
+    private func requireSame(_ mount: ManagedMount, as inode: UInt64) throws {
+        guard try StorageTransfer.info(mount.imagePath).map({ UInt64($0.st_ino) }) == inode else {
+            throw CommandError("somebody replaced \(mount.imagePath) during the work. Its size was not changed.", exitCode: 78)
+        }
+    }
+
     private func putSizeBack(_ mount: ManagedMount, _ size: ImageSize) throws {
         try runOrThrow(DiskImageTool.growCommand(imagePath: mount.imagePath, to: size), timeoutSeconds: .infinity)
         let bytes = try DiskImageTool.capacity(of: mount.imagePath)
@@ -188,6 +196,7 @@ extension MountActions {
                 // such an image does nothing, so it gets small first. Seen with diskutil and hdiutil.
                 do { try savingOthers(config) { try runOrThrow(DiskImageTool.shrinkCommand(imagePath: mount.imagePath, from: size), timeoutSeconds: .infinity) } }
                 catch where !wasSmall { refusal = error } catch {}
+                try requireSame(mount, as: UInt64(image.st_ino))
                 do { try savingOthers(config) { try putSizeBack(mount, size) } } catch {
                     guard try DiskImageTool.capacity(of: mount.imagePath) >= size.bytes else {
                         try requireNobodyHasOpen(mount, config: config, after: error)

@@ -20,7 +20,7 @@
 - Warn when the agent is turned off, old, blocked by privacy settings or not running, and after a macOS update.
 - Take over installs and agents from before the rename to `macos-offload`.
 - Add `mounts compact --detach`. Compact now makes an image small for a moment, which gives the space of deleted files back, and restores its size also after a crash.
-- Check an image with your own files once for damage after an unplug without eject. A damaged one stays locked and the others are mounted. Compact leaves an image alone until that check passed.
+- Check an image with your own files once for damage after an unplug without eject, also when the agent was restarted meanwhile. A damaged one stays locked and the others are mounted. Compact leaves an image alone until that check passed.
 - Stop and name the attached images when the saved list `mounts.json` is lost, instead of forgetting them. The agent still saves them every second.
 - Close images together before sleep, uninstall and compact, so that one busy image does not use up the time of the others.
 - Leave new images with rebuildable data out of Time Machine.

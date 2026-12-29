@@ -76,6 +76,16 @@ private struct RenamedWorld {
     #expect(try world.state.attachments().isEmpty)
 }
 
+/// The saved list says where the SSD is. Without it the last known place still counts for saving.
+@Test func theImagesOfARenamedDiskAreSavedWithoutTheSavedList() throws {
+    let world = try RenamedWorld()
+    try world.rename()
+    _ = try world.actions.reconcile(config: world.old, dryRun: false)
+    try FileManager.default.removeItem(atPath: world.old.mountConfigurationPath)
+    let flushed = try MountFlusher(state: world.state, syncer: RecordingSyncer()).flush(config: world.actions.savingConfig(world.old))
+    #expect(flushed.map(\.path) == world.mounts.map(\.mountPoint) + [world.new.root])
+}
+
 /// A byte copy has the same UUID, and a lookup by UUID can name either of the two.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
 func aCopyOfTheDiskIsNeverTakenForTheDisk() throws {
@@ -115,7 +125,7 @@ func aCopyOfTheDiskIsNeverTakenForTheDisk() throws {
     try world.rename()
     _ = try world.actions.reconcile(config: world.old, dryRun: false)
     #expect(try String(contentsOfFile: world.old.mountStatePath, encoding: .utf8).replacingOccurrences(of: "\\/", with: "/").contains(world.old.root))
-    world.mounts.forEach(world.state.detach)
+    Components.mounts(ids: ["archives", "previews"], config: world.new).forEach(world.state.close)
     _ = try world.actions.reconcile(config: world.old, dryRun: false)
     #expect(try !String(contentsOfFile: world.old.mountStatePath, encoding: .utf8).replacingOccurrences(of: "\\/", with: "/").contains(world.old.root))
     #expect(world.attaches == 4)
@@ -180,7 +190,7 @@ func anImageBelowAnUnprovenOldPathIsNotOurs(_ reason: String) throws {
     let uuid = try #require(try place.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString)
     let world = try RenamedWorld(uuid: uuid)
     let first = world.volume.value
-    world.mounts.forEach(world.state.detach)
+    world.mounts.forEach(world.state.close)
     try world.rename()
     _ = try world.actions.reconcile(config: world.old, dryRun: false)
     try #require(try world.state.attachments().allSatisfy { $0.imagePath.hasPrefix(world.new.root) })
@@ -242,7 +252,7 @@ func aComponentCanBeRemovedAfterARename(_ given: String, _ dryRun: Bool) throws 
 @Test(arguments: [true, false])
 func aPlanAfterARenameIsTheSameAsTheRemoval(_ dryRun: Bool) throws {
     let world = try RenamedWorld()
-    world.mounts.forEach(world.state.detach)
+    world.mounts.forEach(world.state.close)
     try world.rename()
     _ = try world.actions.reconcile(config: world.old, dryRun: false)
     let lines = try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: world.old, dryRun: dryRun)

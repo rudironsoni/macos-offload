@@ -197,7 +197,7 @@ private func mountedSize(_ path: String) throws -> UInt64 {
         try? writeCapacity(args[2] == "min" ? 600_000_000 : args[2] == "419020720" ? ComponentWorld.capacity : 1, of: place.value)
         return nil
     }
-    world.detachAll()
+    ManagedMounts.catalogue(config: world.config).forEach(world.state.close)
     place.update { $0 = world.config.mountArchivesImage }
     _ = try world.compact(only: ["archives"], detach: false)
     let resizes = world.runner.commands.filter { $0.contains(" resize ") && !$0.contains("-limits") }
@@ -428,6 +428,27 @@ private func stopCompact(_ world: ComponentWorld, small: Int64? = nil) throws ->
     #expect(lines.contains { $0.contains("archives") && $0.contains("replaced") })
     #expect(world.attached == ["archives", "previews"])
     #expect(!FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+}
+
+/// The image is replaced between the two resizes. The new one is not made as large as the old one.
+@Test(arguments: ["compact", "recover"]) func anImageThatIsReplacedDuringTheWorkIsNotResized(_ command: String) throws {
+    let place = LockedBox("")
+    let world = try compactWorld { _, args in
+        guard !place.value.isEmpty, args.starts(with: ["image", "resize", "--size", "min"]) else { return nil }
+        let image = place.value
+        place.update { $0 = "" }
+        try? FileManager.default.copyItem(atPath: image, toPath: image + ".copy")
+        try? FileManager.default.moveItem(atPath: image, toPath: image + ".old")
+        try? FileManager.default.moveItem(atPath: image + ".copy", toPath: image)
+        return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+    }
+    let mount = Components.mounts(ids: ["archives"], config: world.config)[0]
+    if command == "recover" { _ = try stopCompact(world) }
+    place.update { $0 = mount.imagePath }
+    #expect(throws: CommandError.self) {
+        _ = try command == "recover" ? world.actions.recover(config: world.config, dryRun: false) : world.compact(only: ["archives"])
+    }
+    #expect(!world.runner.commands.contains { $0.contains(" resize ") && $0.contains("\(ComponentWorld.capacity)") })
 }
 
 /// Mounted before the journal says so, a later recover would find it in use and refuse it for ever.

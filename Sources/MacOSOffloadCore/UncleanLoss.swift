@@ -6,9 +6,17 @@ extension MountActions {
     /// Generous: 100,000 files take less than a second.
     static let checkLimit: TimeInterval = 60
 
+    private static func isYours(_ mount: ManagedMount) -> Bool { Components.component(mount.id)?.data == .yours }
+
+    func markInUse(_ mount: ManagedMount) {
+        guard Self.isYours(mount), !InUseMark.isLeft(on: mount.imagePath) else { return }
+        do { try InUseMark.set(on: mount.imagePath) }
+        catch { logger.error("\(describe(error), privacy: .public)") }
+    }
+
     /// Called before a mount that is proven dead is taken away, so that a stop in between loses nothing.
     func markForCheck(_ mounts: [ManagedMount], config: StorageConfig) {
-        let ids = mounts.map(\.id).filter { Components.component($0)?.data == .yours }
+        let ids = mounts.filter(Self.isYours).map(\.id)
         guard !ids.isEmpty else { return }
         do {
             try change(config) { $0.unchecked = Set($0.unchecked ?? []).union(ids).sorted() }
@@ -18,12 +26,30 @@ extension MountActions {
         }
     }
 
-    /// Nothing when the image needs no check. Throws when it is damaged: then it must not be mounted.
+    enum CheckAfterLoss { case notNeeded, good, unanswered }
+
+    /// The caller knows that the image is not mounted. Nothing when it needs no check. Throws when it is
+    /// damaged: then it must not be mounted.
     func checkAfterLoss(_ mount: ManagedMount, config: StorageConfig, dryRun: Bool) throws -> [String] {
-        let marked = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.unchecked ?? []
-        guard marked.contains(mount.id) else { return [] }
         let plan = "check \(mount.imagePath.shellQuoted) for damage, because the SSD went away while it was in use"
-        guard !dryRun else { return [plan] }
+        guard !dryRun else { return needsCheck(mount, config: config) ? [plan] : [] }
+        switch try checkAfterLoss(mount, config: config) {
+        case .notNeeded: return []
+        case .good: return [plan]
+        case .unanswered:
+            return [plan, "Warning: \(mount.id) was not checked for damage, because the check did not finish. The next connection tries again."]
+        }
+    }
+
+    private func needsCheck(_ mount: ManagedMount, config: StorageConfig) -> Bool {
+        InUseMark.isLeft(on: mount.imagePath)
+            || MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.unchecked?.contains(mount.id) == true
+    }
+
+    func checkAfterLoss(_ mount: ManagedMount, config: StorageConfig) throws -> CheckAfterLoss {
+        guard needsCheck(mount, config: config) else { return .notNeeded }
+        // Without an answer the image is mounted and closed again, which takes its own mark away.
+        markForCheck([mount], config: config)
 
         let result = Result { try answerOfCheck(mount) }
         // Whatever stopped the check, the image was attached only for it.
@@ -41,13 +67,14 @@ extension MountActions {
         try release.get()
         guard code == 0 else {
             logger.error("the check of \(mount.id, privacy: .public) ended with \(code)")
-            return [plan, "Warning: \(mount.id) was not checked for damage, because the check did not finish. The next connection tries again."]
+            return .unanswered
         }
+        InUseMark.clear(on: mount.imagePath)
         try change(config) {
             $0.unchecked = Self.without(mount.id, $0.unchecked)
             $0.damaged = Self.without(mount.id, $0.damaged)
         }
-        return [plan]
+        return .good
     }
 
     private func answerOfCheck(_ mount: ManagedMount) throws -> Int32 {

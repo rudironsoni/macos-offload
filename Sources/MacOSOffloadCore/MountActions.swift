@@ -528,6 +528,17 @@ public struct MountActions {
         (try? currentLocation(config)) ?? config
     }
 
+    /// Where to look for images to save. Without the saved list nobody can find the SSD by its UUID,
+    /// and then the places from the last mounts count. Never for a change.
+    public func savingConfig(_ config: StorageConfig) -> StorageConfig {
+        let current = effectiveConfig(config)
+        guard !fileManager.fileExists(atPath: current.root),
+              (try? MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)) == nil,
+              let known = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.knownRoots,
+              let root = known.paths.last(where: { fileManager.fileExists(atPath: $0) }) else { return current }
+        return withEarlierRoots(config.replacingRoot(root), volumeUUID: known.volumeUUID)
+    }
+
     /// The configuration for scripts and the agent. While the volume is mounted as "Name 1" they
     /// keep the saved root: a temporary path would stop working at the next reconnect.
     func scriptConfig(_ config: StorageConfig) throws -> StorageConfig {
@@ -1587,6 +1598,7 @@ public struct MountActions {
                 && probe.isDead(mountPoint: managedMount.mountPoint)
             if !isDead {
                 if isConfiguredImage {
+                    if !dryRun { markInUse(managedMount) }
                     return ["already mounted \(managedMount.mountPoint.shellQuoted)"]
                 }
                 // Alive, or not ours: never eject it.
@@ -1637,8 +1649,15 @@ public struct MountActions {
         let command = images.attachCommand(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime)
         actions.append(command.map(\.shellQuoted).joined(separator: " "))
         if !dryRun {
-            try images.attach(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime) {
-                try state.attachments().contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)
+            // Before the attach, because the disk can go away right after it.
+            markInUse(managedMount)
+            do {
+                try images.attach(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime) {
+                    try state.attachments().contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)
+                }
+            } catch {
+                if (try? state.attachments().attachments(of: managedMount.imagePath).isEmpty) == true { InUseMark.clear(on: managedMount.imagePath) }
+                throw error
             }
             if managedMount.readOnlyRuntime {
                 do { _ = try verifiedMountedIDs(mounts: [managedMount]) }

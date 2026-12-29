@@ -18,7 +18,8 @@ final class AgentLifecycle {
     private var lost: String?
     private var refusal: String?
     private var stuck: String?
-    /// What was mounted at the end of the last round. macOS can take a dead mount away before we look.
+    /// What was mounted at the end of the last round. An image says itself that nobody closed it. While
+    /// its disk is away nobody can ask it, and after a restart of the Mac its answer is too old.
     private var seen: Set<String> = []
     private let cutOff = CutOffMounts()
     /// This agent had the lock and found the journal of an operation that ended halfway.
@@ -92,6 +93,7 @@ final class AgentLifecycle {
             let recorded = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.mountedIDs ?? []
             actions.markForCheck(mounts.filter {
                 seen.contains($0.id) && recorded.contains($0.id) && before.entry(at: $0.mountPoint) == nil
+                    && !FileManager.default.fileExists(atPath: actions.effectiveConfig(config).root)
             }, config: config)
             defer {
                 if let table = try? actions.state.mounts() {
@@ -283,8 +285,7 @@ final class AgentLifecycle {
                 guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) else { return }
                 let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)
                 var report = SleepReport(volumeUUID: saved.volumeUUID, startedAt: Date())
-                // Until they are detached. The SSD can be gone already.
-                var ids = previous?.mountedIDs ?? []
+                var ids: [String] = []
                 func record(_ error: String? = nil) throws {
                     var snapshot = MountLifecycleSnapshot(state: .sleeping, rootPath: config.root,
                         volumeUUID: saved.volumeUUID, mountedIDs: ids, lastError: error)

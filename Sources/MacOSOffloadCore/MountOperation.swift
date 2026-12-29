@@ -23,7 +23,7 @@ struct MountOperation: Codable {
     /// What each image can hold, from before a compact made it small.
     var sizes: [String: ImageSize]?
     /// The inode of each image of a compact. An image that was put there later is not ours to resize.
-    let images: [String: UInt64]?
+    var images: [String: UInt64]?
 
     init(kind: Kind, config: StorageConfig, uuid: String, previous: MountConfiguration?,
          mounts: [ManagedMount], table: [MountEntry], components: [String]? = nil,

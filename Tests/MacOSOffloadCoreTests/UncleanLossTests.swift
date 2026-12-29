@@ -76,7 +76,7 @@ private struct LosingProbe: MountProbing {
     #expect(loss.world.snapshot()?.state == .ready)
 
     // It passed, so the next connection is as fast as before.
-    loss.world.detachAll()
+    for mount in try ManagedMounts.installed(config: loss.config) { _ = try loss.world.actions.unmount(managedMount: mount, dryRun: false) }
     _ = try loss.reconcile()
     #expect(loss.checks.count == 1)
 }
@@ -108,6 +108,41 @@ func theAgentRemembersWhatWasMounted(_ how: String) throws {
     #expect(loss.checks.count == 1)
 }
 
+/// The image itself says that nobody closed it. That does not depend on which process saw the loss.
+@Test(arguments: ["restart", "sleep", "after a clean eject"]) func anImageThatNobodyClosedIsChecked(_ how: String) throws {
+    let loss = try LossWorld()
+    let agent = loss.agent()
+    try agent.reconcile()
+    switch how {
+    case "restart":
+        // The agent dies together with the mount, and the next one only finds the SSD.
+        loss.world.detachAll()
+        try loss.agent().reconcile()
+    case "sleep":
+        // The SSD was away for a moment, and the sleep comes before anybody looked.
+        loss.world.detachAll()
+        try agent.sleep()
+        try agent.wake()
+    default:
+        for mount in try ManagedMounts.installed(config: loss.config) { _ = try loss.world.actions.unmount(managedMount: mount, dryRun: false) }
+        try agent.reconcile()
+    }
+    #expect(loss.checks.count == (how == "after a clean eject" ? 0 : 1))
+    #expect(loss.world.attached == ["archives", "previews"])
+}
+
+/// A restart of the Mac leaves the mark too, and a check at each login would only cost time.
+@Test func aMarkFromBeforeTheLastStartOfTheMacIsOld() throws {
+    let loss = try LossWorld()
+    let image = Components.mounts(ids: ["archives"], config: loss.config)[0].imagePath
+    #expect(InUseMark.isLeft(on: image))
+    loss.world.detachAll()
+    try InUseMark.set(on: image, session: "another start")
+    _ = try loss.reconcile()
+    #expect(loss.checks.isEmpty)
+    #expect(InUseMark.isLeft(on: image))
+}
+
 /// After a sleep the images are attached again. That is no loss.
 @Test func theImagesThatTheAgentEjectsForSleepAreNotChecked() throws {
     let loss = try LossWorld()
@@ -129,6 +164,20 @@ func theAgentRemembersWhatWasMounted(_ how: String) throws {
     let saved = try MountFlusher(state: world.state, syncer: RecordingSyncer()).flush(config: world.config)
     let points = Components.mounts(ids: ["archives", "previews"], config: world.config).map(\.mountPoint)
     #expect(saved.map(\.path).sorted() == (points + [world.config.root]).sorted())
+}
+
+/// The snapshot can be unreadable by then. The check itself knows that it got no answer.
+@Test func aCheckWithoutAnAnswerStopsACompactAlsoWithoutTheSnapshot() throws {
+    let loss = try LossWorld()
+    try loss.world.giveImagesASize()
+    loss.world.detachAll()
+    let file = loss.config.mountStatePath
+    loss.check.update { $0 = ProcessResult(exitCode: 124, stdout: "", stderr: "") }
+    loss.duringCheck.update { $0 = { try? FileManager.default.removeItem(atPath: file) } }
+    #expect(throws: CommandError.self) {
+        try loss.world.actions.compact(config: loss.config, only: ["archives"], dryRun: false, detach: true)
+    }
+    #expect(!loss.world.runner.commands.contains { $0.contains(" resize ") })
 }
 
 @Test func aCleanEjectIsNotFollowedByACheck() throws {

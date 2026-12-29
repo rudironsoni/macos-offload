@@ -112,7 +112,7 @@ func aBrokenPartDoesNotStopTheCheckOfTheRuntimes(byPoll: Bool) throws {
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: set)
     FileManager.default.createFile(atPath: set + "/device_set.plist", contents: Data())
     let archives = try #require(ManagedMounts.installed(config: world.config).first { $0.id == "archives" })
-    world.state.detach(archives)
+    world.state.close(archives)
     world.failAttach = ["archives"]
     let agent = agent(world)
     func look() { if byPoll { try? agent.poll() } else { _ = try? agent.reconcile() } }

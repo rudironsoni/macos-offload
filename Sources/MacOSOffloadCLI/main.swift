@@ -509,7 +509,7 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
 
-        let outcomes = try MountFlusher().flush(config: MountActions().effectiveConfig(config))
+        let outcomes = try MountFlusher().flush(config: MountActions().savingConfig(config))
         if outcomes.isEmpty {
             print("nothing to flush: no managed image is mounted")
             return

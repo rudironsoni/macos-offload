@@ -21,7 +21,7 @@ private func text(_ path: String) -> String? { try? String(contentsOfFile: path,
 private func failedRepair(_ world: ComponentWorld, busy: Bool = false) throws -> (agent: String, marker: String) {
     _ = try world.install(ComponentRequest(only: ["archives"]))
     let agent = try #require(text(world.config.mountUserLaunchAgentPath))
-    world.detachAll()
+    ManagedMounts.catalogue(config: world.config).forEach(world.state.close)
     let path = world.config.mountArchivesMount
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
     try put("original", at: path + "/marker")
