@@ -348,6 +348,9 @@ private func runShim(_ shim: ShimTemplate, in directory: String, arguments: [Str
 }
 
 private func run(_ executable: String, _ arguments: [String], input: String? = nil, environment: [String: String] = [:]) throws -> Output {
+    let startsByName = executable == "/usr/bin/env" && ["go", "pip", "pip3"].contains(arguments.first)
+    if startsByName { toolsByName.lock() }
+    defer { if startsByName { toolsByName.unlock() } }
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
@@ -773,7 +776,7 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
 // MARK: - launchers for the other default tools
 
 /// `tools clean` keeps a cache while any program with the name of its tool runs on the Mac, also one
-/// that another test started.
+/// that another test started. `run` holds this for them.
 let toolsByName = NSLock()
 
 private let launcherNames = ["brew","cargo","uv","uvx","go","pip","pip3","swift","bun","bunx","gradle"]
@@ -819,7 +822,7 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
     // Without the disk everything still runs, also in a shell that has the settings of tools env.
     try FileManager.default.moveItem(atPath: c.root, toPath: c.root + "-offline")
     for name in launcherNames {
-        let result = try toolsByName.withLock { try run("/usr/bin/env", [name, "build"], environment: env.merging(["GOCACHE": store + "go/build"]) { $1 }) }
+        let result = try run("/usr/bin/env", [name, "build"], environment: env.merging(["GOCACHE": store + "go/build"]) { $1 })
         #expect(result.exitCode == 0 && result.stdout.contains("args=build\n"), "\(name): \(result)")
         #expect(!result.stdout.contains(c.root) || name != "go")
         #expect(result.stderr.contains("SSD offline") && result.stderr.contains("using normal cache"))

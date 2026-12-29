@@ -66,6 +66,44 @@ func aDiskPulledWhileInUseComesBackAtAnotherMountPoint() throws {
     #expect(fm.fileExists(atPath: image.imagePath))
 }
 
+/// Nothing else can say that the folder is dead, so one answer that sounds alive leaves it in the way.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func aFolderOfAPulledDiskIsDeadFromTheFirstQuestionOn() throws {
+    let work = try engineTemporaryDirectory()
+    let (disk, ssd, folder) = (work + "/disk.sparseimage", work + "/SSD", work + "/folder")
+    let image = ssd + "/In.sparsebundle"
+    for path in [ssd, folder] { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true) }
+    func hdiutil(_ arguments: String...) throws {
+        let result = try SystemCommandRunner().run("/usr/bin/hdiutil", arguments: arguments, environment: [:])
+        try #require(result.succeeded, "hdiutil \(arguments.joined(separator: " ")): \(result.stderr)")
+    }
+    let state = SystemMountState()
+    var device: String?
+    defer {
+        if let device, (try? state.attachments().attachments(of: image).isEmpty) == false { try? hdiutil("detach", "-force", device) }
+        if (try? state.mounts().entry(at: ssd)) != nil { try? hdiutil("detach", "-force", ssd) }
+        try? FileManager.default.removeItem(atPath: work)
+    }
+    try hdiutil("create", "-quiet", "-size", "1g", "-type", "SPARSE", "-fs", "APFS", "-volname", "OffloadDead", disk)
+    try hdiutil("attach", "-nobrowse", "-owners", "on", "-mountpoint", ssd, disk)
+    try hdiutil("create", "-quiet", "-size", "200m", "-type", "SPARSEBUNDLE", "-fs", "APFS", "-volname", "OffloadIn", image)
+    try hdiutil("attach", "-nobrowse", "-owners", "on", "-mountpoint", folder, image)
+    device = try #require(try state.attachments().attachments(of: image).first?.wholeDisk)
+    let probe = SystemMountProbe()
+    // The question changes the times, so there is something that macOS cannot save any more.
+    #expect(!probe.isDead(mountPoint: folder))
+    try "new".write(toFile: folder + "/new", atomically: false, encoding: .utf8)
+
+    try detachImage(ssd, force: true)
+    for _ in 0..<20 {
+        let isDead = probe.isDead(mountPoint: folder)
+        // macOS can take it away by itself. Then the bare folder answers.
+        guard try state.mounts().entry(at: folder) != nil else { break }
+        #expect(isDead)
+        usleep(50_000)
+    }
+}
+
 /// Answers with `next` once, then with what is really attached.
 private final class LateState: MountStateReading, @unchecked Sendable {
     private let lock = NSLock()

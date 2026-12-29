@@ -311,7 +311,7 @@ public enum MountStateFactory {
 /// A missing image file is not proof: the volume may have been renamed while its images stay
 /// mounted and alive. Reads are no proof either: they are answered from memory. Seen on a
 /// disposable image: setting the root folder's timestamps and forcing a full sync succeeds on a live
-/// mount and fails with ENXIO on a mount whose disk was pulled.
+/// mount and fails with ENXIO, EIO or EBADF on a mount whose disk was pulled.
 public protocol MountProbing: Sendable {
     func isDead(mountPoint: String) -> Bool
 }
@@ -329,11 +329,17 @@ public struct SystemMountProbe: MountProbing {
         // Set the existing timestamps via the same descriptor to force metadata
         // through the device without moving the directory's modification time.
         var metadata = stat()
-        guard fstat(descriptor, &metadata) == 0 else { return Self.meansDead(errno) }
-        if futimens(descriptor, [metadata.st_atimespec, metadata.st_mtimespec]) != 0, Self.meansDead(errno) {
+        guard fstat(descriptor, &metadata) == 0 else { return Self.answerMeansDead(errno) }
+        if futimens(descriptor, [metadata.st_atimespec, metadata.st_mtimespec]) != 0, Self.answerMeansDead(errno) {
             return true
         }
-        return fcntl(descriptor, F_FULLFSYNC) == -1 && Self.meansDead(errno)
+        return fcntl(descriptor, F_FULLFSYNC) == -1 && Self.answerMeansDead(errno)
+    }
+
+    /// The descriptor is open, so "bad file descriptor" is about the device below the volume. Seen
+    /// after an unplug, sometimes for seconds before APFS says ENXIO.
+    static func answerMeansDead(_ code: Int32) -> Bool {
+        code == EBADF || meansDead(code)
     }
 
     /// Only errors that say "the device is gone". Anything else is unknown, and unknown is alive.

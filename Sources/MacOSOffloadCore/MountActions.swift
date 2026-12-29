@@ -438,6 +438,7 @@ public struct MountActions {
             return actions
         } catch {
             try PowerWindow.check()
+            var error = error
             var message = (error as? CommandError)?.message ?? error.localizedDescription
             if let rollback {
                 let result = rollbackAdditions(rollback, config: config)
@@ -455,12 +456,20 @@ public struct MountActions {
                 // Images that are still attached are dead weight: an idle mount can stay listed,
                 // accept writes that are lost, and block the next attach. Release the dead ones so
                 // the locked folders show through.
+                var problems: [String] = []
                 do {
                     let effective = effectiveConfig(config)
                     _ = try releaseOrphanedAttachments(config: effective, dryRun: false)
                     try lockEmptyBareMountFolders(config: effective)
                 } catch {
-                    message += "; " + ((error as? CommandError)?.message ?? error.localizedDescription)
+                    problems.append(describe(error))
+                }
+                if let left = try? stillMounted(config: config), !left.isEmpty {
+                    problems.append("still mounted: " + left.joined(separator: ", "))
+                }
+                if !problems.isEmpty {
+                    message = ([message] + problems).joined(separator: "; ")
+                    error = CommandError(message, exitCode: (error as? CommandError)?.exitCode ?? 70)
                 }
             }
             if message.hasPrefix(Self.rootUnavailable) {
@@ -587,6 +596,20 @@ public struct MountActions {
             return config
         }
         return try resolveVolume(config: config, persistRelocation: false).config
+    }
+
+    /// Our folders that are in the mount table, dead or alive.
+    func stillMounted(config: StorageConfig) throws -> [String] {
+        let table = try state.mounts()
+        return try ManagedMounts.installed(config: config, fileManager: fileManager).map(\.mountPoint)
+            .filter { table.entry(at: $0) != nil }
+    }
+
+    /// After a round that did not find the disk, or found another one at its path.
+    func deadFoldersRemain(config: StorageConfig) -> Bool {
+        let state = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.state
+        guard state == .waitingForVolume || state == .blockedWrongVolume else { return false }
+        return (try? stillMounted(config: config).isEmpty) == false
     }
 
     /// Releases what an unplugged disk leaves behind, and nothing else.

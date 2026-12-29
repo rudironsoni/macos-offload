@@ -233,6 +233,7 @@ final class MountAgentContext: @unchecked Sendable {
     let hooks: EjectHooks
     let lifecycle: AgentLifecycle
     private let diskIsPresent: () -> Bool
+    private let foldersRemain: () -> Bool
     let queue = DispatchQueue(label: "io.github.rudironsoni.macos-offload.mount-agent")
     private let homebrewQueue = DispatchQueue(label: "io.github.rudironsoni.macos-offload.homebrew")
     let logger = Logger(
@@ -277,6 +278,7 @@ final class MountAgentContext: @unchecked Sendable {
         self.hooks = hooks
         lifecycle = AgentLifecycle(config: config, actions: actions, flusher: flusher)
         diskIsPresent = { FileManager.default.fileExists(atPath: actions.effectiveConfig(config).root) }
+        foldersRemain = { actions.deadFoldersRemain(config: config) }
         self.sleepLimit = sleepLimit
         self.settleDelay = settleDelay
         self.retryDelays = retryDelays
@@ -419,11 +421,15 @@ final class MountAgentContext: @unchecked Sendable {
                 logger.error("mount reconciliation failed: \(message, privacy: .public)")
                 lastLoggedError = message
             }
-            // Exit code 78 means that the user has to change something first.
-            guard window.valid(), (error as? CommandError)?.exitCode != 78 else { return }
-            // A locked or late volume may appear without a second event, so try a few times.
-            // While the disk is there, keep trying: a failed attach causes no event either.
-            guard retryIndex < retryDelays.count || diskIsPresent() else { return }
+            guard window.valid() else { return }
+            // A folder of a disk that is gone stays in the way until macOS lets go of it: keep trying.
+            if !foldersRemain() {
+                // Exit code 78 means that the user has to change something first.
+                guard (error as? CommandError)?.exitCode != 78 else { return }
+                // A locked or late volume may appear without a second event, so try a few times.
+                // While the disk is there, keep trying: a failed attach causes no event either.
+                guard retryIndex < retryDelays.count || diskIsPresent() else { return }
+            }
             let delay = retryDelays[min(retryIndex, retryDelays.count - 1)]
             retryIndex += 1
             if retryIndex == retryDelays.count, diskIsPresent() { lifecycle.announceStuck(error) }

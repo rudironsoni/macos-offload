@@ -430,7 +430,10 @@ final class ComponentWorld: @unchecked Sendable {
     }
     private let attachHook = LockedBox<() -> Void>({})
 
-    init(extra: @escaping EngineRunner.Handler = { _, _ in nil }) throws {
+    private let probe: MountProbing?
+
+    init(probe: MountProbing? = nil, extra: @escaping EngineRunner.Handler = { _, _ in nil }) throws {
+        self.probe = probe
         let root = try engineTemporaryDirectory()
         let home = try engineTemporaryDirectory()
         let config = StorageConfig(root: root, home: home)
@@ -496,7 +499,7 @@ final class ComponentWorld: @unchecked Sendable {
     var xcodes: XcodePlaces? = try? placesWithAnXcode()
 
     var actions: MountActions {
-        var actions = MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: StaticMountProbe(dead: []))
+        var actions = MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: probe ?? StaticMountProbe(dead: []))
         actions.ejectPatience = ejectPatience
         actions.runtimePatience = 0
         actions.diskSiblings = diskSiblings

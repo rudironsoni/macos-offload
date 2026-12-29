@@ -67,6 +67,37 @@ private func attachAttempts(_ world: ComponentWorld) -> Int {
     }
 }
 
+/// A pulled disk can leave a folder that macOS calls dead only later. Another disk can be at its path by then.
+@Test(arguments: [false, true]) func agentTriesUntilADeadFolderOfAPulledDiskIsReleased(anotherDisk: Bool) throws {
+    let dead = LockedBox(false), wrong = LockedBox(false)
+    let world = try ComponentWorld(probe: LateProbe(dead: dead)) { _, arguments in
+        guard wrong.value, arguments.first == "info" else { return nil }
+        return diskInfo(["VolumeUUID": "FFFF-9999", "FilesystemType": "apfs"])
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    try FileManager.default.moveItem(atPath: world.config.root, toPath: world.config.root + ".away")
+    if anotherDisk {
+        try FileManager.default.createDirectory(atPath: world.config.root, withIntermediateDirectories: true)
+        wrong.update { $0 = true }
+    }
+    let context = agentContext(world)
+    context.trigger()
+    #expect(eventually { world.snapshot()?.lastError?.contains("still mounted") == true }, "\(world.snapshot()?.lastError ?? "")")
+    #expect(world.snapshot()?.state == (anotherDisk ? .blockedWrongVolume : .waitingForVolume))
+    // Longer than all the delays together.
+    Thread.sleep(forTimeInterval: 0.6)
+    #expect(world.attached == ["archives"])
+    dead.update { $0 = true }
+    #expect(eventually { world.attached.isEmpty })
+    #expect(eventually { world.snapshot()?.lastError?.contains("still mounted") == false })
+    withExtendedLifetime(context) {}
+}
+
+private struct LateProbe: MountProbing {
+    let dead: LockedBox<Bool>
+    func isDead(mountPoint: String) -> Bool { dead.value }
+}
+
 // MARK: - tools started for the user can use the terminal
 
 private func fakeXcode(at path: String) throws {

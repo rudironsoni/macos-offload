@@ -26,6 +26,7 @@
 - Add `mounts compact --detach`. Compact now makes an image small for a moment, which gives the space of deleted files back, and restores its size also after a crash.
 - Check an image with your own files once for damage after an unplug without eject, a crash or a restart of the Mac. A damaged one stays locked and the others are mounted. Compact leaves an image alone until that check passed.
 - Stop and name the attached images when the saved list `mounts.json` is lost, instead of forgetting them. The agent still saves them every second.
+- Release the folders of a pulled SSD also while programs still use them, and keep trying until they are gone. They could stay in the way, even after the SSD was back.
 - Release the folders of a pulled SSD also when another disk or a leftover folder is at its path.
 - Close images together before sleep, uninstall and compact, so that one busy image does not use up the time of the others.
 - Leave new images with rebuildable data out of Time Machine.
