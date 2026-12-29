@@ -19,6 +19,8 @@ home="$work/home"
 real="$work/bin"
 projects="$work/projects"
 mkdir -p "$ssd" "$home" "$real" "$projects" "$work/tmp" "$work/registry"
+# Without the disk nobody can write there, as in /Volumes.
+chmod 555 "$ssd"
 
 # The real programs, never a launcher of an install on this Mac.
 have=" "

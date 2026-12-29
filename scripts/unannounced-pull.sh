@@ -1,16 +1,19 @@
 #!/bin/bash
-# Take a test disk away as a pulled cable does: unannounced-pull.sh AGENT MOUNT_POINT
+# Take a test disk away as a pulled cable does: unannounced-pull.sh AGENT MOUNT_POINT [WRITER]
 # AGENT is a process ID, or launchd for the agent that launchd runs.
 #
 # macOS asks the agent before it detaches a disk, also with -force, and the agent then closes its
 # images. Nobody asks before a cable is pulled, so the agent sleeps until the disk is gone.
+# macOS waits about 10 seconds for it. WRITER is a process that writes to the disk: it sleeps too,
+# because with a real cable there is no such time in which programs write and the agent cannot save.
 set -euo pipefail
-agent=$1 disk=$2
+agent=$1 disk=$2 writer=${3:-}
 if [ "$agent" = launchd ]; then
   agent=$(launchctl print "gui/$(id -u)/io.github.rudironsoni.macos-offload.mounts-user" | awk '$1 == "pid" { print $3; exit }')
 fi
-kill -STOP "$agent"
-trap 'kill -CONT "$agent"' EXIT
+# Without quotes the empty one disappears.
+kill -STOP "$agent" $writer
+trap 'kill -CONT "$agent" $writer' EXIT
 # macOS can answer "busy" although the disk is gone. What counts is that it is gone.
 hdiutil detach -quiet -force "$disk" || echo "    hdiutil answered $?"
 end=$((SECONDS + 60))

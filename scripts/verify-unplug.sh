@@ -25,7 +25,7 @@ cleanup() {
 trap cleanup EXIT
 export disk image
 export here
-PULL='"$here/unannounced-pull.sh" "$agent" "$disk"' \
+PULL='"$here/unannounced-pull.sh" "$agent" "$disk" "$writer"' \
 PLUG='hdiutil attach -quiet -nobrowse -owners on -mountpoint "$disk" "$image"' \
 MOST_LOST=4 \
   bash "$here/try-unplug.sh" "$disk"

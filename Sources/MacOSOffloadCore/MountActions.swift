@@ -443,13 +443,14 @@ public struct MountActions {
                 }
             }
             let state: MountLifecycleState
-            if message.hasPrefix(Self.lockedVolume) {
-                state = .waitingForVolume
-            } else if message.hasPrefix(Self.rootUnavailable) {
-                state = .waitingForVolume
-                // The disk is gone. Images that are still attached are dead weight: an idle
-                // mount can stay listed, accept writes that are lost, and block the next
-                // attach. Release the dead ones so the locked folders show through.
+            // Another volume at this path says as clearly that the disk is gone: a program can make
+            // the folder again, or a disk with the same name can take the place.
+            let isWrongVolume = message.contains("UUID")
+            let isGone = message.hasPrefix(Self.rootUnavailable) && !message.hasPrefix(Self.lockedVolume)
+            if isGone || isWrongVolume {
+                // Images that are still attached are dead weight: an idle mount can stay listed,
+                // accept writes that are lost, and block the next attach. Release the dead ones so
+                // the locked folders show through.
                 do {
                     let effective = effectiveConfig(config)
                     _ = try releaseOrphanedAttachments(config: effective, dryRun: false)
@@ -457,7 +458,10 @@ public struct MountActions {
                 } catch {
                     message += "; " + ((error as? CommandError)?.message ?? error.localizedDescription)
                 }
-            } else if message.contains("UUID") {
+            }
+            if message.hasPrefix(Self.rootUnavailable) {
+                state = .waitingForVolume
+            } else if isWrongVolume {
                 state = .blockedWrongVolume
             } else if message.contains("different backend") {
                 state = .blockedWrongBackend

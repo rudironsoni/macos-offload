@@ -26,6 +26,28 @@ private extension ComponentWorld {
     #expect(world.alerts.count == 1)
 }
 
+/// A program can make the folder again where the disk was, or another disk takes its place.
+@Test func deadMountsAreReleasedAlsoWhenAnotherVolumeIsAtThePathOfTheDisk() throws {
+    let uuid = LockedBox("AAAA-1111")
+    let world = try ComponentWorld { _, arguments in
+        guard arguments.starts(with: ["info", "-plist"]) else { return nil }
+        // The lookup by UUID finds nothing: the disk is gone.
+        return arguments.last == "AAAA-1111" ? ProcessResult(exitCode: 1, stdout: "", stderr: "") : diskInfo(["VolumeUUID": uuid.value, "FilesystemType": "apfs"])
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let mounts = try ManagedMounts.installed(config: world.config)
+    let probe = StaticMountProbe(dead: Set(mounts.map(\.mountPoint)))
+    let agent = AgentLifecycle(config: world.config, actions: MountActions(runner: world.runner, state: world.state, probe: probe),
+                               flusher: MountFlusher(state: world.state, syncer: RecordingSyncer()), grace: 0)
+    try world.pull()
+    try FileManager.default.createDirectory(atPath: world.config.root + "/Tools", withIntermediateDirectories: true)
+    uuid.update { $0 = "FFFF-9999" }
+    let error = #expect(throws: CommandError.self) { try agent.reconcile() }
+    #expect(error?.message.contains("UUID mismatch") == true)
+    #expect(world.attached.isEmpty)
+    #expect(world.alerts.contains { $0.contains("The last changes in archives may be lost.") }, "\(world.alerts)")
+}
+
 @Test func partsThatStayAwayAfterTheDiskCameBackAreAnnouncedOnce() throws {
     let world = try ComponentWorld()
     _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
