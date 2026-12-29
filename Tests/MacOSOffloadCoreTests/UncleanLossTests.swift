@@ -1,4 +1,5 @@
 import Darwin
+import DiskArbitration
 import Foundation
 import Testing
 @testable import MacOSOffloadCore
@@ -262,4 +263,72 @@ private struct LosingProbe: MountProbing {
     }
     #expect(error?.message.contains("archives stays locked") == true)
     #expect(!loss.world.runner.commands.contains { $0.contains(" resize ") || $0.contains(" compact ") })
+}
+
+/// Runs only what works on disks. No notifications, and nothing for launchd.
+private struct DiskOnlyRunner: CommandRunning {
+    let checks = LockedBox(0)
+    func run(_ executable: String, arguments: [String], environment: [String: String]) throws -> ProcessResult {
+        try run(executable, arguments: arguments, environment: environment, timeoutSeconds: 300)
+    }
+    func run(_ executable: String, arguments: [String], environment: [String: String], timeoutSeconds: TimeInterval) throws -> ProcessResult {
+        if executable == "/sbin/fsck_apfs" { checks.update { $0 += 1 } }
+        guard ["/usr/sbin/diskutil", "/usr/bin/hdiutil", "/sbin/fsck_apfs", "/sbin/newfs_apfs", "/sbin/mount"].contains(executable) else {
+            return ProcessResult(exitCode: executable == "/bin/launchctl" ? 113 : 0, stdout: "", stderr: "")
+        }
+        return try SystemCommandRunner().run(executable, arguments: arguments, environment: environment, timeoutSeconds: timeoutSeconds)
+    }
+}
+
+/// The agent with the real events of macOS and a real image that is damaged. Temporary folders only.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func theEventsOfARealCheckDoNotStartItAgain() throws {
+    let runner = DiskOnlyRunner()
+    let c = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
+    let actions = MountActions(runner: runner, reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    let mounts = Components.mounts(ids: ["archives", "previews"], config: c)
+    let archives = mounts[0]
+    defer {
+        for mount in mounts {
+            for attached in (try? actions.state.attachments().attachments(of: mount.imagePath)) ?? [] {
+                _ = try? actions.eject(attached, force: false, dryRun: false)
+            }
+        }
+    }
+    _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false,
+                            components: ComponentRequest(only: mounts.map(\.id)))
+    actions.markForCheck([archives], config: c)
+    for mount in mounts { _ = try actions.unmount(managedMount: mount, dryRun: false, unlock: false) }
+    // Everything after the first block.
+    let band = try FileHandle(forUpdating: URL(fileURLWithPath: archives.imagePath + "/bands/0"))
+    let size = try band.seekToEnd()
+    try band.seek(toOffset: 4_096)
+    try band.write(contentsOf: Data(repeating: 0xA5, count: Int(min(size, 8_000_000)) - 4_096))
+    try band.close()
+
+    let context = MountAgentContext(actions: actions, config: c, effectiveRoot: EffectiveRootCache(), flusher: MountFlusher())
+    let session = try #require(DASessionCreate(kCFAllocatorDefault))
+    let opaque = Unmanaged.passUnretained(context).toOpaque()
+    let changed: DADiskAppearedCallback = { _, context in
+        context.map { Unmanaged<MountAgentContext>.fromOpaque($0).takeUnretainedValue().trigger() }
+    }
+    DARegisterDiskAppearedCallback(session, nil, changed, opaque)
+    DARegisterDiskDisappearedCallback(session, nil, changed, opaque)
+    let events = DispatchQueue(label: "events")
+    DASessionSetDispatchQueue(session, events)
+    defer {
+        DASessionSetDispatchQueue(session, nil)
+        events.sync {}
+        context.queue.sync {}
+    }
+    waitFor("the other image") { (try? actions.verifiedMountedIDs(mounts: [mounts[1]])) != nil }
+    Thread.sleep(forTimeInterval: 5)
+    #expect(runner.checks.value == 1)
+
+    // As Disk Utility has it during First Aid.
+    try #require(SystemCommandRunner().run("/usr/bin/hdiutil", arguments: ["attach", "-nomount", archives.imagePath], environment: [:]).succeeded)
+    Thread.sleep(forTimeInterval: 3)
+    #expect(try actions.state.attachments().attachments(of: archives.imagePath).count == 1)
+    #expect(runner.checks.value == 1)
+    #expect(MountLifecycleFiles.loadSnapshot(config: c, fileManager: .default)?.failures?["archives"]?.contains("First Aid") == true)
 }

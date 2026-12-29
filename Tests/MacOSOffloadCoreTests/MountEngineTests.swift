@@ -584,7 +584,9 @@ final class LockedBox<Value>: @unchecked Sendable {
     let reserve = SpaceReserve(freeBytes: { _ in throw CommandError("cannot read free space: boom", exitCode: 74) })
     let actions = MountActions(runner: EngineRunner(), state: state, reserve: reserve)
 
-    let result = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false)
+    // Everything that is attached, also what this Mac does not use.
+    let request = ComponentRequest(only: ManagedMounts.user(config: config).map(\.id))
+    let result = try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false, components: request)
 
     #expect(result.contains { $0.hasPrefix("skipped the free-space reserve") && $0.contains("boom") })
     #expect(FileManager.default.fileExists(atPath: config.mountUserLaunchAgentPath))
