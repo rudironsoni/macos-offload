@@ -18,6 +18,18 @@ extension MountActions {
         }
     }
 
+    /// After an attach that macOS refused. A check that was owed before it stays.
+    func takeBackMark(_ mount: ManagedMount, wasOwed: Bool, config: StorageConfig) {
+        InUseMark.clear(on: mount.imagePath)
+        guard !wasOwed else { return }
+        do { try change(config) { $0.unchecked = Self.without(mount.id, $0.unchecked) } }
+        catch { logger.error("\(describe(error), privacy: .public)") }
+    }
+
+    func isCheckOwed(_ mount: ManagedMount, config: StorageConfig) -> Bool {
+        MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.unchecked?.contains(mount.id) == true
+    }
+
     /// Called before a mount that is proven dead is taken away, so that a stop in between loses nothing.
     func markForCheck(_ mounts: [ManagedMount], config: StorageConfig) {
         let ids = mounts.filter(Self.isYours).map(\.id)
@@ -46,8 +58,7 @@ extension MountActions {
     }
 
     private func needsCheck(_ mount: ManagedMount, config: StorageConfig) -> Bool {
-        InUseMark.isLeft(on: mount.imagePath)
-            || MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.unchecked?.contains(mount.id) == true
+        InUseMark.isLeft(on: mount.imagePath) || isCheckOwed(mount, config: config)
     }
 
     func checkAfterLoss(_ mount: ManagedMount, config: StorageConfig) throws -> CheckAfterLoss {

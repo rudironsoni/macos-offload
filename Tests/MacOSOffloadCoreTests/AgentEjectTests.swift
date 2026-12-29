@@ -322,6 +322,26 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         #expect(desk.world.snapshot()?.state == .waitingForVolume)
     }
 
+    /// The same while another process has the lock. One that only looks is waited for. One that works can
+    /// be our own eject, which cannot be waited for, but the late image is still seen.
+    @Test(arguments: [true, false]) func anImageThatComesLateIsSeenBehindTheLockOfAnother(isShared: Bool) throws {
+        var limits = Desk.limits
+        limits.settle = 0.5
+        let desk = try Desk(limits: limits)
+        let state = desk.world.state
+        let mounts = try ManagedMounts.installed(config: desk.world.config)
+        desk.world.detachAll()
+        let other = try OtherHolder(desk.world.config, shared: isShared)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+            state.attach(mounts[0])
+            if isShared { other.release() }
+        }
+        #expect(desk.ask().text == (isShared ? nil : EjectText.working))
+        Thread.sleep(forTimeInterval: 0.4)
+        #expect(try state.attachments().isEmpty == isShared)
+        other.release()
+    }
+
     /// Somebody opened the image that came late. They are named, and it is not closed under them.
     @Test func aProgramInAnImageThatCameLateIsNamed() throws {
         var limits = Desk.limits
@@ -331,7 +351,8 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         let mounts = try ManagedMounts.installed(config: desk.world.config)
         state.detach(mounts[0])
         DispatchQueue.global().async {
-            while (try? state.attachments().isEmpty) != true { usleep(10_000) }
+            let end = Date().addingTimeInterval(10)
+            while (try? state.attachments().isEmpty) != true, Date() < end { usleep(10_000) }
             seen.update {
                 $0.processes = [(60, "/Applications/Editor.app/Contents/MacOS/Editor")]
                 $0.files = [(60, ["7 0x1 \(mounts[0].mountPoint)/notes"])]

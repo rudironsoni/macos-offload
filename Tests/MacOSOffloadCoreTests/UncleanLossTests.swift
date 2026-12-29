@@ -211,6 +211,33 @@ func theAgentRemembersWhatWasMounted(_ how: String) throws {
     #expect(checks.value == (how == "refused" ? 0 : 1))
 }
 
+/// The same when the mark is in the home folder, because the image takes none. A check that is still
+/// owed from before stays.
+@Test(arguments: [false, true]) func aRefusedAttachLeavesNoCheckBehind(isOwed: Bool) throws {
+    let isFailing = LockedBox(false)
+    let checks = LockedBox(0)
+    let world = try ComponentWorld { executable, arguments in
+        if executable == "/sbin/fsck_apfs" {
+            checks.update { $0 += 1 }
+            return ProcessResult(exitCode: 65, stdout: "", stderr: "busy")
+        }
+        guard isFailing.value, arguments.contains("--mountPoint"), arguments.last?.hasSuffix("Archives.sparsebundle") == true else { return nil }
+        return ProcessResult(exitCode: 1, stdout: "", stderr: "no")
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let archives = Components.mounts(ids: ["archives"], config: world.config)[0]
+    _ = try world.actions.unmount(managedMount: archives, dryRun: false)
+    if isOwed { world.actions.markForCheck([archives], config: world.config) }
+    chmod(archives.imagePath, 0o500)
+    defer { chmod(archives.imagePath, 0o700) }
+    isFailing.update { $0 = true }
+    for _ in 1...2 {
+        #expect(throws: CommandError.self) { try world.actions.reconcile(config: world.config, dryRun: false) }
+        #expect(world.snapshot()?.unchecked == (isOwed ? ["archives"] : nil))
+    }
+    #expect(checks.value == (isOwed ? 2 : 0))
+}
+
 /// The list in the home folder can be missing at the moment when it is the only place left.
 @Test func theFallbackOfTheMarkWorksWithoutASnapshot() throws {
     let loss = try LossWorld()
@@ -246,33 +273,49 @@ private struct VanishingSyncer: VolumeSyncing {
 }
 
 /// Only an unmount that worked, and then an eject that worked, is a clean close.
-@Test(arguments: ["closed", "gone by itself", "unmounted, then gone", "gone, and the rest was ejected"])
+@Test(arguments: ["closed", "closed, seen late", "closed, then attached by somebody", "gone by itself", "unmounted, then gone", "gone, and the rest was ejected"])
 func onlyACleanCloseTakesTheMarkAway(_ how: String) throws {
     let world = try ComponentWorld()
     _ = try world.install(ComponentRequest(only: ["archives"]))
     let mount = Components.mounts(ids: ["archives"], config: world.config)[0]
     let answers: [ImageReleaseAttempt] = switch how {
     case "closed": [ImageReleaseAttempt(refusal: "busy", unmounted: true), ImageReleaseAttempt(ejected: true)]
+    case "closed, seen late", "closed, then attached by somebody": [ImageReleaseAttempt(unmounted: true, ejected: true)]
     case "gone by itself": [ImageReleaseAttempt()]
     case "unmounted, then gone": [ImageReleaseAttempt(refusal: "busy", unmounted: true), ImageReleaseAttempt()]
     default: [ImageReleaseAttempt(refusal: "busy"), ImageReleaseAttempt(ejected: true)]
     }
-    let release = ManagedRelease(state: world.state, releaser: ScriptedRelease(mount: mount, state: world.state, answers: LockedBox(answers)))
-    try release.release(mount, deadline: .now + .seconds(2))
-    #expect(try world.state.attachments().isEmpty)
-    #expect(InUseMark.isLeft(on: mount.imagePath) == (how != "closed"))
+    let state = world.state
+    let releaser = ScriptedRelease(mount: mount, state: state, answers: LockedBox(answers)) {
+        guard how.hasPrefix("closed, ") else { return false }
+        // macOS still lists the image for a moment.
+        state.keepOnlyTheImage(mount)
+        if how == "closed, then attached by somebody" { state.detach(mount); state.attach(mount) }
+        return true
+    }
+    let isClosed = try ManagedRelease(state: state, releaser: releaser).release(mount, deadline: .now + .seconds(2))
+    #expect(try state.attachments().isEmpty)
+    let isExpected = ["closed", "closed, seen late"].contains(how)
+    #expect(isClosed == isExpected)
+    #expect(InUseMark.isLeft(on: mount.imagePath) == !isExpected)
 }
 
-/// The first answer leaves the image attached without its mount.
+/// A refusal leaves the image attached without its mount. `isLate` runs after the first answer. When it is
+/// true, the image goes away by itself after that, or in the next try.
 private struct ScriptedRelease: ImageReleasing {
     let mount: ManagedMount
     let state: LiveState
     let answers: LockedBox<[ImageReleaseAttempt]>
+    let isLate: @Sendable () -> Bool
 
     func plan(_: DiskImageAttachment, device _: String, at _: String?, force _: Bool) -> String { "" }
     func attempt(_: DiskImageAttachment, device _: String, at _: String?, force _: Bool) throws -> ImageReleaseAttempt {
-        let answer = answers.value[0]
+        guard let answer = answers.value.first else {
+            state.detach(mount)
+            return ImageReleaseAttempt()
+        }
         answers.update { $0.removeFirst() }
+        if isLate() { return answer }
         if answer.refusal == nil { state.detach(mount) } else { state.keepOnlyTheImage(mount) }
         return answer
     }

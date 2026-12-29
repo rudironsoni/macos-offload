@@ -99,19 +99,19 @@ struct ManagedRelease: Sendable {
         }
         // The mount can change hands meanwhile, so each try looks again.
         var isWritten = false
+        var isEjected = false
         while let attachment = try attachment(of: mount) {
             try PowerWindow.check()
+            // Mounted again is in use again, whatever we closed before.
+            if !attachment.mountPoints.isEmpty { (isWritten, isEjected) = (false, false) }
             let refusal: String
             if let device = attachment.wholeDisk ?? attachment.devices.first {
                 let isMounted = !attachment.mountPoints.isEmpty
                 let result = try releaser.attempt(attachment, device: device, at: isMounted ? mount.mountPoint : nil, force: false)
                 isWritten = isWritten || result.unmounted
-                if try self.attachment(of: mount) == nil {
-                    // Everything else is a disk that went away, before or during this.
-                    guard isWritten, result.ejected else { return false }
-                    InUseMark.clear(on: mount.imagePath)
-                    return true
-                }
+                // macOS can list the image for a moment longer.
+                isEjected = isEjected || result.ejected
+                if try self.attachment(of: mount) == nil { break }
                 refusal = result.refusal ?? "image still attached after eject: \(attachment.imagePath)"
             } else {
                 refusal = "attached image has no device to eject: \(attachment.imagePath)"
@@ -119,7 +119,10 @@ struct ManagedRelease: Sendable {
             guard ContinuousClock.now < deadline else { throw CommandError(refusal, exitCode: 75) }
             usleep(200_000)
         }
-        return false
+        // Everything else is a disk that went away, before or during this.
+        guard isWritten, isEjected else { return false }
+        InUseMark.clear(on: mount.imagePath)
+        return true
     }
 
     /// The attached image of this mount, or nil when nothing is attached and the folder is free.

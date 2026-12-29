@@ -135,8 +135,11 @@ extension MountAgentContext {
                     // Nobody ejects next to us. An attach that was stopped can still end, so the worker looks again.
                     lock.release()
                 } catch {
-                    // Our own command has the lock while it ejects. Work of this process has to end first.
-                    if !LifecycleLock.isHeldHere(config) { send(.closed); return }
+                    // Work of this process has to end first, and so has a process that only looks.
+                    if !LifecycleLock.isHeldHere(config) {
+                        guard (try? lock.acquire(timeoutSeconds: 0, shared: true)) != nil else { return agreeIfStillEmpty(installed) }
+                        lock.release()
+                    }
                 }
             }
             let flush = FlushResult(limit: .now() + limits.finish)
@@ -151,6 +154,16 @@ extension MountAgentContext {
                 do { try close(job, installed: installed, flush: flush) } catch { block(actions.describe(error), after: flush) }
             }
         } catch { block(actions.describe(error)) }
+    }
+
+    /// Our own command has the lock while it ejects, so nobody can wait for it here.
+    private func agreeIfStillEmpty(_ installed: [ManagedMount]) {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            pause()
+            do {
+                if try attached(installed).isEmpty { send(.closed) } else { block(EjectText.working) }
+            } catch { block(actions.describe(error)) }
+        }
     }
 
     /// On the worker. Ends with exactly one `closed` or `blocked`.

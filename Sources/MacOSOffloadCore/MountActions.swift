@@ -1649,6 +1649,7 @@ public struct MountActions {
         let command = images.attachCommand(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime)
         actions.append(command.map(\.shellQuoted).joined(separator: " "))
         if !dryRun {
+            let wasOwed = isCheckOwed(managedMount, config: config)
             // Before the attach, because the disk can go away right after it.
             markInUse(managedMount, config: config)
             var ranOut = false
@@ -1662,7 +1663,7 @@ public struct MountActions {
                 // clear refusal it goes: a check for each try would wake the agent, which tries again.
                 let mayComeLate = ranOut || (error as? CommandError)?.exitCode == DiskImageTool.timedOut || (try? PowerWindow.check()) == nil
                 if !mayComeLate, (try? state.attachments().attachments(of: managedMount.imagePath).isEmpty) == true {
-                    InUseMark.clear(on: managedMount.imagePath)
+                    takeBackMark(managedMount, wasOwed: wasOwed, config: config)
                 }
                 throw error
             }
