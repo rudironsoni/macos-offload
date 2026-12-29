@@ -100,10 +100,14 @@ struct ManagedRelease: Sendable {
         // The mount can change hands meanwhile, so each try looks again.
         var isWritten = false
         var isEjected = false
-        while let attachment = try attachment(of: mount) {
-            try PowerWindow.check()
+        func look() throws -> DiskImageAttachment? {
+            let found = try attachment(of: mount)
             // Mounted again is in use again, whatever we closed before.
-            if !attachment.mountPoints.isEmpty { (isWritten, isEjected) = (false, false) }
+            if found?.mountPoints.isEmpty == false { (isWritten, isEjected) = (false, false) }
+            return found
+        }
+        while let attachment = try look() {
+            try PowerWindow.check()
             let refusal: String
             if let device = attachment.wholeDisk ?? attachment.devices.first {
                 let isMounted = !attachment.mountPoints.isEmpty
@@ -111,7 +115,7 @@ struct ManagedRelease: Sendable {
                 isWritten = isWritten || result.unmounted
                 // macOS can list the image for a moment longer.
                 isEjected = isEjected || result.ejected
-                if try self.attachment(of: mount) == nil { break }
+                if try look() == nil { break }
                 refusal = result.refusal ?? "image still attached after eject: \(attachment.imagePath)"
             } else {
                 refusal = "attached image has no device to eject: \(attachment.imagePath)"

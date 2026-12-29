@@ -273,40 +273,61 @@ private struct VanishingSyncer: VolumeSyncing {
 }
 
 /// Only an unmount that worked, and then an eject that worked, is a clean close.
-@Test(arguments: ["closed", "closed, seen late", "closed, then attached by somebody", "gone by itself", "unmounted, then gone", "gone, and the rest was ejected"])
+@Test(arguments: ["closed", "closed, seen late", "attached again", "attached again, unmounted", "attached again, ejected",
+                  "attached again and gone at once", "gone by itself", "unmounted, then gone", "gone, and the rest was ejected"])
 func onlyACleanCloseTakesTheMarkAway(_ how: String) throws {
     let world = try ComponentWorld()
     _ = try world.install(ComponentRequest(only: ["archives"]))
     let mount = Components.mounts(ids: ["archives"], config: world.config)[0]
     let answers: [ImageReleaseAttempt] = switch how {
     case "closed": [ImageReleaseAttempt(refusal: "busy", unmounted: true), ImageReleaseAttempt(ejected: true)]
-    case "closed, seen late", "closed, then attached by somebody": [ImageReleaseAttempt(unmounted: true, ejected: true)]
+    case "closed, seen late", "attached again", "attached again and gone at once": [ImageReleaseAttempt(unmounted: true, ejected: true)]
+    case "attached again, unmounted": [ImageReleaseAttempt(unmounted: true, ejected: true), ImageReleaseAttempt(unmounted: true)]
+    case "attached again, ejected": [ImageReleaseAttempt(unmounted: true, ejected: true), ImageReleaseAttempt(ejected: true)]
     case "gone by itself": [ImageReleaseAttempt()]
     case "unmounted, then gone": [ImageReleaseAttempt(refusal: "busy", unmounted: true), ImageReleaseAttempt()]
     default: [ImageReleaseAttempt(refusal: "busy"), ImageReleaseAttempt(ejected: true)]
     }
     let state = world.state
+    let isGoneAfterALook = LockedBox(false)
     let releaser = ScriptedRelease(mount: mount, state: state, answers: LockedBox(answers)) {
-        guard how.hasPrefix("closed, ") else { return false }
-        // macOS still lists the image for a moment.
-        state.keepOnlyTheImage(mount)
-        if how == "closed, then attached by somebody" { state.detach(mount); state.attach(mount) }
+        guard how == "closed, seen late" || how.hasPrefix("attached again") else { return false }
+        // macOS still lists the image for a moment, or it is mounted anew.
+        state.detach(mount)
+        state.attach(mount)
+        if how == "closed, seen late" { state.keepOnlyTheImage(mount) }
+        isGoneAfterALook.update { $0 = how == "closed, seen late" || how.hasSuffix("at once") }
         return true
     }
-    let isClosed = try ManagedRelease(state: state, releaser: releaser).release(mount, deadline: .now + .seconds(2))
+    let seen = SeenOnce(state: state, isOver: isGoneAfterALook) { state.detach(mount) }
+    let isClosed = try ManagedRelease(state: seen, releaser: releaser).release(mount, deadline: .now + .seconds(2))
     #expect(try state.attachments().isEmpty)
     let isExpected = ["closed", "closed, seen late"].contains(how)
     #expect(isClosed == isExpected)
     #expect(InUseMark.isLeft(on: mount.imagePath) == !isExpected)
 }
 
-/// A refusal leaves the image attached without its mount. `isLate` runs after the first answer. When it is
-/// true, the image goes away by itself after that, or in the next try.
+/// The image goes away right after somebody looked, once `isOver` is set.
+private struct SeenOnce: MountStateReading {
+    let state: LiveState
+    let isOver: LockedBox<Bool>
+    let vanish: @Sendable () -> Void
+
+    func mounts() throws -> [MountEntry] { try state.mounts() }
+    func attachments() throws -> [DiskImageAttachment] {
+        defer { if isOver.value { isOver.update { $0 = false }; vanish() } }
+        return try state.attachments()
+    }
+}
+
+/// A refusal leaves the image attached without its mount. `isStill` runs after the first answer. When it is
+/// true, the image is still or again there, and goes away in the next try at the latest.
 private struct ScriptedRelease: ImageReleasing {
     let mount: ManagedMount
     let state: LiveState
     let answers: LockedBox<[ImageReleaseAttempt]>
-    let isLate: @Sendable () -> Bool
+    let isStill: @Sendable () -> Bool
+    let isFirst = LockedBox(true)
 
     func plan(_: DiskImageAttachment, device _: String, at _: String?, force _: Bool) -> String { "" }
     func attempt(_: DiskImageAttachment, device _: String, at _: String?, force _: Bool) throws -> ImageReleaseAttempt {
@@ -315,7 +336,8 @@ private struct ScriptedRelease: ImageReleasing {
             return ImageReleaseAttempt()
         }
         answers.update { $0.removeFirst() }
-        if isLate() { return answer }
+        defer { isFirst.update { $0 = false } }
+        if isFirst.value, isStill() { return answer }
         if answer.refusal == nil { state.detach(mount) } else { state.keepOnlyTheImage(mount) }
         return answer
     }
