@@ -183,26 +183,32 @@ extension MountAgentContext {
             guard found.isEmpty else { return block(EjectText.inUse(job.name, found), after: flush) }
             if let error = flush.wait() { throw CommandError("\(job.name) cannot be saved. \(error)", exitCode: 74) }
 
-            for mount in mine { try StorageTransfer.checkPath(mount.mountPoint, below: config.home) }
             var closer = actions
             closer.ejectPatience = min(actions.ejectPatience, 2)
-            var late = ""
-            let left = closer.closeImages(mine, flusher: flusher) { _, _ in
-                late = (try? inTheWay()) ?? ""
-                return !late.isEmpty || .now >= end
+            var open = mine
+            while true {
+                for mount in open { try StorageTransfer.checkPath(mount.mountPoint, below: config.home) }
+                var late = ""
+                let left = closer.closeImages(open, flusher: flusher) { _, _ in
+                    late = (try? inTheWay()) ?? ""
+                    return !late.isEmpty || .now >= end
+                }
+                guard left.isEmpty else {
+                    let reasons = left.compactMap { $0.error?.message }.joined(separator: "\n")
+                    return block("\(job.name) cannot be ejected. " + (late.isEmpty ? "A system process keeps it in use. Try again in a moment.\n\(reasons)"
+                        : "To continue:\n\(late)"))
+                }
+                pause()
+                // The request stopped a mount in the middle, and macOS still attaches that image.
+                open = try attached(installed)
+                if open.isEmpty { break }
+                guard .now < end else { throw CommandError("an image was attached again. Try again.", exitCode: 75) }
             }
-            guard left.isEmpty else {
-                let reasons = left.compactMap { $0.error?.message }.joined(separator: "\n")
-                return block("\(job.name) cannot be ejected. " + (late.isEmpty ? "A system process keeps it in use. Try again in a moment.\n\(reasons)"
-                    : "To continue:\n\(late)"))
-            }
-            guard try attached(installed).isEmpty else { throw CommandError("an image was attached again. Try again.", exitCode: 75) }
             while flusher.inProgress.count > 0 {
                 guard .now < end else { throw CommandError("macOS is still writing to \(job.name). Try again later.", exitCode: 75) }
                 usleep(20_000)
             }
             try writeWaiting(job)
-            pause()
             send(.closed)
         }
     }

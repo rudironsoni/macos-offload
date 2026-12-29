@@ -283,6 +283,30 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         #expect(try desk.world.state.attachments().isEmpty)
     }
 
+    /// The request stops a mount in the middle, and macOS attaches the image all the same, after the
+    /// others were closed. Seen with the real agent. When that never ends, the disk is not free.
+    @Test(arguments: [1, .max])
+    func anImageThatComesLateIsClosedToo(times: Int) throws {
+        var limits = Desk.limits
+        (limits.settle, limits.finish) = (0.3, 1)
+        let desk = try Desk(limits: limits)
+        let state = desk.world.state
+        let mounts = try ManagedMounts.installed(config: desk.world.config)
+        state.detach(mounts[0])
+        let isOver = LockedBox(false)
+        defer { isOver.update { $0 = true } }
+        DispatchQueue.global().async {
+            var left = times
+            while !isOver.value, left > 0 {
+                if (try? state.attachments().isEmpty) == true { state.attach(mounts[0]); left -= 1 }
+                usleep(10_000)
+            }
+        }
+        let text = desk.ask().text
+        #expect(times == 1 ? text == nil : text?.contains("attached again") == true)
+        if times == 1 { #expect(try state.attachments().isEmpty) }
+    }
+
     @Test func aShortCheckOfAnotherProcessRefusesNothing() throws {
         let desk = try Desk()
         let tool = try OtherHolder(desk.world.config, shared: true)
