@@ -67,7 +67,8 @@ old=$(find "$work/old" -type f -name macos-offload -perm +111 | head -1)
 for way in "repair at once" "log in again"; do
   step "a running $version, then $way"
   place="$work/${way// /-}"
-  disk="$place/disk.sparseimage" ssd="$place/SSD" home="$place/home" root="$place/SSD/offload"
+  # 0.3.3 only knew the top of a disk. In a folder below it, it finds no volume ID and stops.
+  disk="$place/disk.sparseimage" ssd="$place/SSD" home="$place/home" root="$place/SSD"
   tool="$place/bin/macos-offload"
   mkdir -p "$ssd" "$home" "$place/bin" "$place/Cellar/old" "$place/Cellar/new"
   export HOME="$home" CFFIXED_USER_HOME="$home"
@@ -76,7 +77,6 @@ for way in "repair at once" "log in again"; do
   ln -s ../Cellar/old/macos-offload "$tool"
   hdiutil create -quiet -size 3900m -type SPARSE -fs APFS -volname OffloadUpgrade "$disk"
   connect
-  mkdir "$root"
   offload() { "$tool" "$@" --root "$root" --home "$home" >"$work/out" 2>&1; }
   [ "$("$tool" version | grep -c "$version")" -gt 0 ] || fail "this is not $version"
   offload mounts install --scope user --load || fail "$version does not install"

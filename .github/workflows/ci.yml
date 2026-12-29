@@ -31,6 +31,7 @@ jobs:
         run: make check-makefile
 
       - name: Build
+        id: build
         run: swift build
 
       - name: Test
@@ -41,31 +42,39 @@ jobs:
           MACOS_OFFLOAD_DISK_TESTS: "1"
         run: swift test --no-parallel
 
+      # A step that fails does not hide the results of the ones after it.
       - name: Verify user mounts on a disposable APFS image
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 10
         run: bash scripts/verify-user-image.sh
 
       - name: Unplug and reconnect a disk under the real agent
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 12
         run: bash scripts/verify-agent.sh
 
       - name: Pull a disk during writes and look for damage in the image
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 5
         run: bash scripts/verify-image-after-pull.sh
 
       - name: Check the agent that launchd runs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 12
         run: bash scripts/verify-agent.sh --load
 
       - name: Unplug a disk during writes and count what is lost
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 5
         run: bash scripts/verify-unplug.sh
 
       - name: Upgrade from a running 0.3.3
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 8
         run: bash scripts/verify-upgrade.sh
 
       - name: Use real tools with, without and again with the disk
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 12
         env:
           NEEDED: brew gradle
@@ -74,18 +83,23 @@ jobs:
         run: bash scripts/verify-tools-offline.sh
 
       - name: Guard against machine-specific defaults
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make check-no-machine-defaults
 
       - name: Validate docs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make check-docs
 
       - name: Smoke version command
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make smoke-version
 
       - name: Smoke CLI behavior
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make smoke-cli
 
       - name: Smoke release artifact
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make check-release-artifact
 
   simulator:

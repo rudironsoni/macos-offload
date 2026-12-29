@@ -28,6 +28,9 @@ private struct Lab {
 
     /// Without a terminal on the input. `answer` starts it in one and types that.
     func run(_ arguments: [String], answer: String? = nil, home: Bool = true) throws -> (code: Int32, out: String, err: String) {
+        let cleans = arguments.starts(with: ["tools", "clean"])
+        if cleans { toolsByName.lock() }
+        defer { if cleans { toolsByName.unlock() } }
         let process = Process(), out = Pipe(), err = Pipe(), input = Pipe()
         let command = [tool] + arguments + (home ? ["--home", config.home] : [])
         process.executableURL = URL(fileURLWithPath: answer == nil ? tool : "/usr/bin/script")

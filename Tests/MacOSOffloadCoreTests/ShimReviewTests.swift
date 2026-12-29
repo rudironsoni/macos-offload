@@ -772,6 +772,10 @@ private func selectedTool(_ ids: [String]) throws -> (String, StorageConfig) {
 
 // MARK: - launchers for the other default tools
 
+/// `tools clean` keeps a cache while any program with the name of its tool runs on the Mac, also one
+/// that another test started.
+let toolsByName = NSLock()
+
 private let launcherNames = ["brew","cargo","uv","uvx","go","pip","pip3","swift","bun","bunx","gradle"]
 private let launcherVariables = ["CARGO_HOME","UV_CACHE_DIR","GOCACHE","GOMODCACHE","PIP_CACHE_DIR","BUN_INSTALL_CACHE_DIR","GRADLE_USER_HOME"]
 
@@ -815,7 +819,7 @@ private func launcherLab(programs: [String] = launcherNames) throws -> (tool: St
     // Without the disk everything still runs, also in a shell that has the settings of tools env.
     try FileManager.default.moveItem(atPath: c.root, toPath: c.root + "-offline")
     for name in launcherNames {
-        let result = try run("/usr/bin/env", [name, "build"], environment: env.merging(["GOCACHE": store + "go/build"]) { $1 })
+        let result = try toolsByName.withLock { try run("/usr/bin/env", [name, "build"], environment: env.merging(["GOCACHE": store + "go/build"]) { $1 }) }
         #expect(result.exitCode == 0 && result.stdout.contains("args=build\n"), "\(name): \(result)")
         #expect(!result.stdout.contains(c.root) || name != "go")
         #expect(result.stderr.contains("SSD offline") && result.stderr.contains("using normal cache"))
