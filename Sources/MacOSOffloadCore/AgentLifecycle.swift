@@ -368,7 +368,9 @@ final class AgentLifecycle {
                         let left: Duration = ContinuousClock.now.duration(to: closing)
                         let share: Duration = left / (2 * max(1, turns))
                         let callback = WhileWaiting { outcome in
-                            if let mount = ready.first(where: { $0.id == outcome.id }) { finish(mount, outcome.error) }
+                            guard let mount = ready.first(where: { $0.id == outcome.id }) else { return }
+                            let isLost = outcome.error == nil && !outcome.isClosed
+                            finish(mount, isLost ? CommandError("it went away before it was closed") : outcome.error)
                         }
                         _ = actions.release.release(ready, deadline: closing, patience: min(.seconds(actions.ejectPatience), share)) { callback.call($0) }
                         if let broken { throw broken }

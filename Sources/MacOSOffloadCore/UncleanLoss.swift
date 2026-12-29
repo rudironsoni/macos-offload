@@ -9,7 +9,7 @@ extension MountActions {
     private static func isYours(_ mount: ManagedMount) -> Bool { Components.component(mount.id)?.data == .yours }
 
     func markInUse(_ mount: ManagedMount, config: StorageConfig) {
-        guard Self.isYours(mount), !InUseMark.isLeft(on: mount.imagePath) else { return }
+        guard Self.isYours(mount), !InUseMark.isSet(on: mount.imagePath) else { return }
         do { try InUseMark.set(on: mount.imagePath) }
         catch {
             logger.error("\(describe(error), privacy: .public)")
@@ -23,7 +23,7 @@ extension MountActions {
         let ids = mounts.filter(Self.isYours).map(\.id)
         guard !ids.isEmpty else { return }
         do {
-            try change(config) { $0.unchecked = Set($0.unchecked ?? []).union(ids).sorted() }
+            try change(config, orNew: true) { $0.unchecked = Set($0.unchecked ?? []).union(ids).sorted() }
         } catch {
             // Without the mark there is no check. Keeping the dead mount would be worse.
             logger.error("cannot remember to check \(ids.joined(separator: ", "), privacy: .public): \(describe(error), privacy: .public)")
@@ -127,11 +127,17 @@ extension MountActions {
         return left.isEmpty ? nil : left
     }
 
-    private func change(_ config: StorageConfig, _ change: (inout MountLifecycleSnapshot) -> Void) throws {
-        guard let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager) else { return }
-        var snapshot = previous
+    /// `orNew`: also without a snapshot, because this may be the only place that remembers it.
+    private func change(_ config: StorageConfig, orNew: Bool = false, _ change: (inout MountLifecycleSnapshot) -> Void) throws {
+        let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
+        guard var snapshot = try previous ?? (orNew ? newSnapshot(config) : nil) else { return }
         change(&snapshot)
         guard snapshot != previous else { return }
         try MountLifecycleFiles.write(snapshot: snapshot, config: config, fileManager: fileManager)
+    }
+
+    private func newSnapshot(_ config: StorageConfig) throws -> MountLifecycleSnapshot {
+        let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+        return MountLifecycleSnapshot(state: .reconciling, rootPath: config.root, volumeUUID: saved?.volumeUUID, mountedIDs: [])
     }
 }

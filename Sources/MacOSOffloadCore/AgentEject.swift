@@ -65,6 +65,7 @@ enum EjectText {
     static let oldAgent = "An old agent is installed. Run macos-offload mounts repair --load once, then eject again."
     static let stopping = "macos-offload is closing. Try again in a moment."
 
+    static func stays(_ name: String, _ lines: String) -> String { "\(name) cannot be ejected. To continue:\n\(lines)" }
     static func inUse(_ name: String, _ lines: String) -> String { "\(name) is in use. Nothing was closed. To continue:\n\(lines)" }
 }
 
@@ -126,14 +127,13 @@ extension MountAgentContext {
     private func release(_ job: EjectJob) {
         do {
             let installed = try ManagedMounts.installed(config: job.config)
-            if try attached(installed).isEmpty, flusher.inProgress.count == 0 {
+            let isEmpty = try attached(installed).isEmpty
+            if isEmpty, flusher.inProgress.count == 0 {
                 let lock = LifecycleLock(config: config)
                 do {
                     try lock.acquire(timeoutSeconds: 0)
-                    keep(lock)
-                    try? writeWaiting(job)
-                    send(.closed)
-                    return
+                    // Nobody ejects next to us. An attach that was stopped can still end, so the worker looks again.
+                    lock.release()
                 } catch {
                     // Our own command has the lock while it ejects. Work of this process has to end first.
                     if !LifecycleLock.isHeldHere(config) { send(.closed); return }
@@ -141,7 +141,7 @@ extension MountAgentContext {
             }
             let flush = FlushResult(limit: .now() + limits.finish)
             DispatchQueue.global(qos: .userInitiated).async { [self] in flush.finish(self.flushAll(installed, root: job.config.root)) }
-            guard LegacyInstall(config: config).agents.isEmpty else {
+            guard isEmpty || LegacyInstall(config: config).agents.isEmpty else {
                 DispatchQueue.global(qos: .userInitiated).async { [self] in block(EjectText.oldAgent, after: flush) }
                 return
             }
@@ -168,25 +168,29 @@ extension MountAgentContext {
         keep(lock)
         try lock.run {
             try MountOperation.requireClear(config)
-            let mine = try attached(installed)
             let prep = actions.preparation(job.config, mounts: installed)
-            let scope = EjectScope(volume: job.mountPoint, device: job.device, mounts: mine, installed: installed,
-                                   config: job.config, saved: job.saved)
-            func inTheWay() throws -> String {
-                let window = PowerWindow(deadline: .now + .seconds(limits.look)) { true }
-                return try PowerWindow.$current.withValue(window) { try actions.blockers(scope, stopped: nil, prep: prep) }
-            }
-            let found: String
-            do { found = try inTheWay() } catch {
-                throw CommandError("macos-offload cannot find out which programs use \(job.name). Try again in a moment.", exitCode: 75)
-            }
-            guard found.isEmpty else { return block(EjectText.inUse(job.name, found), after: flush) }
-            if let error = flush.wait() { throw CommandError("\(job.name) cannot be saved. \(error)", exitCode: 74) }
-
             var closer = actions
             closer.ejectPatience = min(actions.ejectPatience, 2)
-            var open = mine
+            var open = try attached(installed)
+            var isFirst = true
             while true {
+                let scope = EjectScope(volume: job.mountPoint, device: job.device, mounts: open, installed: installed,
+                                       config: job.config, saved: job.saved)
+                func inTheWay() throws -> String {
+                    let window = PowerWindow(deadline: .now + .seconds(limits.look)) { true }
+                    return try PowerWindow.$current.withValue(window) { try actions.blockers(scope, stopped: nil, prep: prep) }
+                }
+                if !open.isEmpty {
+                    let found: String
+                    do { found = try inTheWay() } catch {
+                        throw CommandError("macos-offload cannot find out which programs use \(job.name). Try again in a moment.", exitCode: 75)
+                    }
+                    guard found.isEmpty else {
+                        return block(isFirst ? EjectText.inUse(job.name, found) : EjectText.stays(job.name, found), after: flush)
+                    }
+                }
+                if let error = flush.wait() { throw CommandError("\(job.name) cannot be saved. \(error)", exitCode: 74) }
+
                 for mount in open { try StorageTransfer.checkPath(mount.mountPoint, below: config.home) }
                 var late = ""
                 let left = closer.closeImages(open, flusher: flusher) { _, _ in
@@ -195,14 +199,15 @@ extension MountAgentContext {
                 }
                 guard left.isEmpty else {
                     let reasons = left.compactMap { $0.error?.message }.joined(separator: "\n")
-                    return block("\(job.name) cannot be ejected. " + (late.isEmpty ? "A system process keeps it in use. Try again in a moment.\n\(reasons)"
-                        : "To continue:\n\(late)"))
+                    return block(late.isEmpty ? "\(job.name) cannot be ejected. A system process keeps it in use. Try again in a moment.\n\(reasons)"
+                        : EjectText.stays(job.name, late))
                 }
                 pause()
                 // The request stopped a mount in the middle, and macOS still attaches that image.
                 open = try attached(installed)
                 if open.isEmpty { break }
                 guard .now < end else { throw CommandError("an image was attached again. Try again.", exitCode: 75) }
+                isFirst = false
             }
             while flusher.inProgress.count > 0 {
                 guard .now < end else { throw CommandError("macOS is still writing to \(job.name). Try again later.", exitCode: 75) }

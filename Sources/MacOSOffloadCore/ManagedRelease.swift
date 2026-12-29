@@ -9,6 +9,8 @@ struct ManagedRelease: Sendable {
         let id: String
         /// Nil when nothing of the image is attached any more.
         let error: CommandError?
+        /// False when the image went away before we could close it, so its last changes can be lost.
+        var isClosed = false
     }
 
     let state: MountStateReading
@@ -29,7 +31,7 @@ struct ManagedRelease: Sendable {
     ) -> [Outcome] {
         let results = Results(progress)
         guard !DiskApproval.isCurrentQueue else {
-            for mount in mounts { results.add(mount, Self.onApprovalQueue) }
+            for mount in mounts { results.add(Outcome(id: mount.id, error: Self.onApprovalQueue)) }
             return mounts.detachOrder.compactMap { results[$0] }
         }
         let window = PowerWindow.current
@@ -47,9 +49,9 @@ struct ManagedRelease: Sendable {
                 PowerWindow.$current.withValue(window) {
                     MountLifecycleFiles.$hasLock.withValue(hasLock) {
                         let isNeeded = isProvider && mounts.contains { $0.isDeviceSet && results[$0]?.error != nil }
-                        results.add(mount, isNeeded
-                            ? Self.isNeeded(mount)
-                            : failure { try start(mount, deadline: deadline, patience: patience) })
+                        results.add(isNeeded
+                            ? Outcome(id: mount.id, error: Self.isNeeded(mount))
+                            : outcome(mount) { try start(mount, deadline: deadline, patience: patience) })
                     }
                 }
             }
@@ -69,23 +71,26 @@ struct ManagedRelease: Sendable {
 
     private static let onApprovalQueue = CommandError("images cannot be closed on the approval queue", exitCode: 70)
 
-    private func start(_ mount: ManagedMount, deadline: ContinuousClock.Instant?, patience: Duration?) throws {
+    private func start(_ mount: ManagedMount, deadline: ContinuousClock.Instant?, patience: Duration?) throws -> Bool {
         let now = ContinuousClock.now
         if let deadline, now >= deadline {
             throw CommandError("out of time: no time left to close \(mount.id)", exitCode: 75)
         }
         let limits: [ContinuousClock.Instant] = [deadline, patience.map { now + $0 }].compactMap { $0 }
-        try release(mount, deadline: limits.min() ?? now)
+        return try release(mount, deadline: limits.min() ?? now)
     }
 
-    private func failure(_ work: () throws -> Void) -> CommandError? {
-        do { try work() } catch { return error as? CommandError ?? CommandError(error.localizedDescription, exitCode: 70) }
-        return nil
+    private func outcome(_ mount: ManagedMount, _ work: () throws -> Bool) -> Outcome {
+        do { return Outcome(id: mount.id, error: nil, isClosed: try work()) } catch {
+            return Outcome(id: mount.id, error: error as? CommandError ?? CommandError(error.localizedDescription, exitCode: 70))
+        }
     }
 
     /// Never forced: a program that keeps a file open keeps its image. Everything else that macOS
-    /// refuses is tried again until the deadline, and at least once.
-    func release(_ mount: ManagedMount, deadline: ContinuousClock.Instant) throws {
+    /// refuses is tried again until the deadline, and at least once. False when the image was not closed
+    /// by us but went away.
+    @discardableResult
+    func release(_ mount: ManagedMount, deadline: ContinuousClock.Instant) throws -> Bool {
         guard !DiskApproval.isCurrentQueue else { throw Self.onApprovalQueue }
         if let flusher, !mount.readOnlyRuntime, try state.mounts().entry(at: mount.mountPoint) != nil,
            try attachment(of: mount) != nil {
@@ -103,8 +108,9 @@ struct ManagedRelease: Sendable {
                 isWritten = isWritten || result.unmounted
                 if try self.attachment(of: mount) == nil {
                     // Everything else is a disk that went away, before or during this.
-                    if isWritten, result.ejected { InUseMark.clear(on: mount.imagePath) }
-                    return
+                    guard isWritten, result.ejected else { return false }
+                    InUseMark.clear(on: mount.imagePath)
+                    return true
                 }
                 refusal = result.refusal ?? "image still attached after eject: \(attachment.imagePath)"
             } else {
@@ -113,6 +119,7 @@ struct ManagedRelease: Sendable {
             guard ContinuousClock.now < deadline else { throw CommandError(refusal, exitCode: 75) }
             usleep(200_000)
         }
+        return false
     }
 
     /// The attached image of this mount, or nil when nothing is attached and the folder is free.
@@ -149,10 +156,9 @@ private final class Results: @unchecked Sendable {
 
     subscript(mount: ManagedMount) -> ManagedRelease.Outcome? { lock.withLock { outcomes[mount.id] } }
 
-    func add(_ mount: ManagedMount, _ error: CommandError?) {
-        let outcome = ManagedRelease.Outcome(id: mount.id, error: error)
+    func add(_ outcome: ManagedRelease.Outcome) {
         lock.withLock {
-            outcomes[mount.id] = outcome
+            outcomes[outcome.id] = outcome
             progress?(outcome)
         }
     }

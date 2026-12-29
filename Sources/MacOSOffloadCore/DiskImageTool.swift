@@ -44,7 +44,7 @@ public struct DiskImageTool: Sendable {
         }
     }
 
-    private static let timedOut: Int32 = 124
+    static let timedOut: Int32 = 124
     private static let trustedFor: TimeInterval = 10
     private static let retryAfter: TimeInterval = 300
 

@@ -1651,12 +1651,19 @@ public struct MountActions {
         if !dryRun {
             // Before the attach, because the disk can go away right after it.
             markInUse(managedMount, config: config)
+            var ranOut = false
             do {
                 try images.attach(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime) {
-                    try state.attachments().contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)
+                    ranOut = true
+                    return try state.attachments().contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)
                 }
             } catch {
-                if (try? state.attachments().attachments(of: managedMount.imagePath).isEmpty) == true { InUseMark.clear(on: managedMount.imagePath) }
+                // macOS can finish an attach after its command was stopped, so then the mark stays. After a
+                // clear refusal it goes: a check for each try would wake the agent, which tries again.
+                let mayComeLate = ranOut || (error as? CommandError)?.exitCode == DiskImageTool.timedOut || (try? PowerWindow.check()) == nil
+                if !mayComeLate, (try? state.attachments().attachments(of: managedMount.imagePath).isEmpty) == true {
+                    InUseMark.clear(on: managedMount.imagePath)
+                }
                 throw error
             }
             if managedMount.readOnlyRuntime {

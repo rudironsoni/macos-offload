@@ -307,6 +307,44 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         if times == 1 { #expect(try state.attachments().isEmpty) }
     }
 
+    /// The same when nothing else was attached.
+    @Test func anImageThatComesLateIsClosedAlsoWhenItIsTheOnlyOne() throws {
+        var limits = Desk.limits
+        limits.settle = 0.5
+        let desk = try Desk(limits: limits)
+        let state = desk.world.state
+        let mounts = try ManagedMounts.installed(config: desk.world.config)
+        desk.world.detachAll()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { state.attach(mounts[0]) }
+        #expect(desk.ask().text == nil)
+        Thread.sleep(forTimeInterval: 0.4)
+        #expect(try state.attachments().isEmpty)
+        #expect(desk.world.snapshot()?.state == .waitingForVolume)
+    }
+
+    /// Somebody opened the image that came late. They are named, and it is not closed under them.
+    @Test func aProgramInAnImageThatCameLateIsNamed() throws {
+        var limits = Desk.limits
+        limits.settle = 0.5
+        let desk = try Desk(limits: limits)
+        let (state, seen) = (desk.world.state, desk.seen)
+        let mounts = try ManagedMounts.installed(config: desk.world.config)
+        state.detach(mounts[0])
+        DispatchQueue.global().async {
+            while (try? state.attachments().isEmpty) != true { usleep(10_000) }
+            seen.update {
+                $0.processes = [(60, "/Applications/Editor.app/Contents/MacOS/Editor")]
+                $0.files = [(60, ["7 0x1 \(mounts[0].mountPoint)/notes"])]
+            }
+            state.attach(mounts[0])
+        }
+        let text = desk.ask().text
+        #expect(text?.contains("quit it: Editor (PID 60)") == true)
+        #expect(text?.contains("Nothing was closed") == false)
+        #expect(desk.world.runner.commands.contains { $0.contains("lsof") && $0.contains(mounts[0].mountPoint) })
+        #expect(state.isMounted(at: mounts[0].mountPoint))
+    }
+
     @Test func aShortCheckOfAnotherProcessRefusesNothing() throws {
         let desk = try Desk()
         let tool = try OtherHolder(desk.world.config, shared: true)

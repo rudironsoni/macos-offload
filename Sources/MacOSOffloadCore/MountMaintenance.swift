@@ -75,6 +75,7 @@ extension MountActions {
                 // A large image can take hours. Stopping it halfway frees nothing.
                 try savingOthers(config) {
                     try runOrThrow(DiskImageTool.shrinkCommand(imagePath: mount.imagePath, from: size), timeoutSeconds: .infinity)
+                    try requireSame(mount, as: UInt64(current.st_ino))
                     try compactUntilStopped(mount)
                     try requireSame(mount, as: UInt64(current.st_ino))
                     try putSizeBack(mount, size)

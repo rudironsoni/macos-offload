@@ -17,10 +17,16 @@ enum InUseMark {
     }()
 
     /// Also true when nobody can read the mark. No answer is no proof that the image was closed.
-    static func isLeft(on image: String) -> Bool {
+    static func isLeft(on image: String) -> Bool { isMarked(image) ?? true }
+
+    /// Only true for a mark that was read. Without that a mount has to write it.
+    static func isSet(on image: String) -> Bool { isMarked(image) ?? false }
+
+    /// Nil when nobody can read it.
+    private static func isMarked(_ image: String) -> Bool? {
         var bytes = [UInt8](repeating: 0, count: 128)
         let size = getxattr(image, name, &bytes, bytes.count, 0, XATTR_NOFOLLOW)
-        guard size >= 0 else { return errno != ENOATTR && errno != ENOENT }
+        guard size >= 0 else { return errno == ENOATTR || errno == ENOENT ? false : nil }
         return String(decoding: bytes.prefix(size), as: UTF8.self) == session
     }
 

@@ -170,6 +170,77 @@ func theAgentRemembersWhatWasMounted(_ how: String) throws {
     #expect(InUseMark.isLeft(on: image))
 }
 
+/// Unreadable is not the same as marked: the next mount has to write a mark that counts.
+@Test func aMountReplacesAMarkThatCannotBeRead() throws {
+    let loss = try LossWorld()
+    let image = Components.mounts(ids: ["archives"], config: loss.config)[0].imagePath
+    try InUseMark.set(on: image, session: String(repeating: "x", count: 500))
+    #expect(InUseMark.isLeft(on: image) && !InUseMark.isSet(on: image))
+    _ = try loss.reconcile()
+    #expect(InUseMark.isSet(on: image))
+}
+
+/// An eject or a sleep stops the command, or it runs out of time. macOS can finish the attach all the
+/// same, and then the image is in use without anybody knowing. A clear refusal leaves nothing behind.
+@Test(arguments: ["stopped", "out of time", "refused"]) func anAttachThatCanEndLateKeepsTheMark(_ how: String) throws {
+    let isValid = LockedBox(true)
+    let isFailing = LockedBox(false)
+    let checks = LockedBox(0)
+    let world = try ComponentWorld { executable, arguments in
+        if executable == "/sbin/fsck_apfs" { checks.update { $0 += 1 } }
+        guard isFailing.value, arguments.contains("attach"), arguments.last?.hasSuffix("Archives.sparsebundle") == true else { return nil }
+        if how == "stopped" { isValid.update { $0 = false } }
+        let isHung = how == "out of time" && executable == "/usr/sbin/diskutil"
+        return ProcessResult(exitCode: isHung ? 124 : 1, stdout: "", stderr: "no")
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let archives = Components.mounts(ids: ["archives"], config: world.config)[0]
+    _ = try world.actions.unmount(managedMount: archives, dryRun: false)
+    #expect(!InUseMark.isLeft(on: archives.imagePath))
+    isFailing.update { $0 = true }
+    #expect(throws: CommandError.self) {
+        try PowerWindow.$current.withValue(PowerWindow(deadline: nil) { isValid.value }) { try world.actions.reconcile(config: world.config, dryRun: false) }
+    }
+    #expect(InUseMark.isLeft(on: archives.imagePath) == (how != "refused"))
+    isFailing.update { $0 = false }
+    _ = try world.actions.reconcile(config: world.config, dryRun: false)
+    #expect(checks.value == (how == "refused" ? 0 : 1))
+}
+
+/// The list in the home folder can be missing at the moment when it is the only place left.
+@Test func theFallbackOfTheMarkWorksWithoutASnapshot() throws {
+    let loss = try LossWorld()
+    let archives = Components.mounts(ids: ["archives"], config: loss.config)[0]
+    _ = try loss.world.actions.unmount(managedMount: archives, dryRun: false)
+    chmod(archives.imagePath, 0o500)
+    defer { chmod(archives.imagePath, 0o700) }
+    try FileManager.default.removeItem(atPath: loss.config.mountStatePath)
+    loss.world.actions.markInUse(archives, config: loss.config)
+    #expect(loss.world.snapshot()?.unchecked == ["archives"])
+    #expect(loss.world.snapshot()?.state != .ready)
+}
+
+/// The report of a sleep must not say that we closed an image that went away by itself.
+@Test func sleepSaysWhichImageWentAwayByItself() throws {
+    let loss = try LossWorld()
+    let archives = Components.mounts(ids: ["archives"], config: loss.config)[0]
+    try loss.agent().reconcile()
+    let syncer = VanishingSyncer(point: archives.mountPoint) { [state = loss.world.state] in state.detach(archives) }
+    let agent = AgentLifecycle(config: loss.config, actions: loss.world.actions,
+                               flusher: MountFlusher(state: loss.world.state, syncer: syncer), grace: 0)
+    try agent.sleep()
+    let sleep = loss.world.snapshot()?.lastSleep
+    #expect(sleep?.components["archives"]?.contains("went away") == true, "\(sleep?.components ?? [:])")
+    #expect(sleep?.components["previews"] == "flushed and detached")
+    #expect(sleep?.summary.hasPrefix("partial") == true)
+}
+
+private struct VanishingSyncer: VolumeSyncing {
+    let point: String
+    let vanish: @Sendable () -> Void
+    func sync(mountPoint: String) throws { if PathMatching.same(mountPoint, point) { vanish() } }
+}
+
 /// Only an unmount that worked, and then an eject that worked, is a clean close.
 @Test(arguments: ["closed", "gone by itself", "unmounted, then gone", "gone, and the rest was ejected"])
 func onlyACleanCloseTakesTheMarkAway(_ how: String) throws {

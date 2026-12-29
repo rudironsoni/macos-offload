@@ -459,10 +459,12 @@ private func stopCompact(_ world: ComponentWorld, small: Int64? = nil) throws ->
     let mount = Components.mounts(ids: ["archives"], config: world.config)[0]
     if command == "recover" { _ = try stopCompact(world) }
     place.update { $0 = mount.imagePath }
+    let before = world.runner.commands.count
     #expect(throws: CommandError.self) {
         _ = try command == "recover" ? world.actions.recover(config: world.config, dryRun: false) : world.compact(only: ["archives"])
     }
     #expect(!world.runner.commands.contains { $0.contains(" resize ") && $0.contains("\(ComponentWorld.capacity)") })
+    #expect(!world.runner.commands.dropFirst(before).contains { $0.contains(" compact ") })
 }
 
 /// Mounted before the journal says so, a later recover would find it in use and refuse it for ever.
