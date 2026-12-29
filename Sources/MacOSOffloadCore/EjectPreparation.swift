@@ -209,6 +209,8 @@ extension EjectPreparation {
 
     /// Nil when lsof gave no answer.
     func diskUse(on paths: [String]) -> DiskUse? {
+        // Without a path lsof lists every open file of the Mac.
+        guard !paths.isEmpty else { return (try? processes()).map { DiskUse(used: [:], running: $0) } }
         // lsof exits with 1 when one of the paths has no user, so its output is what counts.
         guard let result = try? runner.run("/usr/sbin/lsof", arguments: ["-w", "+fg", "-F", "pufGn"] + paths,
                                            environment: [:], timeoutSeconds: 10),

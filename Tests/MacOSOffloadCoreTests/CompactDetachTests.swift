@@ -82,6 +82,20 @@ private extension ComponentWorld {
     #expect(world.steps == before)
 }
 
+/// Without a path lsof lists every program of the Mac, and then all of them would be in the way.
+@Test func compactOfImagesThatAreNotMountedDisturbsNobody() throws {
+    let world = try compactWorld { exe, args in
+        guard exe == "/usr/sbin/lsof" else { return nil }
+        let isEverything = !args.contains { $0.hasPrefix("/") }
+        return ProcessResult(exitCode: 0, stdout: isEverything ? "p111\nu501\nfcwd\nn/" : "", stderr: "")
+    }
+    for mount in Components.mounts(ids: ["archives", "previews"], config: world.config) {
+        _ = try world.actions.unmount(managedMount: mount, dryRun: false)
+    }
+    #expect(world.attached.isEmpty)
+    #expect(try world.compact().filter { $0.hasPrefix("compacted ") }.count == 2)
+}
+
 @Test func compactRefusesWhileSimulatorsRun() throws {
     let world = try compactWorld(["devices"]) { exe, _ in
         exe == "/usr/bin/xcrun" ? ProcessResult(exitCode: 0, stdout: #"{"devices":{"ios":[{"udid":"A","state":"Booted"}]}}"#, stderr: "") : nil
