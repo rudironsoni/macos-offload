@@ -27,7 +27,7 @@
 - Release the folders of a pulled SSD also when another disk or a leftover folder is at its path.
 - Close images together before sleep, uninstall and compact, so that one busy image does not use up the time of the others.
 - Leave new images with rebuildable data out of Time Machine.
-- Download runtimes for iOS 18 and later with Apple's own command.
+- Download runtimes for iOS 18 and later with Apple's own command, by version or build number. Get the normal runtime also when an iPhone has one of its own with the same version.
 - Stop a restore that would leave files of optional tools on the SSD, unless you add `--leave-on-ssd`.
 - Print help for `--help` after any command and never run it.
 - Start `simctl` and builds at once while the agent writes to a slow or busy disk. They could be refused after a minute.

@@ -7,8 +7,14 @@ permissions:
   contents: read
 jobs:
   download:
-    runs-on: xcode-27
-    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: xcode-27, xcode: /Applications/Xcode_27.2.app, version: "27.2"}
+          - {os: macos-26, xcode: /Applications/Xcode_26.6.app, version: "26.5"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.0
-      - run: bash scripts/probe-download.sh
+      - run: bash scripts/probe-download.sh ${{ matrix.xcode }} ${{ matrix.version }}
