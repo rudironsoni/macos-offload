@@ -19,7 +19,11 @@
 - Respect the DerivedData folder of Xcode and your own `TMPDIR` in the wrappers.
 - Warn when the agent is turned off, old, blocked by privacy settings or not running, and after a macOS update.
 - Take over installs and agents from before the rename to `macos-offload`.
-- Add `mounts compact --detach`. Leave new images with rebuildable data out of Time Machine.
+- Add `mounts compact --detach`. Compact now makes an image small for a moment, which gives the space of deleted files back, and restores its size also after a crash.
+- Check an image with your own files once for damage after an unplug without eject. A damaged one stays locked and the others are mounted.
+- Stop and name the attached images when the saved list `mounts.json` is lost, instead of forgetting them.
+- Close images together before sleep, uninstall and compact, so that one busy image does not use up the time of the others.
+- Leave new images with rebuildable data out of Time Machine.
 - Download runtimes for iOS 18 and later with Apple's own command.
 - Stop a restore that would leave files of optional tools on the SSD, unless you add `--leave-on-ssd`.
 - Print help for `--help` after any command and never run it.

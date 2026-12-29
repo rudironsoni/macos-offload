@@ -272,6 +272,10 @@ The tool is built for a disk that can disappear at any time. The Mac, git, the s
 
 In simulated pulls of a disk image during writes, three busy folders lost the last 0.3 to 0.7 seconds, and up to 5.5 seconds while big files were written without a break. A file that was being created at that moment can come back empty. In 24 such pulls every image opened again without errors. A plain external APFS disk lost up to 13 seconds in the same test. A real cable was not tested. A program that overwrites part of a file and forces it to the disk is safer on a plain disk: an image can lose the last moment of that too. To try it with your own cable, `scripts/try-unplug.sh` in the source uses throwaway files. Use a spare disk, because a pull can damage what other programs write to that disk.
 
+After an unplug without eject, the agent checks an image that holds your own files, such as Archives, once with `fsck_apfs` before it mounts it again. Images with files that tools can make again are not checked. If macOS finds damage, that image stays locked and the agent tells you to run First Aid in Disk Utility. The other images are mounted as usual. Then run `macos-offload mounts repair`.
+
+If `mounts.json` is lost while images are still attached, commands stop, name those images and print the repair command. They forget nothing.
+
 Eject before disconnecting, with `macos-offload eject` or in Finder. An unplug without eject loses the last seconds of writes, and space freed inside an image shortly before the unplug may not return to the disk.
 
 ### Xcodes and Xcode applications
@@ -374,7 +378,9 @@ Files that you delete inside an image do not always free space on the SSD. Quit 
 macos-offload mounts compact --detach --only device-support --dry-run
 ```
 
-Omit `--dry-run` to detach the image, reclaim unused bands with `hdiutil compact` and mount it again. The command says how much was freed. Without `--only`, it takes every installed writable sparsebundle. Without `--detach`, it refuses to start if a selected image is attached. It never forces a detach, and it refuses a missing or linked image or one on a different volume. Compaction has no time limit, and a large image can take hours. Free space recovered varies, and a failure on a later image leaves earlier compactions in place.
+Omit `--dry-run` to run it. The command detaches the image, makes it as small as its files allow for a moment, compacts it, gives it its old size back and mounts it again. It says how much was freed. Without `--only`, it takes every installed writable image. Without `--detach`, it refuses to start if a selected image is attached. It never forces a detach, and it refuses a missing or linked image or one on a different volume.
+
+Compaction has no time limit, and a large image can take hours. The images that stay mounted are still saved every second. The old sizes are written to a journal first. After Ctrl-C the command puts the sizes back before it stops. After a crash or an unplug, connect the SSD and run `macos-offload mounts recover`, or `macos-offload mounts repair`.
 
 ### The agent, updates and privacy
 

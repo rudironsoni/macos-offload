@@ -76,6 +76,7 @@ macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope 
         <ul>
           <li>While no image is mounted, each empty managed folder is read-only. A build that runs without the disk fails with a permission error and writes nothing to the internal disk.</li>
           <li>The agent writes pending data in every mounted image to the disk every second. Writes from the last second or so before an unplug can be lost, and up to about 6 seconds while big files are written without a break.</li>
+          <li>After an unplug without eject, an image with your own files, such as Archives, is checked once before it is mounted again. If macOS finds damage, that image stays locked and a notification says what to do. The others are mounted.</li>
           <li>When the disk goes away, the agent releases the image attachments it left behind. It uses force only on a mount that is proven dead. When the disk returns, it mounts the images again.</li>
           <li>The disk is found by its volume UUID, so it may return under another name.</li>
         </ul>
@@ -101,7 +102,7 @@ macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore</code></pre>
 
         <h2>Maintain storage</h2>
         <p>Unlock an encrypted SSD in Finder or Disk Utility. The agent waits for the configured volume UUID and never needs your password.</p>
-        <p>Files that you delete inside an image do not always free space on the SSD. Preview compaction, then omit <code>--dry-run</code>. With <code>--detach</code> the command detaches an idle image, compacts it and mounts it again. It never detaches a busy image.</p>
+        <p>Files that you delete inside an image do not always free space on the SSD. Preview compaction, then omit <code>--dry-run</code>. With <code>--detach</code> the command detaches an idle image, makes it small for a moment, compacts it, gives it its old size back and mounts it again. It never detaches a busy image. If it was stopped halfway, connect the SSD and run <code>macos-offload mounts recover</code>.</p>
         <pre><code>macos-offload mounts compact --detach --only device-support --dry-run</code></pre>
         <p>New Homebrew, Go, pip, uv, SwiftPM and Bun caches request backup exclusion and use a <code>.noindex</code> suffix to discourage Spotlight indexing. Existing and adopted directories keep their settings. Check your backup plan for Archives, devices, models, VM disks and UserBackups. No volume-wide settings change.</p>
 

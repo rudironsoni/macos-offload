@@ -135,7 +135,7 @@ macos-offload components [--home PATH] [--json]</code></pre>
           Use <code>mounts uninstall --unload</code> to remove the whole user install and its saved list.
         </p>
         <p>
-          <code>mounts compact</code> reclaims space in writable sparsebundles. With <code>--detach</code> it detaches idle images without force and mounts them again afterwards. Use <code>--only</code> to select installed images and <code>--dry-run</code> to check them without making changes. Compaction has no time limit.
+          <code>mounts compact</code> reclaims space in writable sparsebundles. With <code>--detach</code> it detaches idle images without force and mounts them again afterwards. Use <code>--only</code> to select installed images and <code>--dry-run</code> to check them without making changes. Each image gets its old size back afterwards. Compaction has no time limit. After a crash, <code>mounts recover</code> puts the sizes back.
           <code>mounts flush</code> writes pending data in every mounted image to the external disk now. The agent does the same every second.
           <code>mounts reserve</code> shows the free space of the external disk. <code>--release</code> deletes the reserve file to get room back on a full disk, and <code>--restore</code> creates it again.
         </p>
