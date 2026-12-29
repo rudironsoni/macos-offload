@@ -182,7 +182,7 @@ If a first install fails, the tool detaches what it mounted and forgets the sele
 
 ### Tool storage
 
-The default tools keep their usual command names. The tool installs launchers in `~/.local/bin` for `brew`, `cargo`, `uv`, `uvx`, `go`, `pip`, `pip3`, `swift`, `bun`, `bunx` and `gradle`. Selecting `npm` adds `npm` and `npx`. A launcher finds the next program of that name on PATH, checks the SSD identity and starts the program with its storage on the SSD. It leaves the Homebrew prefix, settings files and shell startup files alone.
+The default tools keep their usual command names. The tool installs launchers in `~/.local/bin` for `brew`, `cargo`, `uv`, `uvx`, `go`, `pip`, `pip3`, `swift`, `bun`, `bunx` and `gradle`. Selecting `npm` adds `npm` and `npx`. A launcher finds the next program of that name on PATH, checks the SSD identity and starts the program with its storage on the SSD. It leaves the Homebrew prefix and shell startup files alone.
 
 Put `~/.local/bin` first on PATH. A launcher is only made for a program that is already installed. Run `mounts repair` after you install another one.
 
@@ -195,6 +195,7 @@ eval "$(macos-offload tools env)"
 It sets the storage of uv, Go, pip, Bun and Gradle for that shell. If the SSD is absent, it warns and sets nothing. With the line alone, run it again after you unplug or reconnect the SSD.
 
 - Your own setting wins if you already set a variable such as `GOCACHE`, `CARGO_HOME`, `HOMEBREW_CACHE` or `npm_config_cache`.
+- Homebrew also uses the SSD when a program starts it by its full path. For that the running agent keeps a marked `HOMEBREW_CACHE` line in `~/.homebrew/brew.env` while the SSD is ready. It takes the line away when the SSD goes and when the agent stops, so Homebrew always has a cache that works. It adds nothing if you set `HOMEBREW_CACHE` in your shell or in a Homebrew settings file, or if that file is a link.
 - `brew doctor` warns that another `brew` shadows Homebrew. That is the launcher, and it is harmless. Do not follow its advice about PATH. To avoid the warning, leave `homebrew` out with `--except homebrew`.
 - Cargo keeps sign-ins, `config.toml` and installed programs in `~/.cargo`. Gradle keeps `gradle.properties` and its init scripts in `~/.gradle`. The SSD holds links to them.
 - If `~/.cargo/config.toml` contains relative paths, Cargo uses `~/.cargo` for projects outside your home, so that the paths keep their meaning.
@@ -211,7 +212,7 @@ macos-offload tools clean
 
 It only deletes the usual cache folders in your home, and only for tools whose storage on the SSD is in use. It leaves folders behind links, on other volumes or in a place you chose yourself. It also keeps a cache that a running program or one of your own settings, such as `GOMODCACHE`, still uses, and says why.
 
-- Check `command -v brew`, `brew --cache` and `go env GOCACHE`. Absolute executable paths and applications with a separate PATH bypass the launchers. Homebrew settings files can override the cache location.
+- Check `command -v brew`, `brew --cache` and `go env GOCACHE`. Absolute executable paths and applications with a separate PATH bypass the launchers. Homebrew is the exception. Homebrew settings files can override the cache location.
 - When their storage is unavailable, the launchers of default tools warn and use the normal folders on the Mac. This covers an absent SSD, an unfinished operation and a damaged configuration. They say `SSD offline` when it is absent, or the real reason. The npm and npx launchers stop in all these cases, with exit code 69 when the SSD is absent. So do rustup, Cargo from rustup, Colima, and the pnpm commands that need the store. Set `MACOS_OFFLOAD_SHIM_BYPASS=1` to skip the check for one command. A running server started through npx may still need files in that cache. Stop it before ejecting.
 - Installation never overwrites an unrelated launcher. If `~/.local/bin` is a symlink or already holds your own program, the install warns, skips that launcher and sets up the rest. Setup does the same for the `xcrun`, `simctl` and `xcodebuild` wrappers. Naming `homebrew` with `--only`, or installing `npm`, reports an error instead. Uninstall removes only unchanged launchers. If the offload binary is missing, the launchers pass through to the underlying programs.
 
@@ -272,7 +273,7 @@ The tool is built for a disk that can disappear at any time. The Mac, git, the s
 
 In simulated pulls of a disk image during writes, three busy folders lost the last 0.3 to 0.7 seconds, and up to 5.5 seconds while big files were written without a break. A file that was being created at that moment can come back empty. In 24 such pulls every image opened again without errors. A plain external APFS disk lost up to 13 seconds in the same test. A real cable was not tested. A program that overwrites part of a file and forces it to the disk is safer on a plain disk: an image can lose the last moment of that too. To try it with your own cable, `scripts/try-unplug.sh` in the source uses throwaway files. Use a spare disk, because a pull can damage what other programs write to that disk.
 
-After an unplug without eject, the agent checks an image that holds your own files, such as Archives, once with `fsck_apfs` before it mounts it again. Images with files that tools can make again are not checked. If macOS finds damage, that image stays locked and the agent tells you to run First Aid in Disk Utility. The other images are mounted as usual. Then run `macos-offload mounts repair`.
+After an unplug without eject, a crash or a restart of the Mac, the agent checks an image that holds your own files, such as Archives, once with `fsck_apfs` before it mounts it again. That took about 0.6 seconds for 100,000 files. Images with files that tools can make again are not checked. If macOS finds damage, that image stays locked and the agent tells you to run First Aid in Disk Utility. The other images are mounted as usual. Then run `macos-offload mounts repair`.
 
 If `mounts.json` is lost while images are still attached, commands stop, name those images and print the repair command. They forget nothing.
 

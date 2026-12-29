@@ -61,9 +61,14 @@ jobs:
         timeout-minutes: 5
         run: bash scripts/verify-unplug.sh
 
+      - name: Upgrade from a running 0.3.3
+        timeout-minutes: 8
+        run: bash scripts/verify-upgrade.sh
+
       - name: Use real tools with, without and again with the disk
-        timeout-minutes: 10
+        timeout-minutes: 12
         env:
+          NEEDED: brew gradle
           # uv has no offline source for a Python.
           NETWORK: "1"
         run: bash scripts/verify-tools-offline.sh
@@ -100,6 +105,24 @@ jobs:
 
       - name: Move, use, unplug and restore real simulators
         run: bash scripts/verify-simulator.sh
+
+  xcode:
+    name: A real Xcode ${{ matrix.part }} on an external disk
+    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [app, runtime]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      - name: Build
+        run: swift build
+
+      - name: Copy, use, unplug and use again
+        run: bash scripts/verify-xcode.sh ${{ matrix.part }}
 
   release-rehearsal:
     name: Release and Homebrew rehearsal

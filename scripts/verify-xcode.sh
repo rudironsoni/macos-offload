@@ -1,0 +1,172 @@
+#!/bin/bash
+# Use a real Xcode (app) or a real Apple simulator runtime (runtime) from the external disk: copy it
+# there, build or start a simulator with it, pull the disk meanwhile, reconnect and use it again.
+#
+# It changes the home folder of the machine it runs on, so it only runs on GitHub's own machines.
+set -euo pipefail
+if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+  echo "This changes the real home folder and only runs on a GitHub-hosted runner" >&2
+  exit 64
+fi
+part=${1:-}
+case "$part" in app|runtime) ;; *) echo "usage: verify-xcode.sh app|runtime" >&2; exit 64 ;; esac
+bin="$PWD/.build/debug/macos-offload"
+work=$(cd "$(mktemp -d "$RUNNER_TEMP/offload-xcode.XXXXXXXX")" && pwd -P)
+disk="$work/disk.sparseimage" ssd="$work/SSD" root="$work/SSD/offload"
+mkdir -p "$ssd"
+step() { echo "==> $* (${SECONDS}s)"; }
+fail() { echo "FAILED: $*" >&2; exit 1; }
+wait_for() { # seconds, description, command
+  local start=$SECONDS end=$((SECONDS + $1)) what=$2; shift 2
+  until "$@"; do [ $SECONDS -lt $end ] || fail "$what"; sleep 1; done
+  echo "    waited $((SECONDS - start)) s, or else: $what"
+}
+# Ends a command that hangs, and says so with 142.
+limited() { perl -e 'alarm shift; exec @ARGV or die' "$@"; }
+connect() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$ssd" "$disk"; }
+connected() { mount | grep -Fq " on $ssd ("; }
+unplugged() { ! connected; }
+pull() {
+  # macOS can answer "busy" although the disk is gone. What counts is that it is gone.
+  hdiutil detach -quiet -force "$ssd" || echo "    hdiutil answered $?"
+  wait_for 30 "the disk is still there after the unplug" unplugged
+}
+report() {
+  result=$?
+  trap - EXIT
+  if [ $result != 0 ]; then
+    { df -h / || true; "$bin" mounts status --verbose || true; mount; limited 60 xcrun simctl list runtimes || true
+      log show --last 10m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | cut -c1-300 | tail -n 60 || true
+      tail -n 25 "$HOME/Library/Logs/CoreSimulator/CoreSimulator.log" 2>/dev/null | cut -c1-300 || true; } >&2 2>&1
+  fi
+  exit $result
+}
+trap report EXIT
+
+step "the machine"
+sw_vers -productVersion
+df -h / | tail -1
+hdiutil create -quiet -size 200g -type SPARSE -fs APFS -volname OffloadXcode "$disk"
+connect
+mkdir "$root"
+
+if [ "$part" = app ]; then
+  mounts="$HOME/Library/Developer/Offload/Xcodes"
+  mounted() { mount | grep -Fq " on $mounts ("; }
+  # The selected one stays for everything else, as the Command Line Tools do on a real Mac.
+  selected=$(cd "$(xcode-select -p)/../.." && pwd -P)
+  original=
+  for app in /Applications/Xcode*.app; do
+    [ ! -L "$app" ] && [ "$(cd "$app" && pwd -P)" != "$selected" ] && original="$app"
+  done
+  [ -n "$original" ] || original="$selected"
+  name=$(basename "$original")
+  step "copy $original to the disk ($(du -sh "$original" | cut -f1))"
+  "$bin" mounts install --profile yolo --only xcode-apps --load --root "$root"
+  mounted || fail "the Xcode folder is not on the disk"
+  "$bin" xcodes adopt "$original" --root "$root" </dev/null
+  df -h / | tail -1
+
+  step "build with the Xcode on the disk"
+  use() { "$bin" xcodes run "$name" --root "$root" -- "$@"; }
+  use xcodebuild -version
+  use xcrun --find swiftc | grep -F "$mounts/$name/" || fail "swiftc does not come from the disk"
+  mkdir -p "$work/Package/Sources/lab"
+  printf '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "lab", targets: [.executableTarget(name: "lab")])\n' >"$work/Package/Package.swift"
+  echo 'import Foundation; print("lab", Date().timeIntervalSince1970 > 0)' >"$work/Package/Sources/lab/main.swift"
+  (cd "$work/Package" && use xcrun swift run) | grep -F "lab true" || fail "the program does not run"
+
+  step "pull the disk during builds"
+  (cd "$work/Package"; n=0
+    while n=$((n + 1)); [ $n -lt 100 ]; do
+      rm -rf .build; echo "build $n"
+      DEVELOPER_DIR="$mounts/$name/Contents/Developer" xcrun swift build || exit 1
+    done) >"$work/builds" 2>&1 </dev/null &
+  builds=$!
+  second() { grep -q "build 2" "$work/builds"; }
+  wait_for 180 "the builds do not run" second
+  sleep 2
+  pull
+  ended() { ! kill -0 "$builds" 2>/dev/null; }
+  wait_for 120 "a build hangs after the unplug" ended
+  code=0; wait "$builds" || code=$?
+  [ $code != 0 ] || fail "the builds went on without the disk"
+  echo "    the build ended with $code: $(tail -1 "$work/builds" | cut -c1-200)"
+  released() { ! mounted; }
+  wait_for 120 "the dead Xcode folder was not released" released
+  if (echo stray >"$mounts/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
+
+  step "without the disk"
+  limited 60 xcrun swift --version | head -1 || fail "the internal tools do not work"
+  code=0; limited 60 "$bin" xcodes run "$name" --root "$root" -- xcodebuild -version >"$work/out" 2>&1 || code=$?
+  [ $code != 0 ] && [ $code != 142 ] || fail "xcodes run ended with $code"
+  sed 's/^/    /' "$work/out"
+
+  step "reconnect"
+  connect
+  wait_for 120 "the Xcode folder did not come back" mounted
+  wait_for 60 "status is not ready" "$bin" mounts status
+  codesign --verify --strict "$mounts/$name" || fail "the Xcode is damaged"
+  rm -rf "$work/Package/.build"
+  (cd "$work/Package" && use xcrun swift run) | grep -F "lab true" || fail "the program does not build again"
+else
+  mounts="$HOME/Library/Developer/CoreSimulator/Profiles/Runtimes"
+  mounted() { mount | grep -Fq " on $mounts ("; }
+  step "find Apple's runtime"
+  xcrun simctl runtime list
+  source=$(find /Library/Developer/CoreSimulator/Volumes -maxdepth 8 -name 'iOS*.simruntime' -type d -prune 2>/dev/null | sort | tail -1)
+  [ -n "$source" ] || fail "no iOS runtime on this machine"
+  identifier=$(plutil -extract CFBundleIdentifier raw "$source/Contents/Info.plist")
+  step "copy $source to the disk ($(du -sh "$source" 2>/dev/null | cut -f1))"
+  "$bin" mounts install --profile yolo --only runtimes --load --root "$root"
+  mounted || fail "the runtime folder is not on the disk"
+  "$bin" xcodes runtime-import "$source" --root "$root"
+  df -h / | tail -1
+
+  step "delete the runtime on the internal disk, so that only the copy is left"
+  xcrun simctl runtime list -j >"$work/runtimes.json"
+  for id in $(python3 - "$work/runtimes.json" "$identifier" <<'PY'
+import json, sys
+print(*[k for k, r in json.load(open(sys.argv[1])).items() if r.get("runtimeIdentifier") == sys.argv[2]])
+PY
+  ); do xcrun simctl runtime delete "$id"; done
+  internal_gone() { ! xcrun simctl runtime list -j | grep -Fq "\"$identifier\""; }
+  wait_for 180 "the internal runtime is still there" internal_gone
+  runtime() { limited 60 xcrun simctl list runtimes -j | python3 -c '
+import json, sys
+found = [r for r in json.load(sys.stdin)["runtimes"] if r["identifier"] == sys.argv[1] and r["isAvailable"] and "/Library/Developer/CoreSimulator/Profiles/Runtimes/" in r["bundlePath"]]
+if not found: sys.exit(1)
+print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][-1]["identifier"])' "$identifier"; }
+  available() { runtime >/dev/null 2>&1; }
+  wait_for 120 "macOS does not offer the runtime on the disk" available
+  runtime
+
+  step "start a simulator with the runtime on the disk"
+  udid=$(xcrun simctl create "On the disk" "$(runtime | awk '{ print $NF }')" "$identifier")
+  limited 900 xcrun simctl bootstatus "$udid" -b
+  xcrun simctl io "$udid" screenshot "$work/screen.png"
+  [ -s "$work/screen.png" ] || fail "no screenshot"
+
+  step "pull the disk while it runs"
+  pull
+  released() { ! mounted; }
+  wait_for 180 "the dead runtime folder was not released" released
+  if (echo stray >"$mounts/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
+  limited 60 xcrun simctl list devices >/dev/null || fail "simctl hangs without the disk"
+  # What macOS says about it does not matter here. It must end.
+  code=0; limited 120 xcrun simctl shutdown "$udid" >"$work/out" 2>&1 || code=$?
+  [ $code != 142 ] || fail "simctl shutdown hangs"
+
+  step "reconnect"
+  connect
+  wait_for 180 "the runtime folder did not come back" mounted
+  wait_for 120 "macOS does not offer the runtime again" available
+  limited 120 xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
+  limited 900 xcrun simctl bootstatus "$udid" -b
+  xcrun simctl shutdown "$udid"
+fi
+
+step "eject"
+"$bin" eject
+unplugged || fail "the disk is still there after eject"
+step "$part verification passed"

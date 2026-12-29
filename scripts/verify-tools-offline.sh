@@ -308,8 +308,14 @@ wait_for 60 "the tool folders did not come back" all_mounted
 online again
 
 if has brew; then
-  step "Homebrew works without the agent"
   settings="$home/.homebrew/brew.env"
+  step "a cache that the user chose wins"
+  try 0 "brew with an own cache" env HOMEBREW_CACHE="$work/mine" brew --cache; says "$work/mine" brew
+  [ ! -e "$settings" ] || fail "the file still wins over the shell"
+  # From a shell without that choice.
+  "$bin" mounts repair --root "$root" --home "$home" >"$work/out" 2>"$work/err" || fail repair
+  wait_for 45 "Homebrew does not know the disk again" test -e "$settings"
+  step "Homebrew works without the agent"
   kill "$agent"; wait "$agent" 2>/dev/null || true
   [ ! -e "$settings" ] || fail "the agent left $settings"
   # Killed, it cannot clean up. launchd starts it again, and the disk can be gone by then.
