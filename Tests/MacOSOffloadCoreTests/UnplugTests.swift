@@ -40,7 +40,7 @@ func aDiskPulledWhileInUseComesBackAtAnotherMountPoint() throws {
     let flushed = try MountFlusher().flush(config: config)
     try #require(flushed.map(\.path) == [config.mountArchivesMount, config.root] && flushed.allSatisfy { $0.error == nil }, "\(flushed)")
 
-    try hdiutil("detach", "-force", first)
+    try detachImage(first, force: true)
     // macOS can answer for the image a little longer, and a mount that answers is never forced
     // out. Try again, as the agent does.
     let end = Date().addingTimeInterval(30)
@@ -155,7 +155,7 @@ struct ReusedDiskNumberTests {
         let returned = LockedBox<DiskImageAttachment?>(nil)
         let late = LateState {
             let before = try state.attachments()
-            try hdiutil("detach", "-force", folder)
+            try detachImage(folder, force: true)
             let new = try attach(ssd, at: "/ssd")
             returned.update { $0 = new }
             return before

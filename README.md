@@ -304,21 +304,23 @@ You can run `xcodes adopt` again to finish an adoption. It checks the copy that 
 
 These modes are experimental and not tested with a real Apple runtime. Apple's system runtimes and `/Library/Developer/CoreSimulator` stay internal. Use `macos-offload xcodes runtime-download "iOS 26.2"` to download an installer to the SSD. For iOS and tvOS 18, watchOS 11, visionOS 2 and later it uses Apple's own `xcodebuild -downloadPlatform`. Older versions need the Xcodes CLI. This alone does not install a runtime. The command prints the line that installs it on the internal disk. Use trusted Apple files. Choose one of these two modes.
 
-**Writable runtimes** use an APFS sparsebundle. Existing user runtime folders require an explicit migration choice. To import an additional unpacked bundle, point to the actual `.simruntime` folder, for example on a mounted installer.
+**Writable runtimes** use an APFS sparsebundle in the folder where macOS itself looks for runtimes, so Xcode, `xcodebuild` and `simctl` can all find them. Point the import to Apple's installer. It opens the installer read-only, copies and compares the runtimes in it, and closes it again. It needs no administrator password. You can stop it with Ctrl-C and run it again.
 
 ```sh
 macos-offload mounts install --profile yolo --only runtimes --dry-run
-macos-offload xcodes runtime-import "/path/to/iOS.simruntime" --dry-run
+macos-offload xcodes runtime-import "/path/to/Runtime.dmg" --dry-run
 ```
 
-**Read-only runtime** uses one Apple DMG containing `Library/Developer/CoreSimulator/Profiles/Runtimes`. Import it first, then attach it. The import copies the file to `Xcode/RuntimeInstallers/Runtime.dmg` and verifies the copy. Existing files are never replaced.
+A runtime needs more space unpacked than its installer: iOS 26.5 needs about 22 GB. When the runtime works, you can delete the installer. If the same runtime is also installed on the internal disk, delete that one: the import prints the commands. An unpacked `.simruntime` folder works too, if you can read all of it. The folders that macOS shows for its own runtimes have protected parts, so use the installer for those. Existing user runtime folders require an explicit migration choice.
+
+**Read-only runtime** uses one Apple DMG containing `Library/Developer/CoreSimulator/Profiles/Runtimes`. It needs less space, but Xcode and `xcodebuild` do not see it. Without the writable runtimes, the import keeps the DMG as it is. Import it first, then attach it. The import copies the file to `Xcode/RuntimeInstallers/Runtime.dmg` and verifies the copy. Existing files are never replaced.
 
 ```sh
 macos-offload xcodes runtime-import "/path/to/Runtime.dmg" --dry-run
 macos-offload mounts install --profile yolo --only runtime-image --dry-run
 ```
 
-Apply each step before previewing the next. The simulator commands and managed simctl shims supply the image's `--profiles` path. Explicit profiles take precedence. Other applications, including Xcode's GUI, may not see this custom profile. To change variants, shut down simulators and uninstall the current runtime component first. The images and downloads stay on the SSD. Restore detaches a read-only image and leaves the installer on the SSD.
+Apply each step before previewing the next. The simulator commands and managed simctl shims supply the image's `--profiles` path. Explicit profiles take precedence. Other applications, including Xcode and its command line tools, do not get this path. To change variants, shut down simulators and uninstall the current runtime component first. The images and downloads stay on the SSD. Restore detaches a read-only image and leaves the installer on the SSD.
 
 ### Sleep, wake and recovery notifications
 

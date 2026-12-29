@@ -100,18 +100,21 @@ public struct DiskImageTool: Sendable {
 
     // MARK: attach / eject
 
-    public func attachCommand(imagePath: String, mountPoint: String, readOnly: Bool = false) -> [String] {
+    /// Without `owners` every file belongs to the user who looks at it, also one that only root can read.
+    public func attachCommand(imagePath: String, mountPoint: String, readOnly: Bool = false, owners: Bool = true) -> [String] {
         switch backend {
         case .diskutil:
-            ["/usr/sbin/diskutil", "image", "attach", "--mountPoint", mountPoint, "--nobrowse", "--mountOptions", "owners"] + (readOnly ? ["--readOnly"] : []) + [imagePath]
+            ["/usr/sbin/diskutil", "image", "attach", "--mountPoint", mountPoint, "--nobrowse", "--mountOptions", owners ? "owners" : "noowners"]
+                + (readOnly ? ["--readOnly"] : []) + [imagePath]
         case .hdiutil:
-            ["/usr/bin/hdiutil", "attach", imagePath, "-mountpoint", mountPoint, "-nobrowse", "-owners", "on"] + (readOnly ? ["-readonly"] : [])
+            ["/usr/bin/hdiutil", "attach", imagePath, "-mountpoint", mountPoint, "-nobrowse", "-owners", owners ? "on" : "off"]
+                + (readOnly ? ["-readonly"] : [])
         }
     }
 
     /// `isAttached` tells whether the image is there after all.
-    func attach(imagePath: String, mountPoint: String, readOnly: Bool = false, isAttached: () throws -> Bool) throws {
-        let command = attachCommand(imagePath: imagePath, mountPoint: mountPoint, readOnly: readOnly)
+    func attach(imagePath: String, mountPoint: String, readOnly: Bool = false, owners: Bool = true, isAttached: () throws -> Bool) throws {
+        let command = attachCommand(imagePath: imagePath, mountPoint: mountPoint, readOnly: readOnly, owners: owners)
         let mayHang = command[0] == "/usr/sbin/diskutil"
         if mayHang { try Self.requireOwnMountPoint(mountPoint) }
         try PowerWindow.check()
@@ -122,7 +125,7 @@ public struct DiskImageTool: Sendable {
         try PowerWindow.check()
         cache.set(.hdiutil, until: now() + Self.retryAfter)
         guard try !isAttached() else { return }
-        try attach(imagePath: imagePath, mountPoint: mountPoint, readOnly: readOnly, isAttached: isAttached)
+        try attach(imagePath: imagePath, mountPoint: mountPoint, readOnly: readOnly, owners: owners, isAttached: isAttached)
     }
 
     /// macOS lets only the owner of a folder mount there. For anybody else diskutil opens a window

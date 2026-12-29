@@ -233,6 +233,24 @@ func engineFixture() throws -> (StorageConfig, String) {
     return (config, home)
 }
 
+/// Detaches a real image, by its folder or device. macOS itself can keep one busy for a moment, for
+/// example to index it, and can report "busy" for one that is gone.
+func detachImage(_ target: String, force: Bool = false) throws {
+    let state = SystemMountState()
+    func attached() throws -> DiskImageAttachment? {
+        try state.attachments().first { $0.devices.contains(target) || $0.mountPoints.contains { PathMatching.same($0, target) } }
+    }
+    guard let image = try attached(), let device = image.wholeDisk else { throw CommandError("no image at \(target)") }
+    let deadline = Date().addingTimeInterval(20)
+    while true {
+        let result = try SystemCommandRunner().run("/usr/bin/hdiutil", arguments: ["detach"] + (force ? ["-force"] : []) + [device])
+        // The number can belong to another image by now.
+        if try result.succeeded || !state.attachments().contains(where: { $0.imagePath == image.imagePath && $0.devices.contains(device) }) { return }
+        guard Date() < deadline else { throw CommandError("hdiutil detach \(target): \(result.stderr)") }
+        usleep(200_000)
+    }
+}
+
 func engineTemporaryDirectory() throws -> String {
     let path = "\(testFolder)macos-offload-engine-\(UUID().uuidString)"
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)

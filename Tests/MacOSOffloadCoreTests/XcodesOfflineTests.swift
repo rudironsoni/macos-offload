@@ -334,7 +334,7 @@ private func steps(_ message: String?) -> [String] {
     (message ?? "").split(separator: "\n").filter { $0.hasPrefix("  ") }.map { String($0.dropFirst(2)) }
 }
 
-@Test(arguments: [["runtime-image"], ["archives", "runtime-image"], ["runtimes"], ["archives", "runtimes"]], [true, false])
+@Test(arguments: [["runtime-image"], ["archives", "runtime-image"]], [true, false])
 func theStepsForAnotherRuntimeImageWorkInOrder(_ ids: [String], _ load: Bool) throws {
     let (loaded, login) = (LockedBox(load), LockedBox(""))
     let world = try ComponentWorld { exe, args in exe == "/bin/launchctl" ? fakeLaunchd(loaded, args, login: login) : nil }
@@ -425,26 +425,66 @@ func aRealRuntimeImageIsReplacedWithThePrintedSteps() throws {
     _ = try actions.uninstall(config: c, scope: .user, unload: true, dryRun: false)
 }
 
-/// `runtimes` and `runtime-image` exclude each other.
-@Test(arguments: [["archives", "runtimes"], ["runtimes"]], [true, false])
-func theStepsAfterAnImportWorkNextToAnotherSourceOfRuntimes(_ ids: [String], _ inPlace: Bool) throws {
+/// `runtimes` and `runtime-image` exclude each other, so the way to a runtime that Xcode sees
+/// takes the image out first. The import itself runs with a real image in PhaseSevenTests.
+@Test(arguments: [["archives", "runtime-image"], ["runtime-image"]])
+func theStepsToARuntimeForXcodeWorkNextToTheImage(_ ids: [String]) throws {
     let loaded = LockedBox(true)
     let world = try ComponentWorld { exe, args in exe == "/bin/launchctl" ? fakeLaunchd(loaded, args) : nil }
     let c = world.config
-    _ = try world.install(ComponentRequest(profile: .yolo, only: ids))
     try FileManager.default.removeItem(atPath: c.runtimeInstallers + "/Runtime.dmg")
-    let source = (inPlace ? c.runtimeInstallers + "/Runtime.dmg" : c.home + "/New.dmg")
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: c.root, volumeUUID: "local:" + c.root, components: ids), config: c, fileManager: .default)
+    Components.mounts(ids: ids, config: c).forEach(world.state.attach)
+    let source = c.home + "/New.dmg"
     try "new".write(toFile: source, atomically: true, encoding: .utf8)
     let tool = XcodesCompatibilityActions(runner: world.runner)
-    let text = inPlace ? #expect(throws: CommandError.self) { try tool.importRuntime(source, config: c, dryRun: false) }?.message ?? ""
-        : try tool.importRuntime(source, config: c, dryRun: false).joined(separator: "\n")
-    let use = try #require(text.split(separator: "\n").first { $0.hasPrefix("To use it: ") }?.dropFirst(11))
-    let list = String(use).components(separatedBy: ", then ")
-    try #require(list.count == (ids.count == 1 ? 3 : 2), "\(text)")
+    let text = try tool.importRuntime(source, config: c, dryRun: false).joined(separator: "\n")
+    let way = try #require(text.components(separatedBy: "For Xcode and xcodebuild too: ").last?.split(separator: "\n").first)
+    var list = String(way).components(separatedBy: ", then ")
+    try #require(list.count == (ids.count == 1 ? 4 : 3), "\(text)")
+    if ids.count == 1 {
+        // The mount in memory is not read-only, so the record stands in for the first install.
+        #expect(list.removeFirst().hasPrefix("macos-offload mounts install --only runtime-installers "))
+        let saved = try #require(world.saved())
+        try MountLifecycleFiles.write(configuration: saved.with(components: ids + ["runtime-installers"], profile: nil), config: c, fileManager: .default)
+    }
     for step in list.dropLast() { try follow(step, c, world.actions, tool) }
-    // Only the made-up mount, which is not read-only, stops the last step.
-    let stop = #expect(throws: CommandError.self) { try follow(list[list.count - 1], c, world.actions, tool) }
-    #expect(stop?.message.contains("expected a read-only runtime mount") == true, "\(stop?.message ?? "")")
+    let installed = try Components.installedIDs(saved: world.saved())
+    #expect(installed.contains("runtimes") && !installed.contains("runtime-image"), "\(installed)")
+    #expect(list.last?.hasPrefix("macos-offload xcodes runtime-import ") == true)
+}
+
+/// Makes every copy wait until something else was saved.
+private final class WaitingFiles: FileManager, @unchecked Sendable {
+    let isSaved: @Sendable () -> Bool
+    init(_ isSaved: @escaping @Sendable () -> Bool) { self.isSaved = isSaved; super.init() }
+    override func copyItem(atPath source: String, toPath target: String) throws {
+        let end = ContinuousClock.now + .seconds(5)
+        while !isSaved(), .now < end { usleep(5_000) }
+        try super.copyItem(atPath: source, toPath: target)
+    }
+}
+
+/// A runtime has more than ten gigabytes, and the agent cannot save without the lock.
+@Test func imagesThatStayMountedAreSavedWhileARuntimeIsCopied() throws {
+    let world = try ComponentWorld()
+    let c = world.config
+    _ = try world.install(ComponentRequest(profile: .yolo, only: ["archives"]))
+    try FileManager.default.removeItem(atPath: c.runtimeInstallers + "/Runtime.dmg")
+    let source = c.home + "/New.dmg"
+    try "new".write(toFile: source, atomically: true, encoding: .utf8)
+    let syncer = RecordingSyncer()
+    let archives = c.mountArchivesMount
+    var tool = XcodesCompatibilityActions(runner: world.runner, fileManager: WaitingFiles { syncer.synced.contains(archives) })
+    var saver = world.actions
+    saver.syncer = syncer
+    saver.saveInterval = 0.01
+    tool.saver = saver
+    _ = try tool.importRuntime(source, config: c, dryRun: false)
+    #expect(syncer.synced.contains(archives))
+    let count = syncer.synced.count
+    usleep(50_000)
+    #expect(syncer.synced.count == count)
 }
 
 @Test func theStoredRuntimeImageIsNotImportedOverItself() throws {

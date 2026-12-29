@@ -236,6 +236,102 @@ func phaseSevenRealImageWritableRuntimeAndXcodeStorage() throws {
     _ = try actions.uninstall(config: c, scope: .user, unload: false, dryRun: false)
 }
 
+/// An image like Apple's: a normal user cannot read a part of it while macOS shows its real owner.
+private func protectedRuntimeImage(in folder: String, megabytes: Int = 0) throws -> String {
+    let runner = SystemCommandRunner()
+    @discardableResult func run(_ tool: String, _ arguments: String...) throws -> String {
+        let result = try runner.run(tool, arguments: arguments)
+        try #require(result.succeeded, "\(arguments): \(result.stderr)")
+        return result.stdout
+    }
+    let raw = folder + "/raw.dmg", mount = folder + "/mount"
+    try FileManager.default.createDirectory(atPath: mount, withIntermediateDirectories: true)
+    try run("/usr/bin/hdiutil", "create", "-size", "\(60 + 3 * megabytes)m", "-type", "UDIF", "-layout", "NONE", raw)
+    let device = try #require(try run("/usr/bin/hdiutil", "attach", "-nomount", raw).split { $0.isWhitespace }.first.map(String.init))
+    try run("/sbin/newfs_apfs", "-U", "0", "-G", "0", "-v", "Apple", device)
+    try detachImage(device)
+    try run("/usr/bin/hdiutil", "attach", raw, "-owners", "off", "-nobrowse", "-mountpoint", mount)
+    for name in ["iOS 26.5", "iOS 18.6"] {
+        let bundle = mount + "/Library/Developer/CoreSimulator/Profiles/Runtimes/\(name).simruntime"
+        try FileManager.default.createDirectory(atPath: bundle, withIntermediateDirectories: true)
+        try name.write(toFile: bundle + "/marker", atomically: true, encoding: .utf8)
+        for number in 0..<megabytes {
+            var part = Data(count: 1 << 20)
+            part.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
+            try part.write(to: URL(fileURLWithPath: bundle + "/part\(number)"))
+        }
+    }
+    try #require(chmod(mount, 0o700) == 0)
+    try detachImage(mount)
+    let image = folder + "/Apple.dmg"
+    try run("/usr/bin/hdiutil", "convert", raw, "-format", "UDZO", "-o", image)
+    // Otherwise this test would show nothing.
+    try run("/usr/bin/hdiutil", "attach", image, "-owners", "on", "-readonly", "-nobrowse", "-mountpoint", mount)
+    let isProtected = access(mount, R_OK) != 0
+    try detachImage(mount)
+    try #require(isProtected)
+    return image
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func applesImageIsUnpackedIntoTheRuntimesSparsebundle() throws {
+    let c = try sevenConfig()
+    let fm = FileManager.default
+    let image = try protectedRuntimeImage(in: try engineTemporaryDirectory())
+    let actions = MountActions(reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    let mount = try #require(Components.mounts(ids: ["runtimes"], config: c).first)
+    defer {
+        if (try? actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint)) == true {
+            _ = try? actions.unmount(managedMount: mount, dryRun: false)
+        }
+    }
+    _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false,
+        dryRun: false, components: ComponentRequest(profile: .yolo, only: ["runtimes"]))
+    let tool = XcodesCompatibilityActions()
+    _ = try tool.importRuntime(image, config: c, dryRun: true)
+    #expect(try StorageTransfer.entries(mount.mountPoint, image: true).isEmpty)
+    _ = try tool.importRuntime(image, config: c, dryRun: false)
+    for name in ["iOS 26.5", "iOS 18.6"] {
+        #expect(try String(contentsOfFile: mount.mountPoint + "/\(name).simruntime/marker", encoding: .utf8) == name)
+    }
+    #expect(try actions.state.attachments().attachments(of: image).isEmpty)
+    let again = #expect(throws: CommandError.self) { try tool.importRuntime(image, config: c, dryRun: false) }
+    #expect(again?.message.contains("already") == true, "\(again?.message ?? "")")
+    #expect(try actions.state.attachments().attachments(of: image).isEmpty)
+    #expect(!fm.fileExists(atPath: c.runtimeInstallers + "/Runtime.dmg"))
+}
+
+/// Otherwise the image would stay open and keep the disk from being ejected.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"), arguments: [SIGINT, SIGTERM])
+func anImportThatIsStoppedLeavesNothingOpenAndCanStartAgain(_ signal: Int32) throws {
+    let c = try sevenConfig()
+    let image = try protectedRuntimeImage(in: try engineTemporaryDirectory(), megabytes: 250)
+    let actions = MountActions(reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    let mount = try #require(Components.mounts(ids: ["runtimes"], config: c).first)
+    defer { _ = try? actions.unmount(managedMount: mount, dryRun: false) }
+    _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false,
+        dryRun: false, components: ComponentRequest(profile: .yolo, only: ["runtimes"]))
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: try #require(builtTool()))
+    process.arguments = ["xcodes", "runtime-import", image, "--root", c.root, "--home", c.home]
+    let errors = Pipe()
+    process.standardError = errors
+    try process.run()
+    func names() throws -> Set<String> { try StorageTransfer.entries(mount.mountPoint, image: true) }
+    let deadline = Date().addingTimeInterval(60)
+    while process.isRunning, Date() < deadline, try names().isEmpty { usleep(5000) }
+    try #require(process.isRunning, "the copy ended before the signal")
+    kill(process.processIdentifier, signal)
+    process.waitUntilExit()
+    let text = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    #expect(process.terminationReason == .exit && process.terminationStatus == 128 + signal, "\(text)")
+    #expect(text.contains("stopped"), "\(text)")
+    #expect(try actions.state.attachments().attachments(of: image).isEmpty)
+    #expect(try names().filter { $0.hasPrefix(".runtime-") }.isEmpty)
+    _ = try XcodesCompatibilityActions().importRuntime(image, config: c, dryRun: false)
+    #expect(try names().filter { $0.hasSuffix(".simruntime") }.count == 2)
+}
+
 @Test func phaseSevenReadOnlyInstallerImportRetainsOriginalAndRefusesLinks() throws {
     let c = try sevenConfig()
     let source = c.home + "/fixture.dmg"

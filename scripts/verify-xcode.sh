@@ -118,55 +118,107 @@ else
   source=$(find /Library/Developer/CoreSimulator/Volumes -maxdepth 8 -name 'iOS*.simruntime' -type d -prune 2>/dev/null | sort | tail -1)
   [ -n "$source" ] || fail "no iOS runtime on this machine"
   identifier=$(plutil -extract CFBundleIdentifier raw "$source/Contents/Info.plist")
+  # Before the import, so that the copy can never be in this list.
   ids() { python3 -c '
 import json, sys
 print(*[k for k, r in json.load(open(sys.argv[1])).items() if r.get("runtimeIdentifier") == sys.argv[2]])' "$work/runtimes.json" "$identifier"; }
   xcrun simctl runtime list -j >"$work/runtimes.json"
   internal=$(ids)
   [ -n "$internal" ] || fail "simctl does not list $identifier"
-  # MEASUREMENT, no check yet: which way of attaching Apple's image does macOS accept, without sudo?
+  version=$(xcrun simctl list runtimes -j | python3 -c '
+import json, sys
+print([r["version"] for r in json.load(sys.stdin)["runtimes"] if r["identifier"] == sys.argv[1]][0])' "$identifier")
   image=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["path"])' "$work/runtimes.json" "${internal%% *}")
-  ls -ln "$image"; hdiutil imageinfo "$image" 2>&1 | grep -E "Format:|Encrypted|Partition Scheme|Total Bytes" || true
-  (cd "$source" && find . ! -user root 2>/dev/null | head -5; find . 2>&1 >/dev/null | head -5) || true
-  step "copy the image to the disk"
-  cp "$image" "$ssd/runtime.dmg"
-  step "make a sparsebundle of it"
-  hdiutil convert "$ssd/runtime.dmg" -format UDSB -o "$ssd/runtime" || echo "    convert ended with $?"
-  du -sh "$ssd/runtime.dmg" "$ssd/runtime.sparsebundle" || true
-  step "delete the internal runtime"
+  echo "    version $version, CoreSimulator $(defaults read /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Info CFBundleVersion)"
+  mount | grep CoreSimulator || true
+
+  step "install the runtime folder on the disk"
+  "$bin" mounts install --profile yolo --only runtimes --load --root "$root"
+  mounted || fail "the runtime folder is not on the disk"
+  if "$bin" xcodes runtime-import "$source" --root "$root" >"$work/out" 2>&1; then fail "a folder with protected parts was copied"; fi
+  grep "cannot be copied completely" "$work/out" || fail "the refusal says something else: $(cat "$work/out")"
+
+  step "download Apple's installer for iOS $version to the disk"
+  download_failed=
+  "$bin" xcodes runtime-download "iOS $version" --root "$root" || download_failed="the download ended with $?"
+  find "$root/Xcode/RuntimeInstallers" -maxdepth 4 -exec ls -ld {} + | cut -c1-250
+  installer=$(find "$root/Xcode/RuntimeInstallers" -name '*.dmg' -type f | head -1)
+  if [ -z "$installer" ]; then
+    # Go on with the image that macOS installed, to see the rest too. The job fails at the end.
+    [ -n "$download_failed" ] || download_failed="the download has no .dmg"
+    echo "    $download_failed"
+    installer="$root/Apple.dmg"
+    cp "$image" "$installer"
+  fi
+  hdiutil imageinfo "$installer" | grep -E "Format:|Total Bytes" || true
+  df -h / | tail -1
+
+  step "delete the runtime on the internal disk, so that only the copy is left"
+  limited 60 xcrun simctl runtime list -j >"$work/runtimes.json"
+  internal=$(ids)
   for id in $internal; do xcrun simctl runtime delete "$id"; done
-  sleep 20
-  offered() { limited 60 xcrun simctl list runtimes -j | python3 -c '
-import json, sys
-for r in json.load(sys.stdin)["runtimes"]:
-    if r["identifier"] == sys.argv[1]: print("    offered:", r["isAvailable"], r.get("availabilityError"), r["bundlePath"])' "$identifier"; }
-  echo "    now:"; offered
-  mkdir -p "$HOME/Library/Developer/Offload/RuntimeImage"
-  try() { # name, image, options
-    local name=$1 file=$2 device; shift 2
-    step "$name"
-    hdiutil attach "$file" -nobrowse -owners on "$@" >"$work/attach" 2>&1 || { cat "$work/attach"; return 0; }
-    cat "$work/attach"; sleep 10; offered
-    device=$(awk '/^.dev/ { print $1; exit }' "$work/attach")
-    if [ -n "$(offered)" ]; then
-      type=$(limited 60 xcrun simctl list runtimes -j | python3 -c '
-import json, sys
-r = [r for r in json.load(sys.stdin)["runtimes"] if r["identifier"] == sys.argv[1]][0]
-print([d for d in r["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][-1]["identifier"])' "$identifier")
-      if udid=$(xcrun simctl create "Probe" "$type" "$identifier"); then
-        limited 600 xcrun simctl bootstatus "$udid" -b | tail -3 || echo "    no boot: $?"
-        xcrun simctl list devices | grep "$udid" || true
-        xcrun simctl shutdown "$udid" || true; xcrun simctl delete "$udid" || true
-      fi
-    fi
-    hdiutil detach "$device" || hdiutil detach -force "$device" || true
-    sleep 5; echo "    after the detach:"; offered
+  internal_gone() {
+    local left id
+    limited 60 xcrun simctl runtime list -j >"$work/runtimes.json" && left=$(ids) || return 1
+    for id in $internal; do case " $left " in *" $id "*) return 1 ;; esac; done
   }
-  try "the DMG in a folder of the home" "$ssd/runtime.dmg" -readonly -mountpoint "$HOME/Library/Developer/Offload/RuntimeImage"
-  try "the DMG in /Volumes" "$ssd/runtime.dmg" -readonly
-  try "the sparsebundle in a folder of the home" "$ssd/runtime.sparsebundle" -mountpoint "$HOME/Library/Developer/Offload/RuntimeImage"
-  try "the sparsebundle in /Volumes" "$ssd/runtime.sparsebundle"
-  fail "this was only a measurement"
+  wait_for 180 "the internal runtime is still there" internal_gone
+  df -h / | tail -1
+
+  step "import the runtime from the installer"
+  "$bin" xcodes runtime-import "$installer" --root "$root"
+  if hdiutil info | grep -F "$installer"; then fail "the installer is still open"; fi
+  rm "$installer"
+  du -sh "$root/Xcode/CoreSimulator/Runtimes.sparsebundle"
+  df -h / | tail -1
+  runtime() { limited 60 xcrun simctl list runtimes -j | python3 -c '
+import json, sys
+found = [r for r in json.load(sys.stdin)["runtimes"] if r["identifier"] == sys.argv[1] and r["isAvailable"] and r["bundlePath"].startswith(sys.argv[2] + "/")]
+if not found: sys.exit(1)
+print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][-1]["identifier"])' "$identifier" "$mounts"; }
+  available() { runtime >/dev/null 2>&1; }
+  wait_for 120 "macOS does not offer the runtime on the disk" available
+  runtime
+
+  step "build with Xcode for a simulator with the runtime on the disk"
+  udid=$(xcrun simctl create "On the disk" "$(runtime | awk '{ print $NF }')" "$identifier")
+  mkdir -p "$work/Package/Sources/Lab"
+  printf '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "Lab", platforms: [.iOS(.v15)], products: [.library(name: "Lab", targets: ["Lab"])], targets: [.target(name: "Lab")])\n' >"$work/Package/Package.swift"
+  echo 'import UIKit; public let lab = UIDevice.current.name' >"$work/Package/Sources/Lab/Lab.swift"
+  build() { (cd "$work/Package" && limited 600 xcodebuild -quiet -scheme Lab -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$work/DerivedData" clean build); }
+  build || fail "Xcode does not build for the runtime on the disk"
+
+  step "start a simulator with the runtime on the disk"
+  limited 900 xcrun simctl bootstatus "$udid" -b
+  xcrun simctl io "$udid" screenshot "$work/screen.png"
+  [ -s "$work/screen.png" ] || fail "no screenshot"
+
+  step "pull the disk while it runs"
+  pull
+  released() { ! mounted; }
+  wait_for 180 "the dead runtime folder was not released" released
+  if (echo stray >"$mounts/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
+  limited 60 xcrun simctl list devices >/dev/null || fail "simctl hangs without the disk"
+  # What macOS says about it does not matter here. It must end.
+  code=0; limited 120 xcrun simctl shutdown "$udid" >"$work/out" 2>&1 || code=$?
+  [ $code != 142 ] || fail "simctl shutdown hangs"
+
+  step "reconnect"
+  connect
+  wait_for 180 "the runtime folder did not come back" mounted
+  wait_for 120 "macOS does not offer the runtime again" available
+  # Only a simulator that is off can prove that a start works.
+  is_off() {
+    limited 60 xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
+    limited 60 xcrun simctl list devices -j | python3 -c '
+import json, sys
+sys.exit([d["state"] for all in json.load(sys.stdin)["devices"].values() for d in all if d["udid"] == sys.argv[1]] != ["Shutdown"])' "$udid"
+  }
+  wait_for 120 "the simulator from before the unplug does not stop" is_off
+  limited 900 xcrun simctl bootstatus "$udid" -b
+  xcrun simctl shutdown "$udid"
+  build || fail "Xcode does not build again"
+  [ -z "$download_failed" ] || fail "$download_failed"
 fi
 
 step "eject"

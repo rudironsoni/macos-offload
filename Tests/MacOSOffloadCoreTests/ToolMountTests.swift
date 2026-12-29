@@ -59,7 +59,7 @@ private final class DisposableDisk {
     }
 
     func connect() throws { try hdiutil("attach", "-quiet", "-nobrowse", "-owners", "on", "-mountpoint", folder, disk) }
-    func pull() throws { try hdiutil("detach", "-force", folder) }
+    func pull() throws { try detachImage(folder, force: true) }
 
     func install(_ ids: [String], _ data: LocalDataPolicy = .migrate) throws -> [String] {
         try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false,

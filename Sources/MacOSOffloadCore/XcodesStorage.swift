@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 extension XcodesCompatibilityActions {
     private func storage(_ given: StorageConfig, apps: Bool) throws -> StorageConfig {
@@ -27,12 +28,14 @@ extension XcodesCompatibilityActions {
 
     /// Copy to a hidden name, check the copy, then publish it. A failed copy can hold many
     /// gigabytes, so remove it, or say where it is when the disk no longer lets us.
-    private func publishCopy(of source: String, to dest: String, as stage: String, verify: () throws -> Void) throws {
+    private func publishCopy(of source: String, to dest: String, as stage: String, config: StorageConfig, verify: () throws -> Void) throws {
         let folder = (stage as NSString).deletingLastPathComponent
         let device = try StorageTransfer.info(folder)?.st_dev
         do {
-            try fileManager.copyItem(atPath: source, toPath: stage)
-            try verify()
+            try (saver ?? MountActions(runner: runner)).savingOthers(config) {
+                try fileManager.copyItem(atPath: source, toPath: stage)
+                try verify()
+            }
             try StorageTransfer.renameExclusive(stage, dest)
         } catch {
             // After the disk went away the same path can be an empty folder on this Mac.
@@ -183,6 +186,7 @@ extension XcodesCompatibilityActions {
         var lines: [String] = ["Runtime installer downloaded to \(target)"]
         for name in images {
             let path = (target + "/" + name).shellQuoted
+            lines.append("To use it from the SSD: " + (try visibleSteps(target + "/" + name, config)))
             lines.append("To install it on the internal disk: \(prefix)xcodebuild -importPlatform \(path)")
         }
         if !others.isEmpty { lines.append("Also written there, and not an installer that this tool can import: " + others.joined(separator: ", ")) }
@@ -253,7 +257,7 @@ extension XcodesCompatibilityActions {
             }
         } else {
             let stage = directory + "/.offload-" + UUID().uuidString + ".app"
-            try publishCopy(of: path, to: dest, as: stage) {
+            try publishCopy(of: path, to: dest, as: stage, config: config) {
                 guard try verifyXcode(stage) == version, try storage(given, apps: true) == config else {
                     throw CommandError("copy verification failed, original retained at \(path)")
                 }
@@ -295,11 +299,14 @@ extension XcodesCompatibilityActions {
         }
         if !image, let part = try StorageTransfer.unreadable(path) {
             throw CommandError("macOS does not let you read \(part), so this folder cannot be copied completely. "
-                + "Use the whole installer, which needs no copy of single files: macos-offload xcodes runtime-import /path/to/Runtime.dmg", exitCode: 78)
+                + "Use Apple's installer instead, where every part can be read: macos-offload xcodes runtime-import /path/to/Runtime.dmg", exitCode: 78)
         }
         func work() throws -> [String] {
             let config = try storage(given, apps: false)
             let actions = MountActions(runner: runner)
+            if image, let mount = try ManagedMounts.installed(config: config).first(where: { $0.id == "runtimes" }) {
+                return try unpackRuntimes(from: path, into: mount, given: given, config: config, dryRun: dryRun)
+            }
             let folder: String
             if image {
                 try StorageTransfer.checkPath(config.runtimeInstallers, below: config.root)
@@ -316,13 +323,12 @@ extension XcodesCompatibilityActions {
             let dest = folder + "/" + (image ? "Runtime.dmg" : (path as NSString).lastPathComponent)
             let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
             let isInstalled = try saved.map { try Components.installedIDs(saved: $0).contains("runtime-image") } ?? false
-            let swap = try isInstalled ? MountActions.RuntimeSwap() : actions.runtimeSwap(config)
-            let install = "macos-offload mounts install --profile yolo --only runtime-image" + swap.options + (saved == nil ? " --load" : "")
-            let use = (swap.first + [install] + swap.last).joined(separator: ", then ")
+            let options = try isInstalled ? "" : actions.runtimeSwap(config).options
+            let install = "macos-offload mounts install --profile yolo --only runtime-image" + options + (saved == nil ? " --load" : "")
             if image, let stored = try StorageTransfer.info(dest) {
                 guard stored.st_dev != node.st_dev || stored.st_ino != node.st_ino else {
                     throw CommandError("this runtime image is already in place at \(dest). There is nothing to import."
-                        + (isInstalled ? "" : "\nTo use it: " + use), exitCode: 78)
+                        + (isInstalled ? "" : "\nTo use it: " + install), exitCode: 78)
                 }
                 throw CommandError(try replaceSteps(dest, source: path, config: config), exitCode: 78)
             }
@@ -335,12 +341,12 @@ extension XcodesCompatibilityActions {
             let clone = try image && StorageTransfer.info(config.root)?.st_dev == node.st_dev
             if !clone { try requireSpace(bytes, on: config, unfinished: unfinished) }
             let plan = ["\(clone ? "Clone" : "Copy") and verify \(path) at \(dest)", "Keep the original runtime"] + unfinished
-                + (image ? ["To use it: " + use] : [])
+                + (image ? ["To use it: " + install, "Only simctl sees it there. For Xcode and xcodebuild too: " + (try visibleSteps(path, config))] : [])
                 + ["Experimental: not tested with a real Apple runtime"]
             if dryRun { return plan }
             if image { try fileManager.createDirectory(atPath: folder, withIntermediateDirectories: true) }
             let stage = folder + "/.runtime-" + UUID().uuidString
-            try publishCopy(of: path, to: dest, as: stage) {
+            try publishCopy(of: path, to: dest, as: stage, config: config) {
                 if image {
                     guard fileManager.contentsEqual(atPath: path, andPath: stage) else { throw CommandError("runtime DMG copy differs") }
                 } else {
@@ -352,6 +358,124 @@ extension XcodesCompatibilityActions {
         }
         if dryRun { return try work() }
         return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
+    }
+
+    /// The way to a runtime on the SSD that Xcode sees too.
+    private func visibleSteps(_ image: String, _ config: StorageConfig) throws -> String {
+        let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
+        let ids = try saved.map { try Components.installedIDs(saved: $0) } ?? []
+        let swap = try MountActions(runner: runner).runtimeSwap(config)
+        let place = swap.options.replacingOccurrences(of: " --load", with: "")
+        let install = "macos-offload mounts install --profile yolo --only runtimes" + swap.options + (saved == nil ? " --load" : "")
+        return ((ids.contains("runtimes") ? [] : swap.first + [install])
+            + ["macos-offload xcodes runtime-import \(image.shellQuoted)\(place)"]
+            + (ids.contains("runtimes") ? [] : swap.last)).joined(separator: ", then ")
+    }
+
+    /// Copies the runtimes out of Apple's image into the sparsebundle in the folder where macOS
+    /// itself looks for them, so Xcode finds them too.
+    private func unpackRuntimes(from image: String, into mount: ManagedMount, given: StorageConfig, config: StorageConfig, dryRun: Bool) throws -> [String] {
+        let folder = mount.mountPoint
+        let actions = MountActions(runner: runner)
+        func requireReady() throws {
+            try StorageTransfer.checkPath(folder, below: config.home)
+            _ = try actions.verifiedMountedIDs(mounts: [mount])
+        }
+        try requireReady()
+        try actions.runOrThrow(DiskImageTool(runner: runner).infoCommand(imagePath: image))
+        let unfinished = unfinishedCopies(in: folder, prefix: ".runtime-")
+        let plan = ["Copy and verify the runtimes in \(image) at \(folder)", "Keep \(image). When the runtime works, you can delete it to free its space on the disk."] + unfinished
+            + ["Experimental: not tested with a real Apple runtime"]
+        if dryRun { return plan }
+        let copied = try withOpenImage(image) { opened -> [String] in
+            let source = opened + "/Library/Developer/CoreSimulator/Profiles/Runtimes"
+            try StorageTransfer.checkPath(source, below: opened)
+            let names = try StorageTransfer.info(source) == nil ? [] : StorageTransfer.entries(source).filter { $0.hasSuffix(".simruntime") }.sorted()
+            guard !names.isEmpty else { throw CommandError("there is no simulator runtime in \(image)", exitCode: 78) }
+            let missing = try names.filter { try StorageTransfer.info(folder + "/" + $0) == nil }
+            guard !missing.isEmpty else {
+                throw CommandError("already at \(folder): \(names.joined(separator: ", ")). There is nothing to import.", exitCode: 78)
+            }
+            let bytes = try missing.reduce(Int64(0)) { try $0 + StorageTransfer.bytes(source + "/" + $1) }
+            try requireSpace(bytes, on: config, unfinished: unfinished)
+            for name in missing {
+                let stage = folder + "/.runtime-" + UUID().uuidString
+                try publishCopy(of: source + "/" + name, to: folder + "/" + name, as: stage, config: config) {
+                    try StorageTransfer.verify(source + "/" + name, stage)
+                    guard try storage(given, apps: false) == config else { throw CommandError("storage changed during import") }
+                    try requireReady()
+                }
+            }
+            return missing
+        }
+        return plan + copied.map { "Copied \($0)" } + internalRuntimes(config)
+    }
+
+    /// Shows Apple's image in a private folder, read-only and with every file readable, only while
+    /// `work` runs. A runtime has folders that belong to macOS and that nobody else can read.
+    private func withOpenImage<T>(_ image: String, _ work: (String) throws -> T) throws -> T {
+        let images = DiskImageTool(runner: runner)
+        let state = MountStateFactory.matching(runner)
+        let release = ImageReleaseFactory.matching(runner, state: state, images: images)
+        let ours = "macos-offload-runtime-"
+        @Sendable func close(_ attachment: DiskImageAttachment, force: Bool) throws {
+            guard let device = attachment.wholeDisk else { throw CommandError("cannot find the device of \(image)", exitCode: 70) }
+            try release.release(attachment, device: device, force: force)
+            attachment.mountPoints.forEach { rmdir($0) }
+        }
+        for open in try state.attachments().attachments(of: image) {
+            // Only an import that was stopped leaves one of these, and no other import runs now.
+            guard !open.mountPoints.isEmpty, open.mountPoints.allSatisfy({ ($0 as NSString).lastPathComponent.hasPrefix(ours) }) else {
+                throw CommandError("\(image) is already open. Eject it in Finder or with: diskutil eject \(open.wholeDisk ?? "DISK")", exitCode: 75)
+            }
+            try close(open, force: false)
+        }
+        let folder = fileManager.temporaryDirectory.path + "/" + ours + UUID().uuidString
+        try fileManager.createDirectory(atPath: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { rmdir(folder) }
+        @Sendable func shut(force: Bool) {
+            do {
+                for open in try state.attachments().attachments(of: image) {
+                    // Nothing can be lost in a read-only image, and after an unplug only force works.
+                    do { try close(open, force: force) } catch where !force { try close(open, force: true) }
+                }
+            } catch {
+                FileHandle.standardError.write(Data("Warning: \(image) is still open. Eject it before you disconnect the disk.\n".utf8))
+            }
+        }
+        defer { shut(force: false) }
+        // Closing the image ends the copy with an error, and that error path removes what is unfinished.
+        let stop = OSAllocatedUnfairLock<Int32?>(initialState: nil)
+        let signals = [SIGINT, SIGTERM, SIGHUP].compactMap { number -> DispatchSourceSignal? in
+            // A caller such as nohup may have ignored it on purpose.
+            if unsafeBitCast(signal(number, SIG_IGN), to: Int.self) == unsafeBitCast(SIG_IGN, to: Int.self) { return nil }
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .global(qos: .userInitiated))
+            source.setEventHandler {
+                stop.withLock { $0 = number }
+                shut(force: true)
+            }
+            source.resume()
+            return source
+        }
+        defer {
+            for source in signals {
+                source.cancel()
+                signal(Int32(source.handle), SIG_DFL)
+            }
+        }
+        func requireRunning() throws {
+            if let number = stop.withLock({ $0 }) { throw CommandError("stopped, the import is not complete. Run it again to go on.", exitCode: 128 + number) }
+        }
+        do {
+            try images.attach(imagePath: image, mountPoint: folder, readOnly: true, owners: false) {
+                try state.attachments().contains(imagePath: image, mountedAt: folder)
+            }
+            try requireRunning()
+            return try work(folder)
+        } catch {
+            try requireRunning()
+            throw error
+        }
     }
 
     /// One read-only image can be in use. Its replacement is never automatic.

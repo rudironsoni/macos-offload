@@ -1240,8 +1240,9 @@ struct CLI {
             The profile refreshes XCODES_DIRECTORY at login. --shell manages a .zshrc block.
             --app sets installPath and localPath while Xcodes.app is closed. uninstall-profile
             restores previous settings. Use run to set DEVELOPER_DIR for just one command.
-            runtime-import accepts a .simruntime for the writable runtimes mount or a DMG
-            for the explicit runtime-image mount. Install aria2 so that downloads go
+            runtime-import copies the runtimes in Apple's DMG, or a .simruntime, to the
+            writable runtimes mount. Without that mount it keeps the DMG for the explicit
+            runtime-image mount, which only simctl sees. Install aria2 so that downloads go
             straight to the SSD, not through the internal disk. Save work before disconnecting the SSD.
             It does not install xcrun, simctl, or xcodebuild shims.
             """

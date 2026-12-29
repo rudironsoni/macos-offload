@@ -14,9 +14,10 @@ private func assertions() -> [String] {
 
 @Test func theMacStaysAwakeOnlyWhileACommandMovesOrDetaches() throws {
     let long = [["mounts", "install"], ["mounts", "restore", "--only", "archives"], ["mounts", "recover"], ["mounts", "compact"],
-                ["eject"], ["mounts", "eject"], ["setup"], ["mounts", "repair", "--load"], ["mounts", "uninstall"], ["repair"]]
+                ["eject"], ["mounts", "eject"], ["setup"], ["mounts", "repair", "--load"], ["mounts", "uninstall"], ["repair"],
+                ["xcodes", "runtime-import", "/Runtime.dmg"], ["xcodes", "adopt", "/Applications/Xcode.app"]]
     for command in long {
-        let name = "macos-offload " + command.prefix(command[0] == "mounts" ? 2 : 1).joined(separator: " ")
+        let name = "macos-offload " + command.prefix(["mounts", "xcodes"].contains(command[0]) ? 2 : 1).joined(separator: " ")
         KeepAwake.during(command) { #expect(assertions().contains(name), "\(command)") }
         #expect(!assertions().contains(name))
         #expect(throws: CommandError.self) { try KeepAwake.during(command) { throw CommandError("no") } }
