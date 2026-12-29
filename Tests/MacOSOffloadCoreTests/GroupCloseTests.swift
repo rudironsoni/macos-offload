@@ -47,6 +47,29 @@ private func linkedWorld() throws -> ComponentWorld {
     #expect(world.snapshot()?.lastSleep?.components["previews"] == "flushed and detached")
 }
 
+/// The simulator folder is refused before the engine sees it. Its runtimes and Xcode stay too.
+@Test(arguments: ["everything", "some"], [false, true]) func aRefusedSimulatorFolderKeepsWhatItNeeds(_ what: String, dryRun: Bool) throws {
+    let world = try ComponentWorld()
+    let ids = ["xcode-apps", "runtimes", "devices", "archives"]
+    _ = try world.install(ComponentRequest(profile: .yolo, only: ids))
+    // The user opened the image of the simulators somewhere else.
+    let devices = Components.mounts(ids: ["devices"], config: world.config)[0]
+    world.state.detach(devices)
+    world.state.attachOther(devices.imagePath, at: "/Volumes/Devices")
+    let result = world.actions.unmount(Components.mounts(ids: ids, config: world.config), dryRun: dryRun)
+    #expect(result.failures.keys.sorted() == ["devices", "runtimes", "xcode-apps"])
+    #expect((result.failures["runtimes"] as? CommandError)?.message == "a simulator folder that needs runtimes is still mounted")
+    #expect((result.first as? CommandError)?.message.contains("/Volumes/Devices") == true)
+
+    let error = #expect(throws: CommandError.self) {
+        _ = try what == "some"
+            ? world.actions.uninstall(components: ComponentRequest(only: ids.filter { $0 != "archives" }), config: world.config, dryRun: dryRun)
+            : world.actions.uninstall(config: world.config, scope: .user, unload: false, dryRun: dryRun)
+    }
+    #expect(error?.message.contains("/Volumes/Devices") == true)
+    #expect(world.attached == ["xcode-apps", "runtimes"] + (dryRun ? ["archives"] : []))
+}
+
 /// The journal knows each image as soon as it is closed, and nothing that is still there.
 @Test func theJournalOfAnUninstallNamesOnlyWhatWasClosed() throws {
     let world = try linkedWorld()

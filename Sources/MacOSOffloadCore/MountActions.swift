@@ -1734,6 +1734,12 @@ public struct MountActions {
         for mount in mounts {
             group.run(mount.id) { try unmount(managedMount: mount, dryRun: true, unlock: false) }
         }
+        // The engine does not see a refused folder, so its rule about what simulators use is kept here too.
+        if mounts.contains(where: { $0.isDeviceSet && group.failures[$0.id] != nil }) {
+            for mount in mounts where mount.isUsedBySimulators && group.failures[mount.id] == nil {
+                group.run(mount.id) { throw ManagedRelease.isNeeded(mount) }
+            }
+        }
         let ready = mounts.filter { group.failures[$0.id] == nil }
         if dryRun {
             for mount in ready where unlock { group.run(mount.id) { try unlockMountpoint(mount, dryRun: true) } }
