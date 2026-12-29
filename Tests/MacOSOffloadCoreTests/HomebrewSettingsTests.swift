@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import MacOSOffloadCore
@@ -126,5 +127,67 @@ private struct Brew {
     let plan = brew.world.actions.removeCommands(["homebrew"], whole: false, config: brew.config, dryRun: true).lines
     #expect(plan.contains { $0.contains("HOMEBREW_CACHE") } && brew.cache == brew.store)
     _ = try brew.world.actions.uninstall(config: brew.config, scope: .user, unload: false, dryRun: false)
+    #expect(brew.cache == nil)
+}
+
+/// Only what we wrote goes. An editor can also save the file without its last line break.
+@Test func whatTheUserWroteNextToOurLineStays() throws {
+    let brew = try Brew()
+    func text() -> String? { try? String(contentsOfFile: brew.settings.file, encoding: .utf8) }
+    func edit(_ change: (String) -> String) throws {
+        try? fm.removeItem(atPath: brew.settings.file)
+        try brew.write("HOMEBREW_NO_ANALYTICS=1\n")
+        try brew.settings.set("/x")
+        try brew.write(change(try #require(text())))
+        try brew.settings.set(nil)
+    }
+    try edit { $0.replacingOccurrences(of: "HOMEBREW_CACHE=/x", with: "HOMEBREW_CACHE=/mine") }
+    #expect(brew.cache == "/mine")
+    try brew.settings.set("/y")
+    #expect(brew.cache == "/mine", "a changed line is a choice")
+
+    try edit { $0.replacingOccurrences(of: "HOMEBREW_CACHE=/x", with: "HOMEBREW_NO_EMOJI=1\nHOMEBREW_CACHE=/x") }
+    #expect(text() == "HOMEBREW_NO_ANALYTICS=1\nHOMEBREW_NO_EMOJI=1\n")
+    try edit { String($0.dropLast()) }
+    #expect(brew.cache == nil && text()?.hasPrefix("HOMEBREW_NO_ANALYTICS=1") == true)
+    try edit { $0.replacingOccurrences(of: "\n", with: "\r\n") }
+    #expect(text() == "HOMEBREW_NO_ANALYTICS=1\r\n")
+    // Half of ours is missing, and then comes another setting.
+    try edit { $0 + "HOMEBREW_NO_EMOJI=1\n" + $0 }
+    #expect(text() == "HOMEBREW_NO_ANALYTICS=1\nHOMEBREW_NO_EMOJI=1\nHOMEBREW_NO_ANALYTICS=1\n")
+}
+
+/// The agent and a launcher are two programs. Without a lock the agent puts back what the launcher took away.
+@Test func theAgentCannotOverwriteAChoiceThatComesInBetween() throws {
+    let brew = try Brew()
+    let folder = open(brew.config.applicationSupportDirectory, O_RDONLY)
+    try #require(folder >= 0 && flock(folder, LOCK_EX) == 0)
+    let isDone = LockedBox(false)
+    let settings = brew.settings
+    Thread.detachNewThread {
+        try? settings.set("/x")
+        isDone.update { $0 = true }
+    }
+    usleep(300_000)
+    #expect(!isDone.value && brew.cache == nil)
+    try Data().write(to: URL(fileURLWithPath: brew.config.applicationSupportDirectory + "/homebrew-cache-is-set"))
+    flock(folder, LOCK_UN)
+    close(folder)
+    waitFor("the agent") { isDone.value }
+    #expect(brew.cache == nil)
+}
+
+/// A long copy has the lock, and the agent waits for it. The disk can go away meanwhile.
+@Test func theLineGoesAlsoWhileTheAgentWaitsForTheLock() throws {
+    let brew = try Brew()
+    let context = MountAgentContext(actions: brew.world.actions, config: brew.config, effectiveRoot: EffectiveRootCache(), flusher: MountFlusher())
+    let lock = LifecycleLock(config: brew.config)
+    try lock.acquire()
+    defer { lock.release() }
+    context.trigger()
+    waitFor("the line") { brew.cache == brew.store }
+    try fm.moveItem(atPath: brew.config.root, toPath: brew.config.root + ".away")
+    context.send(.pathLost(device: "disk9"))
+    waitFor("the end of the line") { brew.cache == nil }
     #expect(brew.cache == nil)
 }

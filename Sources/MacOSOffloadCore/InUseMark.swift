@@ -13,6 +13,9 @@ enum InUseMark {
         getxattr(image, name, nil, 0, 0, XATTR_NOFOLLOW) >= 0 || (errno != ENOATTR && errno != ENOENT)
     }
 
+    /// Only when it is really there. Without an answer the caller has to mark the image again.
+    static func isSet(on image: String) -> Bool { getxattr(image, name, nil, 0, 0, XATTR_NOFOLLOW) >= 0 }
+
     /// On the drive before this returns. The disk can go away right after the mount.
     static func set(on image: String) throws {
         let folder = open(image, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)

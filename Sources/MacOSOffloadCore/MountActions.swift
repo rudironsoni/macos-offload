@@ -1521,7 +1521,8 @@ public struct MountActions {
         snapshot.unchecked = previous?.unchecked
         // The next connection of the disk asks again.
         snapshot.damaged = snapshot.state == .waitingForVolume ? nil : previous?.damaged
-        if let previous, previous.damaged == snapshot.damaged, previous.lastSleep == snapshot.lastSleep,
+        snapshot.unanswered = snapshot.state == .waitingForVolume ? nil : previous?.unanswered
+        if let previous, previous.damaged == snapshot.damaged, previous.unanswered == snapshot.unanswered, previous.lastSleep == snapshot.lastSleep,
            previous.verifiedEjectionAt == snapshot.verifiedEjectionAt, previous.failures == snapshot.failures,
            previous.state == snapshot.state,
            previous.rootPath == snapshot.rootPath,
@@ -1675,6 +1676,7 @@ public struct MountActions {
                     throw error
                 }
             }
+            forgetUnanswered(managedMount, config: config)
             onAttach(managedMount.id)
         }
         return actions

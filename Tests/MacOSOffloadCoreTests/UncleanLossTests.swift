@@ -220,11 +220,36 @@ func theAgentRemembersWhatWasMounted(_ how: String) throws {
     chmod(archives.imagePath, 0o500)
     defer { chmod(archives.imagePath, 0o700) }
     isFailing.update { $0 = true }
-    for _ in 1...2 {
-        #expect(throws: CommandError.self) { try world.actions.reconcile(config: world.config, dryRun: false) }
-        #expect(world.snapshot()?.unchecked == (isOwed ? ["archives"] : nil))
+    let agent = AgentLifecycle(config: world.config, actions: world.actions, flusher: MountFlusher(state: world.state, syncer: RecordingSyncer()), grace: 0)
+    func tryTwice() {
+        for _ in 1...2 {
+            #expect(throws: CommandError.self) { try agent.reconcile() }
+            #expect(world.snapshot()?.unchecked == (isOwed ? ["archives"] : nil))
+        }
     }
+    // Each check attaches and ejects the image, which wakes the agent. A second one would go on for ever.
+    tryTwice()
+    #expect(checks.value == (isOwed ? 1 : 0))
+    // The next connection asks again, and so does the user.
+    try world.actions.writeLifecycleSnapshot(
+        snapshot: MountLifecycleSnapshot(state: .waitingForVolume, rootPath: world.config.root, volumeUUID: nil, mountedIDs: []), config: world.config)
+    tryTwice()
     #expect(checks.value == (isOwed ? 2 : 0))
+    #expect(throws: CommandError.self) { try world.actions.reconcile(config: world.config, dryRun: false) }
+    tryTwice()
+    #expect(checks.value == (isOwed ? 3 : 0))
+}
+
+/// No answer about the mark is a reason to check, and no reason to believe that it is there.
+@Test func anImageWhoseMarkCannotBeReadIsRememberedInTheHomeFolder() throws {
+    let loss = try LossWorld()
+    let archives = Components.mounts(ids: ["archives"], config: loss.config)[0]
+    _ = try loss.world.actions.unmount(managedMount: archives, dryRun: false)
+    chmod(archives.imagePath, 0o300)
+    defer { chmod(archives.imagePath, 0o700) }
+    try #require(InUseMark.isLeft(on: archives.imagePath))
+    loss.world.actions.markInUse(archives, config: loss.config)
+    #expect(loss.world.snapshot()?.unchecked == ["archives"])
 }
 
 /// The list in the home folder can be missing at the moment when it is the only place left.

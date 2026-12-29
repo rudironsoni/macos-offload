@@ -234,6 +234,7 @@ final class MountAgentContext: @unchecked Sendable {
     let lifecycle: AgentLifecycle
     private let diskIsPresent: () -> Bool
     let queue = DispatchQueue(label: "io.github.rudironsoni.macos-offload.mount-agent")
+    private let homebrewQueue = DispatchQueue(label: "io.github.rudironsoni.macos-offload.homebrew")
     let logger = Logger(
         subsystem: "io.github.rudironsoni.macos-offload",
         category: "mount-agent"
@@ -302,6 +303,8 @@ final class MountAgentContext: @unchecked Sendable {
     }
 
     func mountSoon() {
+        // The queue can wait for minutes for the lock of a copy, and the disk can be gone by then.
+        if awakeWindow() != nil { homebrewQueue.async { [self] in lifecycle.refreshHomebrew() } }
         guard let window = awakeWindow(), eventLock.withLock({
             if eventQueued { return false }
             eventQueued = true

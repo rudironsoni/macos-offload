@@ -68,8 +68,9 @@ final class AgentLifecycle {
         }
     }
 
-    private func refreshHomebrew() {
-        do { try homebrew.set(actions.homebrewStore(config)) }
+    /// From any thread. It changes no mounts and needs no lock of them.
+    func refreshHomebrew() {
+        do { try homebrew.refresh { actions.homebrewStore(config) } }
         catch { logger.error("Homebrew settings were not changed: \(self.actions.describe(error), privacy: .public)") }
     }
 

@@ -131,7 +131,8 @@ cat >"$projects/gradle/build.gradle" <<'GRADLE'
 plugins { id 'java' }
 tasks.register('slow') {
     def flag = file('running')
-    doLast { flag.text = 'x'; for (int i = 0; i < 100; i++) Thread.sleep(100) }
+    def isGone = file('gone')
+    doLast { flag.text = 'x'; for (int i = 0; i < 1200 && !isGone.exists(); i++) Thread.sleep(100) }
 }
 tasks.register('late', JavaCompile) {
     dependsOn 'slow'
@@ -241,6 +242,10 @@ step "unplug by force"
 hdiutil detach -quiet -force "$ssd" || echo "    hdiutil answered $?"
 unplugged() { ! mount | grep -Fq " on $ssd ("; }
 wait_for 30 "the disk is still there after the unplug" unplugged
+if has gradle; then
+  kill -0 "$building" 2>/dev/null || fail "the Gradle build ended before the unplug: $(cat "$work/gradle")"
+  : >"$projects/gradle/gone"
+fi
 wait_for 60 "dead mounts were not released" none_mounted
 
 if has gradle; then
@@ -271,8 +276,9 @@ if has pip3; then cd "$projects/pip-first"; try 0 pip3 pip3 install --upgrade --
 if has bun; then cd "$projects/bun-first"; try 0 bun bun install --force --registry "$registry"; fallback bun; fi
 if has brew; then
   cd "$projects"
-  try 0 brew brew --cache; fallback brew; says "$home/Library/Caches/Homebrew" brew
+  # Before the launcher runs, because that one also takes the setting away.
   wait_for 30 "Homebrew still looks for the disk" brew_uses "$home/Library/Caches/Homebrew"
+  try 0 brew brew --cache; fallback brew; says "$home/Library/Caches/Homebrew" brew
   [ "$network" = 0 ] || try 0 "brew fetch without the disk" "$real/brew" fetch --force hello
 fi
 if has gradle; then cd "$projects/gradle"; try 0 gradle gradle --offline --console=plain clean build; fallback gradle; fi

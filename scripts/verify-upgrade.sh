@@ -92,6 +92,11 @@ for way in "repair at once" "log in again"; do
   # A program that writes during the whole upgrade. It ends at the first write that fails.
   (exec 3>"$archives/log"; n=0; while n=$((n + 1)); echo $n >&3; do sleep 0.05; done) 2>/dev/null &
   writer=$!
+  # A program that hangs is still there, so its writes count.
+  written() { wc -l <"$archives/log" | tr -d ' '; }
+  more() { [ "$(written)" -gt "$count" ]; }
+  still_writes() { count=$(written); wait_for 10 "$1" more; }
+  still_writes "the program does not write"
 
   first=$(agent_pid)
   ln -sfn ../Cellar/new/macos-offload "$tool"
@@ -110,17 +115,20 @@ for way in "repair at once" "log in again"; do
   ready() { offload mounts status; }
   [ "$way" != "repair at once" ] || wait_for 30 "status is not ready after the repair" ready
   [ "$(images | sort)" = "$before" ] || fail "a folder was mounted again during the upgrade"
-  kill -0 "$writer" 2>/dev/null || fail "the upgrade stopped a program that was writing"
+  still_writes "the upgrade stopped a program that was writing"
   intact || fail "files are missing after the upgrade"
   stop_writer
 
   step "pull the disk and connect it again"
+  since=$(date '+%F %T')
   hdiutil detach -quiet -force "$ssd" || echo "    hdiutil answered $?"
   wait_for 30 "the disk is still there" gone
   wait_for 30 "dead folders were not released" none_mounted
   connect
   wait_for 60 "the folders did not come back" all_mounted
   intact || fail "files are missing after the pull"
+  checked() { log show --start "$since" --style compact --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | grep -Fq "archives was checked, no damage"; }
+  wait_for 30 "the new agent did not check the image that was cut off" checked
 
   step "eject it as Finder does"
   # After a refusal the agent goes on and ejects the disk itself.

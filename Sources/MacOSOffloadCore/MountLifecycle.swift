@@ -118,6 +118,9 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     /// Images whose check found damage. The agent leaves them alone until the disk comes back or
     /// the user runs repair.
     var damaged: [String]?
+    /// Images whose check gave no answer, until they are mounted, the disk comes back or the user runs
+    /// repair. They are still in `unchecked`.
+    var unanswered: [String]?
 
     public init(
         schemaVersion: Int = 1,

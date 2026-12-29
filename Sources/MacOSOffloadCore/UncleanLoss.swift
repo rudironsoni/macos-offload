@@ -9,7 +9,7 @@ extension MountActions {
     private static func isYours(_ mount: ManagedMount) -> Bool { Components.component(mount.id)?.data == .yours }
 
     func markInUse(_ mount: ManagedMount, config: StorageConfig) {
-        guard Self.isYours(mount), !InUseMark.isLeft(on: mount.imagePath) else { return }
+        guard Self.isYours(mount), !InUseMark.isSet(on: mount.imagePath) else { return }
         do { try InUseMark.set(on: mount.imagePath) }
         catch {
             logger.error("\(describe(error), privacy: .public)")
@@ -49,7 +49,9 @@ extension MountActions {
     func checkAfterLoss(_ mount: ManagedMount, config: StorageConfig, dryRun: Bool) throws -> [String] {
         let plan = "check \(mount.imagePath.shellQuoted) for damage, because it was not closed cleanly"
         guard !dryRun else { return needsCheck(mount, config: config) ? [plan] : [] }
-        switch try checkAfterLoss(mount, config: config) {
+        let snapshot = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
+        let wasTried = snapshot?.unanswered?.contains(mount.id) == true && needsCheck(mount, config: config)
+        switch wasTried ? .unanswered : try checkAfterLoss(mount, config: config) {
         case .notNeeded: return []
         case .good: return [plan]
         case .unanswered:
@@ -66,10 +68,16 @@ extension MountActions {
         // Without an answer the image is mounted and closed again, which takes its own mark away.
         markForCheck([mount], config: config)
 
-        let result = Result { try answerOfCheck(mount) }
+        var isAttached = false
+        let result = Result { try answerOfCheck(mount) { isAttached = true } }
         // Whatever stopped the check, the image was attached only for it.
         let release = Result { try releaseAfterCheck(mount) }
         try PowerWindow.check()
+
+        // The attach and the eject of a check wake the agent. When macOS then refuses the mount, only this
+        // keeps the agent from checking again for ever.
+        func remember() throws { try change(config) { $0.unanswered = Set($0.unanswered ?? []).union([mount.id]).sorted() } }
+        if case .failure = result, isAttached { try remember() }
 
         // 8 is damage. 65 is a disk in use, 66 one that cannot be opened, and 124 and more a check that
         // took too long or was ended. Those say nothing about the files.
@@ -82,18 +90,23 @@ extension MountActions {
         try release.get()
         guard code == 0 else {
             logger.error("the check of \(mount.id, privacy: .public) ended with \(code)")
+            try remember()
             return .unanswered
         }
         InUseMark.clear(on: mount.imagePath)
         try change(config) {
             $0.unchecked = Self.without(mount.id, $0.unchecked)
             $0.damaged = Self.without(mount.id, $0.damaged)
+            $0.unanswered = Self.without(mount.id, $0.unanswered)
         }
+        // verify-upgrade.sh reads this line.
+        logger.notice("\(mount.id, privacy: .public) was checked, no damage")
         return .good
     }
 
-    private func answerOfCheck(_ mount: ManagedMount) throws -> Int32 {
+    private func answerOfCheck(_ mount: ManagedMount, onAttach: () -> Void) throws -> Int32 {
         try runOrThrow(DiskImageTool.attachWithoutMountCommand(imagePath: mount.imagePath))
+        onAttach()
         let attached = try state.attachments().attachments(of: mount.imagePath)
         guard attached.count == 1, attached[0].mountPoints.isEmpty, let disk = attached[0].wholeDisk else {
             throw CommandError("cannot tell which disk \(mount.imagePath) is", exitCode: 75)
@@ -122,7 +135,16 @@ extension MountActions {
 
     /// The user asked, so every image is checked again.
     func forgetDamage(_ config: StorageConfig) throws {
-        try change(config) { $0.damaged = nil }
+        try change(config) {
+            $0.damaged = nil
+            $0.unanswered = nil
+        }
+    }
+
+    /// After a mount. The next loss is a new reason to check.
+    func forgetUnanswered(_ mount: ManagedMount, config: StorageConfig) {
+        do { try change(config) { $0.unanswered = Self.without(mount.id, $0.unanswered) } }
+        catch { logger.error("\(describe(error), privacy: .public)") }
     }
 
     private static func damage(_ mount: ManagedMount) -> CommandError {

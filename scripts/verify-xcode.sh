@@ -86,6 +86,7 @@ if [ "$part" = app ]; then
   second() { grep -q "build 2" "$work/builds"; }
   wait_for 180 "the builds do not run" second
   sleep 2
+  kill -0 "$builds" 2>/dev/null || fail "the builds ended before the unplug: $(tail -5 "$work/builds")"
   pull
   ended() { ! kill -0 "$builds" 2>/dev/null; }
   wait_for 120 "a build hangs after the unplug" ended
@@ -117,6 +118,13 @@ else
   source=$(find /Library/Developer/CoreSimulator/Volumes -maxdepth 8 -name 'iOS*.simruntime' -type d -prune 2>/dev/null | sort | tail -1)
   [ -n "$source" ] || fail "no iOS runtime on this machine"
   identifier=$(plutil -extract CFBundleIdentifier raw "$source/Contents/Info.plist")
+  # Before the import, so that the copy can never be in this list.
+  ids() { python3 -c '
+import json, sys
+print(*[k for k, r in json.load(open(sys.argv[1])).items() if r.get("runtimeIdentifier") == sys.argv[2]])' "$work/runtimes.json" "$identifier"; }
+  xcrun simctl runtime list -j >"$work/runtimes.json"
+  internal=$(ids)
+  [ -n "$internal" ] || fail "simctl does not list $identifier"
   step "copy $source to the disk ($(du -sh "$source" 2>/dev/null | cut -f1))"
   "$bin" mounts install --profile yolo --only runtimes --load --root "$root"
   mounted || fail "the runtime folder is not on the disk"
@@ -124,19 +132,18 @@ else
   df -h / | tail -1
 
   step "delete the runtime on the internal disk, so that only the copy is left"
-  xcrun simctl runtime list -j >"$work/runtimes.json"
-  for id in $(python3 - "$work/runtimes.json" "$identifier" <<'PY'
-import json, sys
-print(*[k for k, r in json.load(open(sys.argv[1])).items() if r.get("runtimeIdentifier") == sys.argv[2]])
-PY
-  ); do xcrun simctl runtime delete "$id"; done
-  internal_gone() { ! xcrun simctl runtime list -j | grep -Fq "\"$identifier\""; }
+  for id in $internal; do xcrun simctl runtime delete "$id"; done
+  internal_gone() {
+    local left id
+    limited 60 xcrun simctl runtime list -j >"$work/runtimes.json" && left=$(ids) || return 1
+    for id in $internal; do case " $left " in *" $id "*) return 1 ;; esac; done
+  }
   wait_for 180 "the internal runtime is still there" internal_gone
   runtime() { limited 60 xcrun simctl list runtimes -j | python3 -c '
 import json, sys
-found = [r for r in json.load(sys.stdin)["runtimes"] if r["identifier"] == sys.argv[1] and r["isAvailable"] and "/Library/Developer/CoreSimulator/Profiles/Runtimes/" in r["bundlePath"]]
+found = [r for r in json.load(sys.stdin)["runtimes"] if r["identifier"] == sys.argv[1] and r["isAvailable"] and r["bundlePath"].startswith(sys.argv[2] + "/")]
 if not found: sys.exit(1)
-print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][-1]["identifier"])' "$identifier"; }
+print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][-1]["identifier"])' "$identifier" "$mounts"; }
   available() { runtime >/dev/null 2>&1; }
   wait_for 120 "macOS does not offer the runtime on the disk" available
   runtime
@@ -161,7 +168,14 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   connect
   wait_for 180 "the runtime folder did not come back" mounted
   wait_for 120 "macOS does not offer the runtime again" available
-  limited 120 xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
+  # Only a simulator that is off can prove that a start works.
+  is_off() {
+    limited 60 xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
+    limited 60 xcrun simctl list devices -j | python3 -c '
+import json, sys
+sys.exit([d["state"] for all in json.load(sys.stdin)["devices"].values() for d in all if d["udid"] == sys.argv[1]] != ["Shutdown"])' "$udid"
+  }
+  wait_for 120 "the simulator from before the unplug does not stop" is_off
   limited 900 xcrun simctl bootstatus "$udid" -b
   xcrun simctl shutdown "$udid"
 fi
