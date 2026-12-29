@@ -212,7 +212,8 @@ extension MountAgentContext {
                 }
                 guard left.isEmpty else {
                     let reasons = left.compactMap { $0.error?.message }.joined(separator: "\n")
-                    return block(late.isEmpty ? "\(job.name) cannot be ejected. A system process keeps it in use. Try again in a moment.\n\(reasons)"
+                    let work = closer.systemWork(in: open) ?? "A system process keeps it in use. Try again in a moment."
+                    return block(late.isEmpty ? "\(job.name) cannot be ejected. \(work)\n\(reasons)"
                         : EjectText.stays(job.name, late))
                 }
                 pause()

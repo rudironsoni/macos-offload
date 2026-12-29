@@ -9,6 +9,7 @@
 - Move Rust, Python and Node toolchains, the pnpm store, the Android SDK and virtual devices, Playwright browsers, Hugging Face and Ollama models, Colima and JetBrains caches as disk images at their normal paths. They work from every terminal, editor and the Dock.
 - Show an unplugged SSD as `OFFLINE` with exit code 69 in `mounts status` and `doctor`, and notify once when it disconnects.
 - Eject the SSD from Finder or Disk Utility. The agent saves and closes the images first, or says which program is in the way.
+- Wait for macOS when it keeps a simulator runtime on the SSD open after the last simulator, and say what it is doing.
 - Name the programs that keep the SSD in use before `eject` stops anything.
 - Let `eject` go on while Docker or OrbStack run with their data on the Mac.
 - Answer `mounts status` in about 2 seconds with every component installed. It took 5 or more.
@@ -23,6 +24,7 @@
 - Add `mounts compact --detach`. Compact now makes an image small for a moment, which gives the space of deleted files back, and restores its size also after a crash.
 - Check an image with your own files once for damage after an unplug without eject, a crash or a restart of the Mac. A damaged one stays locked and the others are mounted. Compact leaves an image alone until that check passed.
 - Stop and name the attached images when the saved list `mounts.json` is lost, instead of forgetting them. The agent still saves them every second.
+- Release the folders of a pulled SSD also when another disk or a leftover folder is at its path.
 - Close images together before sleep, uninstall and compact, so that one busy image does not use up the time of the others.
 - Leave new images with rebuildable data out of Time Machine.
 - Download runtimes for iOS 18 and later with Apple's own command.

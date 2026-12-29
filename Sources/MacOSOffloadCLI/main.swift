@@ -372,7 +372,7 @@ struct CLI {
         let config = try makeConfig(arguments: &arguments)
         try arguments.rejectUnknown()
         log?.start()
-        let actions = MountActions()
+        var actions = MountActions()
         let plan: [String]
         switch name {
         case "restore":
@@ -383,6 +383,9 @@ struct CLI {
         case "recover": plan = try actions.recover(config: config, dryRun: dryRun)
         default:
             if let notice = XcodesCompatibilityActions().selectionNotice(config) { print(notice) }
+            let reporter = reporter()
+            defer { reporter.finish() }
+            actions.onStep = { reporter.step($0) }
             plan = try actions.eject(config: config, dryRun: dryRun, sleep: sleep)
         }
         printActions(plan, verbose: verbose)

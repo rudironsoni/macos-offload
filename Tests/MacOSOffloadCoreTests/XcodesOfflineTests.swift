@@ -556,7 +556,7 @@ func aRuntimeWithProtectedPartsNamesTheWholeImage(_ isFolder: Bool) throws {
 }
 
 @Test func untestedComponentsSaySo() {
-    for id in ["runtimes", "runtime-image", "xcode-apps"] {
+    for id in ["runtimes", "runtime-image"] {
         #expect(Components.all.first { $0.id == id }?.title.contains("experimental, not tested with a real") == true, "\(id)")
     }
 }

@@ -124,7 +124,7 @@ Repeat without `--dry-run` to undo the unfinished operation. Keep the journal an
 
 After a successful migration the tool deletes the old local copy. If it cannot, it prints a warning, and `mounts status` shows the path until the copy is gone. `mounts repair` tries again. It only deletes a copy whose files are all in the backup.
 
-Save your work before running `macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"`. Preview with `--dry-run`. Eject first looks for programs that use the SSD. If it finds one, it stops nothing and says what to do, for example `cd out of it or close it: zsh (PID 123)` or `run gradle --stop: Gradle daemon (PID 456)`. Then it shuts down simulators in managed device sets, waits for shutdown and sends SIGTERM to your processes whose executables are on the external volume, including tools outside the storage root. It lists what it stopped. It flushes and detaches the images before ejecting the disk. If eject fails, leave the disk connected.
+Save your work before running `macos-offload eject --root "$MACOS_OFFLOAD_ROOT" --home "$HOME"`. Preview with `--dry-run`. Eject first looks for programs that use the SSD. If it finds one, it stops nothing and says what to do, for example `cd out of it or close it: zsh (PID 123)` or `run gradle --stop: Gradle daemon (PID 456)`. Then it shuts down simulators in managed device sets, waits for shutdown and sends SIGTERM to your processes whose executables are on the external volume, including tools outside the storage root. It lists what it stopped. It flushes and detaches the images before ejecting the disk. After a simulator ran from a runtime on the SSD, macOS can keep that runtime open for a while. Eject then ends the helper `SimLaunchHost`, if no simulator runs, and waits up to two minutes. If eject fails, leave the disk connected.
 
 You can also use the eject button in Finder, or Disk Utility. The agent saves and closes the images first, then lets macOS eject the SSD. It stops nothing:
 
@@ -164,7 +164,7 @@ Each managed folder is a component. `macos-offload components` lists them, says 
 | `ollama` (yolo) | `~/.ollama/models` |
 | `colima` (yolo) | `~/.colima` |
 
-`macos-offload components` also says whether the data of a component can be built again, downloaded again, or cannot be made again, and on which macOS versions it was tested with a real disk. `xcode-apps`, `runtimes` and `runtime-image` are experimental: they are not tested with a real Xcode or a real Apple runtime.
+`macos-offload components` also says whether the data of a component can be built again, downloaded again, or cannot be made again, and on which macOS versions it was tested with a real disk. `runtimes` and `runtime-image` are experimental: they are not tested with a real Apple runtime.
 
 If one of the optional folders is a link that you made yourself, the `yolo` profile leaves it as it is. If you name the component, the install is refused and says why.
 
@@ -311,7 +311,11 @@ macos-offload mounts install --profile yolo --only runtimes --dry-run
 macos-offload xcodes runtime-import "/path/to/Runtime.dmg" --dry-run
 ```
 
-A runtime needs more space unpacked than its installer: iOS 26.5 needs about 22 GB. When the runtime works, you can delete the installer. If the same runtime is also installed on the internal disk, delete that one: the import prints the commands. An unpacked `.simruntime` folder works too, if you can read all of it. The folders that macOS shows for its own runtimes have protected parts, so use the installer for those. Existing user runtime folders require an explicit migration choice.
+A runtime needs more space unpacked than its installer: iOS 26.5 needs about 22 GB. When the runtime works, you can delete the installer. If the same runtime is also installed on the internal disk, delete that one: the import prints the commands.
+
+With Xcode 27 or later you can choose the simulators of these runtimes as usual. Xcode 26 shows no simulator unless the runtime of its own iOS version is also installed on the internal disk. Without it, Xcode 26 only builds for any simulator (`-destination 'generic/platform=iOS Simulator'`), and `simctl` runs the app.
+
+An unpacked `.simruntime` folder works too, if you can read all of it. The folders that macOS shows for its own runtimes have protected parts, so use the installer for those. Existing user runtime folders require an explicit migration choice.
 
 **Read-only runtime** uses one Apple DMG containing `Library/Developer/CoreSimulator/Profiles/Runtimes`. It needs less space, but Xcode and `xcodebuild` do not see it. Without the writable runtimes, the import keeps the DMG as it is. Import it first, then attach it. The import copies the file to `Xcode/RuntimeInstallers/Runtime.dmg` and verifies the copy. Existing files are never replaced.
 

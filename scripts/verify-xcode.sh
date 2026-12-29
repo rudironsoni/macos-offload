@@ -193,7 +193,13 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   mkdir -p "$work/Package/Sources/Lab"
   printf '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "Lab", platforms: [.iOS(.v15)], products: [.library(name: "Lab", targets: ["Lab"])], targets: [.target(name: "Lab")])\n' >"$work/Package/Package.swift"
   echo 'import UIKit; public let lab = UIDevice.current.name' >"$work/Package/Sources/Lab/Lab.swift"
-  build() { (cd "$work/Package" && limited 600 xcodebuild -quiet -scheme Lab -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$work/DerivedData" clean build); }
+  # Xcode 26 offers no single simulator while the runtime of its SDK is only in the user's folder.
+  # It builds for any simulator, and simctl runs the result. Xcode 27 can do both.
+  destination="platform=iOS Simulator,id=$udid"
+  xcode=$(xcodebuild -version | awk 'NR == 1 { print $2 }')
+  [ "${xcode%%.*}" -ge 27 ] || destination="generic/platform=iOS Simulator"
+  echo "    Xcode $xcode, destination $destination"
+  build() { (cd "$work/Package" && limited 600 xcodebuild -quiet -scheme Lab -destination "$destination" -derivedDataPath "$work/DerivedData" clean build); }
   can_build=1
   build >"$work/build" 2>&1 || {
     can_build=
@@ -235,12 +241,31 @@ sys.exit([d["state"] for all in json.load(sys.stdin)["devices"].values() for d i
   [ -z "$download_failed" ] || problem "$download_failed"
 fi
 
-step "eject"
-"$bin" eject || {
-  ps -axo pid,ppid,user,etime,comm | grep -iE "CoreSimulator|dyld|spindump" || true
-  sudo lsof +f -- "$mounts" | awk '{ print $1, $2, $3 }' | sort | uniq -c || true
-  fail "eject"
+holders() {
+  ps -axo pid,ppid,user,etime,comm | grep -iE "SimLaunchHost|dyld|launchd_sim|spindump|ReportCrash" || true
+  sudo lsof +f -- "$mounts" 2>/dev/null | awk '{ print $1, $2, $3 }' | sort | uniq -c || true
 }
+step "eject"
+[ "$part" = app ] || holders
+began=$SECONDS
+if "$bin" eject; then
+  echo "    ejected after $((SECONDS - began)) s"
+else
+  problem "eject failed after $((SECONDS - began)) s"
+  # How long macOS goes on to refuse, and who is there.
+  freed=
+  until diskutil unmount "$mounts" >/dev/null 2>&1 && freed=1; do
+    [ $((SECONDS - began)) -lt 900 ] || break
+    holders; sleep 60
+  done
+  if [ -n "$freed" ]; then echo "    macOS let go after $((SECONDS - began)) s"; else
+    ls "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports >"$work/crashes" 2>/dev/null || true
+    diskutil unmount force "$mounts" && sleep 5
+    ls "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports 2>/dev/null | diff "$work/crashes" - || true
+    echo "    forced after $((SECONDS - began)) s"
+  fi
+  "$bin" eject || fail "eject"
+fi
 unplugged || fail "the disk is still there after eject"
 [ $problems = 0 ] || fail "$problems problems, see above"
 step "$part verification passed"

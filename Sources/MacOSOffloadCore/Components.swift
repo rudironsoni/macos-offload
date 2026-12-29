@@ -127,7 +127,7 @@ public enum Components {
     public static let classicIDs = ["devices", "derived-data", "archives"]
 
     public static let all: [Component] = [
-        Component(id: "xcode-apps", title: "Xcode applications (experimental, not tested with a real Xcode)", tier: .yolo,
+        Component(id: "xcode-apps", title: "Xcode applications", tier: .yolo,
                   whenUnplugged: "running tools can crash or hang, use the internal Command Line Tools", data: .downloadable) { config in
             [ManagedMount(id: "xcode-apps", scope: .user, imagePath: config.mountXcodeAppsImage,
                 mountPoint: config.appMount, volumeName: "OffloadXcodes", defaultSize: "300g",

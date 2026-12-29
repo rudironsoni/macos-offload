@@ -464,11 +464,27 @@ extension MountActions {
             for mount in mounts { try StorageTransfer.checkPath(mount.mountPoint, below: config.home) }
             let closed = mounts.map(\.id)
             do {
-                let left = closeImages(mounts, flusher: MountFlusher(state: state)) { _, closedAny in !closedAny }
+                func users() -> String {
+                    prep.advice(prep.holders(on: [volume.MountPoint] + mounts.map(\.mountPoint), ignoring: []))
+                }
+                // macOS uses a runtime for up to minutes after its last simulator. Nothing else is worth the wait.
+                let end: ContinuousClock.Instant = .now + .seconds(runtimePatience)
+                var hasSaidSo = false
+                let left = closeImages(mounts, flusher: MountFlusher(state: state)) { failed, closedAny in
+                    if closedAny { return false }
+                    let onlyRuntimes = failed.allSatisfy { outcome in mounts.contains { $0.id == outcome.id && $0.isRuntime } }
+                    guard onlyRuntimes, .now < end, !isStopped(), users().isEmpty else { return true }
+                    if !hasSaidSo {
+                        hasSaidSo = true
+                        onStep?("macOS is still using the simulator runtimes. Waiting up to \(Int(runtimePatience)) seconds")
+                    }
+                    return false
+                }
                 if let error = left.first?.error {
-                    let inUse = prep.advice(prep.holders(on: [volume.MountPoint] + mounts.map(\.mountPoint), ignoring: []))
-                    throw CommandError((inUse.isEmpty ? "" : "The SSD is in use. To continue:\n\(inUse)\n")
-                        + left.compactMap { $0.error?.message }.joined(separator: "\n"), exitCode: error.exitCode)
+                    let busy = users()
+                    let inUse = busy.isEmpty ? "" : "The SSD is in use. To continue:\n\(busy)\n"
+                    let work = systemWork(in: mounts.filter { mount in left.contains { $0.id == mount.id } }).map { $0 + "\n" } ?? ""
+                    throw CommandError(inUse + work + left.compactMap { $0.error?.message }.joined(separator: "\n"), exitCode: error.exitCode)
                 }
                 let remaining = try state.attachments()
                 let target = try ejectTarget(config, saved: saved)

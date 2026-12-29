@@ -48,6 +48,23 @@ private extension ComponentWorld {
     #expect(world.alerts.contains { $0.contains("The last changes in archives may be lost.") }, "\(world.alerts)")
 }
 
+/// A disk that macOS shows under a new path keeps its images alive.
+@Test func liveMountsStayWhenAnotherVolumeIsAtThePathOfTheDisk() throws {
+    let wrong = LockedBox(false)
+    let world = try ComponentWorld { _, arguments in
+        guard wrong.value, arguments.first == "info" else { return nil }
+        return diskInfo(["VolumeUUID": "FFFF-9999", "FilesystemType": "apfs"])
+    }
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    try world.pull()
+    try FileManager.default.createDirectory(atPath: world.config.root, withIntermediateDirectories: true)
+    wrong.update { $0 = true }
+    let error = #expect(throws: CommandError.self) { _ = try world.actions.reconcile(config: world.config, dryRun: false) }
+    #expect(error?.message.contains("UUID mismatch") == true)
+    #expect(Set(world.attached) == ["archives", "previews"])
+    #expect(!world.runner.commands.contains { $0.contains("eject") })
+}
+
 @Test func partsThatStayAwayAfterTheDiskCameBackAreAnnouncedOnce() throws {
     let world = try ComponentWorld()
     _ = try world.install(ComponentRequest(only: ["archives", "previews"]))

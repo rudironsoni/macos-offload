@@ -403,6 +403,11 @@ extension XcodesCompatibilityActions {
             + (ids.contains("runtimes") ? [] : swap.last)).joined(separator: ", then ")
     }
 
+    /// Measured on macOS 26 and 27: Xcode 26 asks its own list of installed platforms, which has only
+    /// what macOS installed. Without the runtime of its SDK there it hides every simulator.
+    static let xcode26Limit = "With Xcode 27 or later you can choose the simulators of these runtimes. Xcode 26 shows no simulator "
+        + "unless the runtime of its own iOS version is also installed on this Mac. It only builds for any simulator."
+
     /// Copies the runtimes out of Apple's image into the sparsebundle in the folder where macOS
     /// itself looks for them, so Xcode finds them too.
     private func unpackRuntimes(from image: String, into mount: ManagedMount, given: StorageConfig, config: StorageConfig, dryRun: Bool) throws -> [String] {
@@ -415,7 +420,8 @@ extension XcodesCompatibilityActions {
         try requireReady()
         try actions.runOrThrow(DiskImageTool(runner: runner).infoCommand(imagePath: image))
         let unfinished = unfinishedCopies(in: folder, prefix: ".runtime-")
-        let plan = ["Copy and verify the runtimes in \(image) at \(folder)", "Keep \(image). When the runtime works, you can delete it to free its space on the disk."] + unfinished
+        let plan = ["Copy and verify the runtimes in \(image) at \(folder)", "Keep \(image). When the runtime works, you can delete it to free its space on the disk.",
+                    Self.xcode26Limit] + unfinished
             + ["Experimental: not tested with a real Apple runtime"]
         // Unpacked it only gets larger.
         try requireSpace(StorageTransfer.info(image)?.st_size ?? 0, on: config, and: folder, unfinished: unfinished, freeBytes: freeBytes)
