@@ -310,6 +310,7 @@ private func mountOldImages(_ world: ComponentWorld) throws {
     try writeAgent(offload, ["mounts", "agent"], world)
     labels.loaded.update { $0.insert(offload) }
     try mountOldImages(world)
+    try world.giveImagesASize()
     let works: [() throws -> [String]] = [
         { try world.actions.compact(config: world.config, only: ["archives"], dryRun: false, detach: true) },
         { try world.actions.eject(config: world.config, dryRun: false) }

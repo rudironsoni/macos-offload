@@ -113,6 +113,11 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     /// Why a component is not mounted while the others are.
     public internal(set) var failures: [String: String]?
     var attachedRoots: AttachedRoots?
+    /// Images that were in use when the disk went away. They are checked before they are mounted again.
+    var unchecked: [String]?
+    /// Images whose check found damage. The agent leaves them alone until the disk comes back or
+    /// the user runs repair.
+    var damaged: [String]?
 
     public init(
         schemaVersion: Int = 1,
@@ -143,6 +148,8 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
 enum MountLifecycleFiles {
     /// This call runs while its process holds the lock. See `LifecycleLock.run`.
     @TaskLocal static var hasLock = false
+    /// Only tests change it.
+    @TaskLocal static var sync: @Sendable (Int32) -> Int32 = { fsync($0) }
 
     static func loadConfiguration(
         config: StorageConfig,
@@ -186,10 +193,36 @@ enum MountLifecycleFiles {
             atPath: config.applicationSupportDirectory,
             withIntermediateDirectories: true
         )
-        try encoder.encode(configuration).write(
-            to: URL(fileURLWithPath: config.mountConfigurationPath),
-            options: .atomic
-        )
+        try writeDurably(encoder.encode(configuration), to: config.mountConfigurationPath)
+    }
+
+    /// The new content is on the disk before it takes the name, and the name before this returns.
+    static func writeDurably(_ data: Data, to path: String) throws {
+        let partial = path + ".new-" + UUID().uuidString
+        let file = open(partial, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard file >= 0 else { throw writeError(path) }
+        do {
+            let handle = FileHandle(fileDescriptor: file, closeOnDealloc: false)
+            defer { close(file) }
+            try handle.write(contentsOf: data)
+            guard sync(file) == 0 else { throw writeError(path) }
+            guard rename(partial, path) == 0 else { throw writeError(path) }
+        } catch {
+            unlink(partial)
+            throw error
+        }
+        try syncFolder(of: path)
+    }
+
+    static func syncFolder(of path: String) throws {
+        let folder = open((path as NSString).deletingLastPathComponent, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard folder >= 0 else { throw writeError(path) }
+        defer { close(folder) }
+        guard sync(folder) == 0 else { throw writeError(path) }
+    }
+
+    private static func writeError(_ path: String) -> CommandError {
+        CommandError("cannot save \(path): \(String(cString: strerror(errno)))", exitCode: 74)
     }
 
     static func loadSnapshot(
@@ -215,10 +248,7 @@ enum MountLifecycleFiles {
             atPath: config.applicationSupportDirectory,
             withIntermediateDirectories: true
         )
-        try encoder.encode(snapshot).write(
-            to: URL(fileURLWithPath: config.mountStatePath),
-            options: .atomic
-        )
+        try writeDurably(encoder.encode(snapshot), to: config.mountStatePath)
     }
 
     /// Whoever changes mounts needs the lock alone. A flush, and a tool that only checks that

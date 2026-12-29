@@ -72,6 +72,7 @@ func phaseNineCompactOnlyVerifiedDetachedImages(_ mode:String) throws {
     let mounts = Components.mounts(ids:ids,config:c)
     for mount in mounts where !mount.readOnlyRuntime {
         try FileManager.default.createDirectory(atPath: mount.imagePath, withIntermediateDirectories: true)
+        try writeCapacity(ComponentWorld.capacity, of: mount.imagePath)
     }
     struct State: MountStateReading {
         let mode:String

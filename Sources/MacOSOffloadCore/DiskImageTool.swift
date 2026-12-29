@@ -1,6 +1,13 @@
 import Darwin
 import Foundation
 
+/// What an image can hold, and how to put it back.
+struct ImageSize: Codable, Equatable {
+    let bytes: Int64
+    /// The unit that `hdiutil resize` takes. Nil when diskutil resizes.
+    let sectors: Int64?
+}
+
 /// The only place that builds disk image commands. Requires support for unformatted
 /// diskutil images, falling back to hdiutil on older systems.
 public struct DiskImageTool: Sendable {
@@ -41,12 +48,57 @@ public struct DiskImageTool: Sendable {
     private static let trustedFor: TimeInterval = 10
     private static let retryAfter: TimeInterval = 300
 
-    // MARK: attach / eject
+    // MARK: size
 
-    // diskutil image resize changes capacity. Only compact reclaims unused bands.
+    /// The size that the image has now. Resizing it to this is harmless.
+    func size(imagePath: String) throws -> ImageSize {
+        let bytes = try Self.capacity(of: imagePath)
+        guard backend == .hdiutil else { return ImageSize(bytes: bytes, sectors: nil) }
+        // hdiutil sizes the partition, and `-size` with the bytes of the image would make it grow.
+        let result = try run(["/usr/bin/hdiutil", "resize", "-limits", "-plist", imagePath])
+        let limits = try PropertyListDecoder().decode(Limits.self, from: Data(result.stdout.utf8))
+        return ImageSize(bytes: bytes, sectors: limits.parts?.first { $0.resizes == true }?.length ?? limits.length)
+    }
+
+    private struct Limits: Decodable {
+        struct Part: Decodable {
+            let length: Int64
+            let resizes: Bool?
+            enum CodingKeys: String, CodingKey { case length = "content-length", resizes = "can-trigger-image-resize" }
+        }
+        let length: Int64
+        let parts: [Part]?
+        enum CodingKeys: String, CodingKey { case length = "content-length", parts = "subcontent-list" }
+    }
+
+    /// The bytes that a sparsebundle says it can hold.
+    static func capacity(of imagePath: String) throws -> Int64 {
+        struct Info: Decodable { let size: Int64 }
+        do {
+            let data = try Data(contentsOf: URL(fileURLWithPath: imagePath + "/Info.plist"))
+            return try PropertyListDecoder().decode(Info.self, from: data).size
+        } catch {
+            throw CommandError("cannot read the size of \(imagePath): \(error.localizedDescription)", exitCode: 78)
+        }
+    }
+
+    /// As small as its files allow. The same tool as for the saved size, whatever is installed now.
+    static func shrinkCommand(imagePath: String, from size: ImageSize) -> [String] {
+        size.sectors == nil ? ["/usr/sbin/diskutil", "image", "resize", "--size", "min", imagePath]
+            : ["/usr/bin/hdiutil", "resize", "-sectors", "min", imagePath]
+    }
+
+    static func growCommand(imagePath: String, to size: ImageSize) -> [String] {
+        size.sectors.map { ["/usr/bin/hdiutil", "resize", "-sectors", "\($0)", imagePath] }
+            ?? ["/usr/sbin/diskutil", "image", "resize", "--size", "\(size.bytes)", imagePath]
+    }
+
+    // Compact only gives back whole bands without any file system data, so shrink the image first.
     static func compactCommand(imagePath: String) -> [String] {
         ["/usr/bin/hdiutil", "compact", imagePath]
     }
+
+    // MARK: attach / eject
 
     public func attachCommand(imagePath: String, mountPoint: String, readOnly: Bool = false) -> [String] {
         switch backend {
@@ -88,6 +140,11 @@ public struct DiskImageTool: Sendable {
             throw CommandError("cannot mount on \(path): the folder belongs to another user, so macOS would ask for an admin password.",
                                exitCode: 78)
         }
+    }
+
+    /// Always hdiutil: diskutil answers nobody while macOS shows a password window for any image.
+    static func attachWithoutMountCommand(imagePath: String) -> [String] {
+        ["/usr/bin/hdiutil", "attach", "-nomount", imagePath]
     }
 
     /// `target` is a mount point or a device node. Ejecting releases the whole image.

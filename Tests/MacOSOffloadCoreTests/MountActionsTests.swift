@@ -60,6 +60,8 @@ import Testing
     let home = try temporaryDirectory()
     let config = StorageConfig(root: root, home: home)
     try createMountFixture(config: config)
+    try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: config.root, volumeUUID: "local:" + config.root),
+                                  config: config, fileManager: .default)
     let target = "\(home)/real-derived-data"
     try FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: true)
     try? FileManager.default.removeItem(atPath: config.mountDerivedDataMount)

@@ -338,7 +338,11 @@ struct CLI {
             let config = try makeConfig(arguments: &arguments)
             try arguments.rejectUnknown()
             log?.start()
-            show(try MountActions().compact(config: config, only: only, dryRun: dryRun, detach: detach))
+            let reporter = reporter()
+            defer { reporter.finish() }
+            var actions = MountActions()
+            actions.onStep = { reporter.step($0) }
+            show(try actions.compact(config: config, only: only, dryRun: dryRun, detach: detach))
         case "flush":
             try mountsFlush(arguments: &arguments)
         case "reserve":
@@ -1166,8 +1170,10 @@ struct CLI {
               macos-offload mounts flush [--root PATH] [--home PATH]
               macos-offload mounts reserve [--root PATH] [--home PATH] [--release|--restore [--size-mb N]] [--dry-run]
 
-            Compact reclaims unused space in detached, writable sparsebundles only.
-            It never ejects an image. Use --dry-run to check the selection first.
+            Compact gives the space of deleted files back to the SSD. It makes an image as
+            small as possible for a moment and then puts its old size back. Images must be
+            detached. With --detach it detaches idle images and mounts them again.
+            If it was stopped halfway, run mounts recover or mounts repair.
             Unlock encrypted volumes in Finder or Disk Utility before mounting.
             New disposable tool caches use .noindex and request backup exclusion.
 

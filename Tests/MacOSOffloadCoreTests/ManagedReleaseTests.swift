@@ -253,6 +253,7 @@ func aBusyImageStopsNoCommand(_ command: String) throws {
     world.ejectPatience = MountActions().ejectPatience
     let config = world.config
     _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    try world.giveImagesASize()
     refusals.update { $0 = ["Resource busy", "Volume failed to eject"] }
     switch command {
     case "restore": _ = try world.actions.restore(config: config, dryRun: false, freeBytes: { _ in .max })
@@ -308,13 +309,13 @@ private struct SlowSyncer: VolumeSyncing {
 /// When even one try for each image takes too long, the last flush still has its time.
 @Test func theLastFlushBeforeSleepHasItsOwnTime() throws {
     let world = try ComponentWorld { _, arguments in
-        if arguments.first == "eject" { usleep(500_000) }
+        if arguments.first == "eject" { usleep(4_000_000) }
         return nil
     }
     world.ejectPatience = MountActions().ejectPatience
     let ids = Components.all.map(\.id).filter { !["xcode-apps", "runtimes", "runtime-image"].contains($0) }
     _ = try world.install(ComponentRequest(profile: .yolo, only: ids))
-    // More than ten seconds of tries.
+    // More than eight seconds of tries, with eight at a time.
     try #require(world.attached.count > 20)
     world.failEject = Set(world.attached)
     let syncer = RecordingSyncer()

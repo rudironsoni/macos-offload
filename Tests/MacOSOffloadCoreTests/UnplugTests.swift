@@ -54,8 +54,12 @@ func aDiskPulledWhileInUseComesBackAtAnotherMountPoint() throws {
     // The bare folder refuses files, so nothing lands on the internal disk.
     #expect(throws: (any Error).self) { try "stray".write(toFile: marker, atomically: false, encoding: .utf8) }
 
+    #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: fm)?.unchecked == ["archives"])
+
     try connect(second)
-    _ = try actions.reconcile(config: config, dryRun: false)
+    let mounted = try actions.reconcile(config: config, dryRun: false)
+    #expect(mounted.contains { $0.hasPrefix("check ") } && !mounted.contains { $0.hasPrefix("Warning") }, "\(mounted)")
+    #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: fm)?.unchecked == nil)
     #expect(try String(contentsOfFile: marker, encoding: .utf8) == "kept")
     let image = try #require(Components.mounts(ids: ["archives"], config: config.replacingRoot(second + "/offload")).first)
     #expect(try actions.state.attachments().contains(imagePath: image.imagePath, mountedAt: image.mountPoint))
@@ -84,12 +88,13 @@ struct ReusedDiskNumberTests {
     private let state = SystemMountState()
     private let work: String
     private let mount: ManagedMount
+    private let config: StorageConfig
     private let ssd: String
     private var image: String { mount.imagePath }
 
     init() throws {
         work = try engineTemporaryDirectory()
-        let config = StorageConfig(root: work + "/root", home: work + "/home")
+        config = StorageConfig(root: work + "/root", home: work + "/home")
         mount = try #require(Components.mounts(ids: ["archives"], config: config).first)
         ssd = work + "/ssd.sparsebundle"
         let images = (mount.imagePath as NSString).deletingLastPathComponent
@@ -127,7 +132,7 @@ struct ReusedDiskNumberTests {
         let stale = DiskImageAttachment(imagePath: image, devices: real.devices, mountPoints: [])
         let actions = MountActions(state: LateState { [stale] })
 
-        _ = try actions.mount(managedMount: mount, dryRun: false, rollback: nil)
+        _ = try actions.mount(managedMount: mount, config: config, dryRun: false, rollback: nil)
 
         #expect(try state.attachments().contains(imagePath: ssd, mountedAt: work + "/ssd"))
         #expect(try state.attachments().contains(imagePath: image, mountedAt: mount.mountPoint))
@@ -188,6 +193,27 @@ struct ReusedDiskNumberTests {
         #expect(try state.attachments().contains(imagePath: image, mountedAt: work + "/other"))
     }
 
+    @Test func anImageThatIsDamagedAfterALossIsNotMounted() throws {
+        defer { detachAll() }
+        try MountLifecycleFiles.write(
+            snapshot: MountLifecycleSnapshot(state: .waitingForVolume, rootPath: config.root, volumeUUID: nil, mountedIDs: []),
+            config: config, fileManager: .default
+        )
+        MountActions().markForCheck([mount], config: config)
+        // Behind the partition table, where APFS starts.
+        let band = try FileHandle(forUpdating: URL(fileURLWithPath: image + "/bands/0"))
+        try band.seek(toOffset: 20_480)
+        try band.write(contentsOf: Data(repeating: 0xA5, count: 1_000_000))
+        try band.close()
+
+        let error = #expect(throws: CommandError.self) {
+            try MountActions().mount(managedMount: mount, config: config, dryRun: false, rollback: nil)
+        }
+        #expect(error?.exitCode == 78 && error?.message.contains("archives stays locked") == true, "\(String(describing: error))")
+        #expect(try state.attachments().attachments(of: image).isEmpty)
+        #expect(MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.unchecked == ["archives"])
+    }
+
     /// Only a mount that is proven dead is forced. An open file keeps a live one.
     @Test func aReleaseNeverForcesAFileThatIsOpen() throws {
         defer { detachAll() }
@@ -228,11 +254,11 @@ struct ReusedDiskNumberTests {
 
         // Open files keep it where it is.
         let open = try #require(fopen(work + "/other/file", "w"))
-        #expect(throws: CommandError.self) { try MountActions().mount(managedMount: mount, dryRun: false, rollback: nil) }
+        #expect(throws: CommandError.self) { try MountActions().mount(managedMount: mount, config: config, dryRun: false, rollback: nil) }
         #expect(try state.attachments().contains(imagePath: image, mountedAt: work + "/other"))
         fclose(open)
 
-        _ = try MountActions().mount(managedMount: mount, dryRun: false, rollback: nil)
+        _ = try MountActions().mount(managedMount: mount, config: config, dryRun: false, rollback: nil)
         #expect(try state.attachments().contains(imagePath: image, mountedAt: mount.mountPoint))
         #expect(try state.attachments().attachments(of: image).count == 1)
     }

@@ -402,8 +402,16 @@ private let lab: [Component] = ["a", "b", "risky"].map { id in
 
 // MARK: - a pretend machine
 
+/// What the Info.plist of a sparsebundle says about its size. `volume` is what the volume inside really
+/// has: the two differ when a resize was killed.
+func writeCapacity(_ bytes: Int64, volume: Int64? = nil, of image: String) throws {
+    let data = try PropertyListSerialization.data(fromPropertyList: ["size": bytes, "volume": volume ?? bytes], format: .xml, options: 0)
+    try data.write(to: URL(fileURLWithPath: image + "/Info.plist"))
+}
+
 /// A root, a home, and disk images that attach and eject in memory.
 final class ComponentWorld: @unchecked Sendable {
+    static let capacity: Int64 = 214_748_364_800
     let config: StorageConfig
     let state = LiveState()
     var failAttach: Set<String> {
@@ -436,6 +444,11 @@ final class ComponentWorld: @unchecked Sendable {
         let attachHook = self.attachHook
         runner = EngineRunner { executable, arguments in
             if let result = extra(executable, arguments) { return result }
+            if arguments.starts(with: ["attach", "-nomount"]), let mount = all.first(where: { $0.imagePath == arguments.last }) {
+                state.attach(mount)
+                state.keepOnlyTheImage(mount)
+                return nil
+            }
             guard executable == "/usr/sbin/diskutil" else {
                 return nil
             }
@@ -446,6 +459,15 @@ final class ComponentWorld: @unchecked Sendable {
                 }
                 state.attach(mount)
                 attachHook.value()
+                return nil
+            }
+            if arguments.starts(with: ["image", "resize", "--size"]), let image = arguments.last {
+                guard (try? state.attachments().attachments(of: image).isEmpty) == true else {
+                    return ProcessResult(exitCode: 35, stdout: "", stderr: "Resource temporarily unavailable")
+                }
+                // Seen with diskutil and hdiutil: the size that the image has already changes nothing inside.
+                let bytes = Int64(arguments[3]) ?? 600_000_000
+                if bytes < 1_000_000_000 || (try? DiskImageTool.capacity(of: image)) != bytes { try? writeCapacity(bytes, of: image) }
                 return nil
             }
             if arguments.first == "eject", let target = arguments.last,
@@ -478,6 +500,8 @@ final class ComponentWorld: @unchecked Sendable {
         actions.ejectPatience = ejectPatience
         actions.diskSiblings = diskSiblings
         if let xcodes { actions.xcodes = xcodes }
+        // A signal that another test sends to this process must not stop a compact.
+        actions.isStopped = { false }
         return actions
     }
 
@@ -488,6 +512,12 @@ final class ComponentWorld: @unchecked Sendable {
 
     func install(_ request: ComponentRequest = .none, dryRun: Bool = false, localData: LocalDataPolicy = .requireChoice) throws -> [String] {
         try actions.install(config: config, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: dryRun, components: request, localData: localData)
+    }
+
+    /// Images that say how large they are, which compact asks. The others are empty folders, because
+    /// many tests look at what the disk has.
+    func giveImagesASize() throws {
+        for mount in ManagedMounts.catalogue(config: config) { try writeCapacity(Self.capacity, of: mount.imagePath) }
     }
 
     func detachAll() {
@@ -514,7 +544,8 @@ final class ComponentWorld: @unchecked Sendable {
 
 final class LiveState: MountStateReading, @unchecked Sendable {
     private let lock = NSLock()
-    private var mounted: [ManagedMount] = []
+    /// A disk keeps its number while others come and go.
+    private var mounted: [(mount: ManagedMount, number: Int)] = []
     private var withoutVolume: Set<String> = []
     private var others: [DiskImageAttachment] = []
 
@@ -528,34 +559,38 @@ final class LiveState: MountStateReading, @unchecked Sendable {
     }
 
     func attach(_ mount: ManagedMount) {
-        lock.withLock { mounted.append(mount) }
+        lock.withLock {
+            withoutVolume.remove(mount.id)
+            let number = (20...).first { number in !mounted.contains { $0.number == number } } ?? 20
+            mounted.append((mount, number))
+        }
     }
 
     func detach(_ mount: ManagedMount) {
-        lock.withLock { mounted.removeAll { $0.id == mount.id } }
+        lock.withLock { mounted.removeAll { $0.mount.id == mount.id } }
     }
 
     /// The one whose image has this whole disk.
     func mount(on device: String) -> ManagedMount? {
-        lock.withLock { mounted.indices.first { device == "/dev/disk\(20 + $0)" }.map { mounted[$0] } }
+        lock.withLock { mounted.first { device == "/dev/disk\($0.number)" }?.mount }
     }
 
     func isMounted(at path: String) -> Bool {
-        lock.withLock { mounted.contains { $0.mountPoint == path } }
+        lock.withLock { mounted.contains { $0.mount.mountPoint == path } }
     }
 
     func mounts() throws -> [MountEntry] {
         lock.withLock {
-            mounted.enumerated().filter { !withoutVolume.contains($0.element.id) }.map { index, mount in
-                MountEntry(device: "/dev/disk\(20 + index)s1", mountPoint: mount.mountPoint, fileSystem: "apfs", ownersIgnored: false)
+            mounted.filter { !withoutVolume.contains($0.mount.id) }.map { mount, number in
+                MountEntry(device: "/dev/disk\(number)s1", mountPoint: mount.mountPoint, fileSystem: "apfs", ownersIgnored: false)
             }
         }
     }
 
     func attachments() throws -> [DiskImageAttachment] {
         lock.withLock {
-            mounted.enumerated().map { index, mount in
-                DiskImageAttachment(imagePath: mount.imagePath, devices: ["/dev/disk\(20 + index)", "/dev/disk\(20 + index)s1"], mountPoints: withoutVolume.contains(mount.id) ? [] : [mount.mountPoint])
+            mounted.map { mount, number in
+                DiskImageAttachment(imagePath: mount.imagePath, devices: ["/dev/disk\(number)", "/dev/disk\(number)s1"], mountPoints: withoutVolume.contains(mount.id) ? [] : [mount.mountPoint])
             } + others
         }
     }

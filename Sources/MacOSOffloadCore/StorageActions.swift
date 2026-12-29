@@ -77,7 +77,7 @@ public struct StorageActions {
                 throw CommandError("devices is not selected in this installation", exitCode: 78)
             }
             if attach {
-                return try actions.mount(managedMount: mount, dryRun: dryRun, rollback: nil)
+                return try actions.mount(managedMount: mount, config: config, dryRun: dryRun, rollback: nil)
             }
             return try actions.unmount(managedMount: mount, dryRun: dryRun, unlock: false)
         }

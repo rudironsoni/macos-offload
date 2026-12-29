@@ -4,7 +4,7 @@ import Foundation
 /// A write-ahead record in the internal home. Derive staging paths from trusted
 /// mount definitions, never from arbitrary filenames in the record.
 struct MountOperation: Codable {
-    enum Kind: String, Codable { case install, uninstall, restore }
+    enum Kind: String, Codable { case install, uninstall, restore, compact }
     let kind: Kind
     let token: UUID
     let root: String
@@ -20,6 +20,8 @@ struct MountOperation: Codable {
     let ids: [String]
     var staged: [String: UInt64] = [:]
     var completed: [String] = []
+    /// What each image can hold, from before a compact made it small.
+    var sizes: [String: ImageSize]?
 
     init(kind: Kind, config: StorageConfig, uuid: String, previous: MountConfiguration?,
          mounts: [ManagedMount], table: [MountEntry], components: [String]? = nil,
@@ -74,6 +76,8 @@ struct MountOperation: Codable {
         guard isRoot, !record.ids.isEmpty,
               Set(record.priorMounts).isSubset(of: record.ids), Set(record.completed).isSubset(of: record.ids),
               Set(record.ids).isSubset(of: known), Set(record.staged.keys).isSubset(of: record.ids),
+              (record.kind == .compact) == (record.sizes != nil),
+              Set((record.sizes ?? [:]).keys).isSubset(of: record.ids),
               record.previous?.volumeUUID == nil || record.previous?.volumeUUID == record.volumeUUID else {
             throw CommandError("invalid journal or incorrect root: \(path(config))", exitCode: 78)
         }
@@ -93,15 +97,12 @@ struct MountOperation: Codable {
     }
 
     func save(_ config: StorageConfig) throws {
-        let url = URL(fileURLWithPath: Self.path(config))
-        try JSONEncoder().encode(self).write(to: url, options: .atomic)
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { throw CommandError("cannot open operation journal") }
-        defer { close(fd) }
-        guard fsync(fd) == 0 else { throw CommandError("cannot sync operation journal") }
+        try MountLifecycleFiles.writeDurably(JSONEncoder().encode(self), to: Self.path(config))
     }
 
+    /// The journal goes last: what the operation wrote or removed next to it is on the disk first.
     func finish(_ config: StorageConfig) throws {
+        try MountLifecycleFiles.syncFolder(of: Self.path(config))
         guard unlink(Self.path(config)) == 0 else { throw CommandError("cannot clear operation journal: \(Self.path(config))") }
     }
 }

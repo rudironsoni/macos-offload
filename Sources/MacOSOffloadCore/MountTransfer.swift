@@ -105,14 +105,14 @@ extension MountActions {
                 try journal.save(config)
                 try fileManager.createDirectory(atPath: backup, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 report("Copy", mount, "to the SSD", of: sources)
-                speed = try speed + StorageTransfer.copy(path, to: backup)
+                speed = try speed + savingOthers(config) { try StorageTransfer.copy(path, to: backup) }
                 try "id=\(mount.id)\nmountPoint=\(path)\nbackup=\(backup)\n".write(toFile: backup + ".manifest", atomically: true, encoding: .utf8)
                 try requireIdle(config, moving: [mount.id])
                 let current = try state.mounts()
                 guard current.entry(at: path) == nil, current.nested(under: path).isEmpty,
                       try StorageTransfer.info(path)?.st_ino == inode else { throw CommandError("source changed: \(path)") }
                 try StorageTransfer.renameExclusive(path, stage)
-                try StorageTransfer.verify(stage, backup)
+                try savingOthers(config) { try StorageTransfer.verify(stage, backup) }
                 try journal.record(mount.id, config: config)
             }
             actions += try reconcileLocked(config: given, dryRun: false, createImages: true, selection: selection) {
@@ -124,12 +124,12 @@ extension MountActions {
                             cleared.append("Replaced the copy that was already in the \(mount.id) image. The new copy has all of its files")
                         }
                         report("Fill the image of", mount, "from that copy", of: sources)
-                        try StorageTransfer.copy(backup, to: mount.mountPoint, intoImage: true)
+                        _ = try savingOthers(config) { try StorageTransfer.copy(backup, to: mount.mountPoint, intoImage: true) }
                         try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
                         _ = try verifiedMountedIDs(mounts: [mount])
                     }
                     let stage = journal.stage(mount)
-                    try StorageTransfer.verify(stage, backup)
+                    try savingOthers(config) { try StorageTransfer.verify(stage, backup) }
                     let copy = policy == .migrate ? mount.mountPoint : backup
                     if let note = StorageTransfer.growthNote(mount.id, source: stage, copy: copy) { growth.append(note) }
                 }
@@ -220,7 +220,7 @@ extension MountActions {
         func work() throws -> [String] {
             try MountOperation.requireClear(given)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
-                throw CommandError("nothing is installed for \(given.home)", exitCode: 78)
+                throw try notInstalled(given)
             }
             let config = try resolvedConfig(given)
             try StorageTransfer.checkAPFS(config.root)
@@ -272,7 +272,7 @@ extension MountActions {
                     journal.staged[mount.id] = try StorageTransfer.info(stage)?.st_ino
                     try journal.save(config)
                     report("Copy", mount, "to this Mac", of: mounts.filter { !$0.readOnlyRuntime })
-                    try StorageTransfer.copy(mount.mountPoint, to: stage, fromImage: true)
+                    _ = try savingOthers(config) { try StorageTransfer.copy(mount.mountPoint, to: stage, fromImage: true) }
                     if let note = StorageTransfer.growthNote(mount.id, source: mount.mountPoint, copy: stage) { plans.append(note) }
                 }
                 try requireRestorable()
@@ -286,7 +286,7 @@ extension MountActions {
                     let path = mount.mountPoint
                     let stage = journal.stage(mount)
                     report("Compare", mount, "with its copy", of: mounts.filter { !$0.readOnlyRuntime })
-                    try StorageTransfer.verify(path, stage, fromImage: true)
+                    try savingOthers(config) { try StorageTransfer.verify(path, stage, fromImage: true) }
                     plans += try unmount(managedMount: mount, dryRun: false)
                     try StorageTransfer.publish(stage, at: path)
                     try journal.record(mount.id, config: config)
@@ -342,38 +342,46 @@ extension MountActions {
         throw CommandError(message, exitCode: (failure as? CommandError)?.exitCode ?? 74)
     }
 
-    public func recover(config: StorageConfig, dryRun: Bool) throws -> [String] {
-        func work() throws -> [String] {
-            let journal = try MountOperation.load(config, relocatedRoot: relocatedRoot)
-            var plans = ["Undo interrupted \(journal.kind.rawValue) for \(journal.ids.joined(separator: ", "))"]
-            if !journal.completed.isEmpty {
-                plans.append("Recorded completed steps for \(journal.completed.joined(separator: ", "))")
+    /// A stopped compact changed nothing that the user chose, so repair ends it too.
+    func recoverCompact(_ config: StorageConfig, dryRun: Bool) throws -> [String] {
+        guard try StorageTransfer.info(MountOperation.path(config)) != nil,
+              let journal = try? MountOperation.load(config, relocatedRoot: relocatedRoot), journal.kind == .compact else { return [] }
+        return try recoverLocked(config, dryRun: dryRun)
+    }
+
+    private func recoverLocked(_ config: StorageConfig, dryRun: Bool) throws -> [String] {
+        let journal = try MountOperation.load(config, relocatedRoot: relocatedRoot)
+        var plans = ["Undo interrupted \(journal.kind.rawValue) for \(journal.ids.joined(separator: ", "))"]
+        if !journal.completed.isEmpty {
+            plans.append("Recorded completed steps for \(journal.completed.joined(separator: ", "))")
+        }
+        let found = try relocatedRoot(saved: journal.identity)
+        // An image can be attached under a name that the disk had before.
+        let target = withEarlierRoots(config.replacingRoot(found ?? journal.root), volumeUUID: journal.volumeUUID)
+        if found == nil, try StorageTransfer.info(target.root) == nil {
+            // The local folders of an install were only moved aside on this Mac.
+            guard journal.kind == .install else {
+                throw CommandError("The SSD is not connected. Connect the SSD to undo the interrupted \(journal.kind.rawValue).", exitCode: 69)
             }
-            let found = try relocatedRoot(saved: journal.identity)
-            // An image can be attached under a name that the disk had before.
-            let target = withEarlierRoots(config.replacingRoot(found ?? journal.root), volumeUUID: journal.volumeUUID)
-            if found == nil, try StorageTransfer.info(target.root) == nil {
-                // The local folders of an install were only moved aside on this Mac.
-                guard journal.kind == .install else {
-                    throw CommandError("The SSD is not connected. Connect the SSD to undo the interrupted \(journal.kind.rawValue).", exitCode: 69)
-                }
-                plans.append("The SSD is not connected. Put the local folders back without the SSD")
-                try requireNothingAttached(journal, target)
-                if dryRun { return plans }
-                try requireIdle(target, moving: journal.ids)
-                return try plans + undo(journal, target, withoutDisk: true)
-            }
-            guard try detectVolume(of: target.root).uuid.caseInsensitiveCompare(journal.volumeUUID) == .orderedSame else {
-                throw CommandError("recovery volume UUID mismatch", exitCode: 78)
-            }
+            plans.append("The SSD is not connected. Put the local folders back without the SSD")
+            try requireNothingAttached(journal, target)
             if dryRun { return plans }
             try requireIdle(target, moving: journal.ids)
-            return try plans + undo(journal, target)
+            return try plans + undo(journal, target, withoutDisk: true)
         }
+        guard try detectVolume(of: target.root).uuid.caseInsensitiveCompare(journal.volumeUUID) == .orderedSame else {
+            throw CommandError("recovery volume UUID mismatch", exitCode: 78)
+        }
+        if dryRun { return plans }
+        if journal.kind != .compact { try requireIdle(target, moving: journal.ids) }
+        return try plans + undo(journal, target)
+    }
+
+    public func recover(config: StorageConfig, dryRun: Bool) throws -> [String] {
         func workAndResume() throws -> [String] {
-            // A compact and an eject have no journal.
+            // An eject has no journal.
             let onlyAgents = try StorageTransfer.info(MountOperation.path(config)) == nil && !resumeLegacyAgents(config, dryRun: true).isEmpty
-            return try (onlyAgents ? [] : work()) + resumeLegacyAgents(config, dryRun: dryRun)
+            return try (onlyAgents ? [] : recoverLocked(config, dryRun: dryRun)) + resumeLegacyAgents(config, dryRun: dryRun)
         }
         return try dryRun ? workAndResume() : MountLifecycleFiles.withLock(config: config, fileManager: fileManager, operation: workAndResume)
     }
@@ -405,6 +413,11 @@ extension MountActions {
                   PathMatching.same(current.rootPath, expectedRoot) else {
                 throw CommandError("installation changed during recovery. Check the saved root and volume UUID.", exitCode: 78)
             }
+        }
+        if journal.kind == .compact {
+            let end = finishCompact(journal, config: config)
+            guard end.problems.isEmpty else { throw CommandError((end.problems + end.notes).joined(separator: "\n"), exitCode: 75) }
+            return end.notes.isEmpty ? ["The images have their old size again."] : end.notes
         }
         let mounts = Components.mounts(ids: journal.ids, config: config)
         var notes: [String] = []
@@ -479,7 +492,7 @@ extension MountActions {
         if journal.previous != nil, journal.kind != .install, !journal.priorMounts.isEmpty {
             let prior = Components.mounts(ids: journal.priorMounts, config: config)
             for mount in prior {
-                _ = try self.mount(managedMount: mount, dryRun: false, rollback: nil)
+                _ = try self.mount(managedMount: mount, config: config, dryRun: false, rollback: nil)
             }
             _ = try verifiedMountedIDs(mounts: prior)
         }

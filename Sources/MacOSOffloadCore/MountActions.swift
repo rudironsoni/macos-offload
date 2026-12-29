@@ -44,11 +44,12 @@ public struct MountActions {
     let runner: CommandRunning
     let fileManager: FileManager
     let state: MountStateReading
-    private let images: DiskImageTool
+    let images: DiskImageTool
     private let releaser: ImageReleasing
     let release: ManagedRelease
     let reserve: SpaceReserve
     let probe: MountProbing
+    let logger = Logger(subsystem: "io.github.rudironsoni.macos-offload", category: "mount-agent")
     /// The used bytes of the volume at a mount point. Nil when none is mounted there.
     var volumeUse: @Sendable (String) -> Int64? = VolumeUse.used
     var writeProbe: @Sendable (MountEntry) throws -> Void = WriteProbe.run
@@ -65,6 +66,11 @@ public struct MountActions {
     var onForcedRelease: (@Sendable (DiskImageAttachment) -> Void)?
     /// Called before each long copy.
     public var onStep: (@Sendable (String) -> Void)?
+    var syncer: VolumeSyncing = SystemVolumeSyncer()
+    /// How often the images that stay mounted are saved during long work.
+    var saveInterval: TimeInterval = 1
+    /// Whether the user wants to stop, while Ctrl-C is held.
+    var isStopped: @Sendable () -> Bool = { InterruptHold.isPending }
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),
@@ -112,10 +118,14 @@ public struct MountActions {
             )
         }
         let work = {
+            let resumed = try recoverCompact(config, dryRun: dryRun)
+            if dryRun, !resumed.isEmpty { return resumed + ["Then run mounts repair again to see the rest of the plan"] }
             try MountOperation.requireClear(config)
             try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
             let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager)
             let plan = try installTarget(request, config: config, installed: saved?.components ?? [])
+            // A new list without them would make everybody forget images that are still attached.
+            if let missing = try missingSavedState(config), !Set(missing.images.map(\.id)).isSubset(of: plan.target) { throw missing.error }
             // Without a saved install, repair would install the default components, not the chosen ones.
             let next = saved == nil ? "the same macos-offload command again" : "macos-offload mounts repair --load"
             for mount in Components.mounts(ids: plan.target, config: config) {
@@ -170,7 +180,7 @@ public struct MountActions {
             }
             do {
                 _ = try launchers.install(toolPath, dryRun: true, undo: &undo)
-                return try plan.notes + installWithData(config: config, selection: selection, policy: localData, agent: agent,
+                return try resumed + plan.notes + installWithData(config: config, selection: selection, policy: localData, agent: agent,
                                                        agentWasLoaded: wasLoaded, dryRun: dryRun, committed: interrupts.release) {
                     let setup = try beforeCommit()
                     let scripts = try launchers.install(toolPath, dryRun: dryRun, undo: &undo)
@@ -260,6 +270,9 @@ public struct MountActions {
     ) throws -> [String] {
         let work = {
             try MountOperation.requireClear(config)
+            // This saves the three of an old version. Never forget anything else that is there.
+            if let missing = try missingSavedState(config), missing.isMoreThanClassic { throw missing.error }
+            if !dryRun { try forgetDamage(config) }
             let actions = try reconcileLocked(config: config, dryRun: dryRun, createImages: createImages, selection: nil)
             if !dryRun { try requireFolders(config) }
             return actions
@@ -579,7 +592,9 @@ public struct MountActions {
                 if dryRun {
                     actions.append("release \(managedMountPoints.joined(separator: ", ")) if it no longer answers")
                 } else if managedMountPoints.allSatisfy({ probe.isDead(mountPoint: $0) }) {
-                    for mount in managedMounts where managedMountPoints.contains(where: { PathMatching.same($0, mount.mountPoint) }) {
+                    let dead = managedMounts.filter { mount in managedMountPoints.contains { PathMatching.same($0, mount.mountPoint) } }
+                    markForCheck(dead, config: config)
+                    for mount in dead {
                         try stopZombies(in: mount, attachment: attachment)
                     }
                     guard try state.attachments().contains(attachment) else { continue }
@@ -669,7 +684,7 @@ public struct MountActions {
         let work: () throws -> [String] = {
             try MountOperation.requireClear(given)
             guard let saved = try MountLifecycleFiles.loadConfiguration(config: given, fileManager: fileManager) else {
-                throw CommandError("nothing is installed for \(given.home)", exitCode: 78)
+                throw try notInstalled(given)
             }
             let installed = try Components.installedIDs(saved: saved)
             // Checks the names. The profile is irrelevant here, so every tier may be named.
@@ -692,21 +707,16 @@ public struct MountActions {
             let config = try uninstallConfig(given, dryRun: dryRun)
             if !dryRun, named.contains("xcode-apps") { try XcodesSettings(config: config, runner: runner).requireRemovable() }
             var journal = try beginRemoval(config: config, ids: named, dryRun: dryRun)
-            var actions: [String] = []
-            var removed: [String] = []
-            var firstFailure: Error?
-            let order = Components.mounts(ids: named, config: config).detachOrder.map(\.id)
-            for id in order + named.filter({ !order.contains($0) }) {
-                if firstFailure != nil && ["xcode-apps","runtimes","runtime-image"].contains(id) { continue }
+            let mounts = Components.mounts(ids: named, config: config).detachOrder
+            let result = unmount(mounts, dryRun: dryRun) { try journal?.record($0, config: config) }
+            var actions = result.actions
+            var firstFailure = result.first
+            var removed = mounts.map(\.id).filter { result.failures[$0] == nil }
+            for id in named where !mounts.contains(where: { $0.id == id }) {
                 do {
-                    for managedMount in Components.mounts(ids: [id], config: config) {
-                        actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
-                    }
-                    removed.append(id)
                     try journal?.record(id, config: config)
-                } catch {
-                    firstFailure = firstFailure ?? error
-                }
+                    removed.append(id)
+                } catch { firstFailure = firstFailure ?? error }
             }
             let left = leftBehind(removed, config, saved)
             if !dryRun, !removed.isEmpty {
@@ -761,6 +771,10 @@ public struct MountActions {
             }
         }
         let work = {
+            if scope != .system {
+                try MountOperation.requireClear(config)
+                if let missing = try missingSavedState(config) { throw missing.error }
+            }
             if !dryRun, scope != .system, !unload, try agentIsLoaded(config: config) {
                 throw CommandError("the mount agent is loaded. Run mounts uninstall --scope user --unload", exitCode: 78)
             }
@@ -867,7 +881,7 @@ public struct MountActions {
 
     func uninstallLocked(
         config given: StorageConfig, scope: LaunchdScope, unload: Bool, dryRun: Bool,
-        alreadyDetached: Bool = false, didDetach: (String) throws -> Void = { _ in }
+        alreadyDetached: Bool = false, didDetach: @escaping (String) throws -> Void = { _ in }
     ) throws -> [String] {
         let config = try scope == .system ? given : uninstallConfig(given, dryRun: dryRun)
         var actions: [String] = []
@@ -877,19 +891,17 @@ public struct MountActions {
             if loaded && !unload {
                 throw CommandError("the mount agent is loaded. Run mounts uninstall --scope user --unload", exitCode: 78)
             }
-            // Attempt every mount, but keep the agent and records if any eject fails.
-            var firstFailure: Error?
-            for managedMount in try ManagedMounts.installed(config: config, fileManager: fileManager).detachOrder where !alreadyDetached {
-                if firstFailure != nil && (managedMount.isRuntime || managedMount.id == "xcode-apps") { continue }
-                do {
-                    actions.append(contentsOf: try unmount(managedMount: managedMount, dryRun: dryRun))
-                    try didDetach(managedMount.id)
-                } catch {
-                    firstFailure = firstFailure ?? error
+            if !alreadyDetached {
+                // Attempts every mount, but keeps the agent and records if any stays.
+                var mounts = try ManagedMounts.installed(config: config, fileManager: fileManager)
+                if try MountLifecycleFiles.loadConfiguration(config: config, fileManager: fileManager) == nil {
+                    // MissingSavedState found nothing of this home, so what is attached is of another one.
+                    let attached = try state.attachments()
+                    mounts.removeAll { !attached.attachments(of: $0, probe: probe).isEmpty }
                 }
-            }
-            if let firstFailure {
-                throw firstFailure
+                let result = unmount(mounts, dryRun: dryRun, closed: didDetach)
+                if let failure = result.first { throw failure }
+                actions += result.actions
             }
             if unload {
                 actions.append("launchctl bootout \(agentTarget(config))")
@@ -945,6 +957,11 @@ public struct MountActions {
         do {
             try MountOperation.requireClear(config)
             let statuses = try componentStatuses(config: config)
+            // Images that cannot be listed have a check of their own.
+            if let missing = try? missingSavedState(config) {
+                return MountStatusReport(checks: [missing.check] + localChecks(config: config),
+                                         lifecycle: MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager), components: statuses)
+            }
             var unavailable: [String] = []
             var lifecycle = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)
             let current: StorageConfig
@@ -1224,7 +1241,8 @@ public struct MountActions {
                     try Components.refuseLink(at: mount.mountPoint, below: config.home)
                     try validateMountPaths(mount)
                     try requireImage(mount)
-                    actions += try self.mount(managedMount: mount, dryRun: dryRun, rollback: nil, onAttach: onAttach)
+                    try requireNoKnownDamage(mount, config: config)
+                    actions += try self.mount(managedMount: mount, config: config, dryRun: dryRun, rollback: nil, onAttach: onAttach)
                 } catch {
                     try PowerWindow.check()
                     onFailure(mount, error)
@@ -1245,6 +1263,7 @@ public struct MountActions {
             try PowerWindow.check()
             actions += try mount(
                 managedMount: managedMount,
+                config: config,
                 dryRun: dryRun,
                 rollback: rollback,
                 onAttach: onAttach
@@ -1487,7 +1506,10 @@ public struct MountActions {
             snapshot.lastSleep = history
         }
         snapshot.attachedRoots = attachedRoots(for: snapshot, previous: previous?.knownRoots)
-        if let previous, previous.lastSleep == snapshot.lastSleep,
+        snapshot.unchecked = previous?.unchecked
+        // The next connection of the disk asks again.
+        snapshot.damaged = snapshot.state == .waitingForVolume ? nil : previous?.damaged
+        if let previous, previous.damaged == snapshot.damaged, previous.lastSleep == snapshot.lastSleep,
            previous.verifiedEjectionAt == snapshot.verifiedEjectionAt, previous.failures == snapshot.failures,
            previous.state == snapshot.state,
            previous.rootPath == snapshot.rootPath,
@@ -1537,6 +1559,7 @@ public struct MountActions {
 
     func mount(
         managedMount: ManagedMount,
+        config: StorageConfig,
         dryRun: Bool,
         rollback: AdditionRollback?,
         onAttach: (String) -> Void = { _ in }
@@ -1579,6 +1602,7 @@ public struct MountActions {
                     exitCode: 78
                 )
             }
+            markForCheck([managedMount], config: config)
             for occupant in occupants {
                 try stopZombies(in: managedMount, attachment: occupant)
                 guard try state.attachments().contains(occupant) else { continue }
@@ -1609,6 +1633,7 @@ public struct MountActions {
                 rollback: rollback
             )
         )
+        actions += try checkAfterLoss(managedMount, config: config, dryRun: dryRun)
         let command = images.attachCommand(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime)
         actions.append(command.map(\.shellQuoted).joined(separator: " "))
         if !dryRun {
@@ -1672,12 +1697,11 @@ public struct MountActions {
         } catch {
             // CoreSimulator can no longer read the set. Do not trap a dead image
             // indefinitely or try an unscoped shutdown against another set.
-            let logger = Logger(subsystem: "io.github.rudironsoni.macos-offload", category: "mount-agent")
             logger.error("dead device set shutdown failed: \(describe(error), privacy: .public)")
         }
     }
 
-    private func eject(_ attachment: DiskImageAttachment, force: Bool, dryRun: Bool) throws -> [String] {
+    func eject(_ attachment: DiskImageAttachment, force: Bool, dryRun: Bool) throws -> [String] {
         guard let device = attachment.wholeDisk ?? attachment.devices.first else {
             throw CommandError("attached image has no device to eject: \(attachment.imagePath)", exitCode: 70)
         }
@@ -1711,6 +1735,42 @@ public struct MountActions {
         if !dryRun { try release.release(managedMount, deadline: .now + .seconds(ejectPatience)) }
         let plan = releaser.plan(attachment, device: attachment.wholeDisk ?? "", at: managedMount.mountPoint, force: false)
         return [plan] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
+    }
+
+    /// Closes a group with the engine and attempts every image. `closed` gets the id of each one that
+    /// is gone, at once, while this call waits. Returns the first failure.
+    func unmount(
+        _ mounts: [ManagedMount], dryRun: Bool, unlock: Bool = true, closed: @escaping (String) throws -> Void = { _ in }
+    ) -> (actions: [String], failures: [String: Error], first: Error?) {
+        let mounts = mounts.detachOrder
+        let group = GroupClose()
+        // Says what will happen, and refuses what is not ours, before anything is closed.
+        for mount in mounts {
+            group.run(mount.id) { try unmount(managedMount: mount, dryRun: true, unlock: false) }
+        }
+        // The engine does not see a refused folder, so its rule about what simulators use is kept here too.
+        if mounts.contains(where: { $0.isDeviceSet && group.failures[$0.id] != nil }) {
+            for mount in mounts where mount.isUsedBySimulators && group.failures[mount.id] == nil {
+                group.run(mount.id) { throw ManagedRelease.isNeeded(mount) }
+            }
+        }
+        let ready = mounts.filter { group.failures[$0.id] == nil }
+        if dryRun {
+            for mount in ready where unlock { group.run(mount.id) { try unlockMountpoint(mount, dryRun: true) } }
+        } else {
+            let finish: (ManagedRelease.Outcome) -> Void = { outcome in
+                group.run(outcome.id) {
+                    if let error = outcome.error { throw error }
+                    let mount = ready.first { $0.id == outcome.id }
+                    let lines = try mount.map { unlock ? try unlockMountpoint($0, dryRun: false) : [] } ?? []
+                    try closed(outcome.id)
+                    return lines
+                }
+            }
+            let callback = WhileWaiting(call: finish)
+            _ = release.release(ready, patience: .seconds(ejectPatience)) { callback.call($0) }
+        }
+        return (mounts.flatMap { group.lines[$0.id] ?? [] }, group.failures, mounts.compactMap { group.failures[$0.id] }.first)
     }
 
     /// On a folder that did not exist before the install. The mounted image hides it.
@@ -1968,7 +2028,7 @@ public struct MountActions {
             : DoctorCheck(.fail, label, detail: path)
     }
 
-    private func rejectSymlink(_ path: String) throws {
+    func rejectSymlink(_ path: String) throws {
         if let marker = path.range(of: "/Library/Developer/", options: .backwards) ?? path.range(of: "/Library/Caches/", options: .backwards) {
             let home = String(path[..<marker.lowerBound])
             try Components.refuseLink(at: (path as NSString).deletingLastPathComponent, below: home)
@@ -2014,4 +2074,19 @@ public struct MountActions {
     func describe(_ error: Error) -> String {
         (error as? CommandError)?.message ?? error.localizedDescription
     }
+}
+
+private final class GroupClose {
+    private(set) var lines: [String: [String]] = [:]
+    private(set) var failures: [String: Error] = [:]
+
+    func run(_ id: String, _ work: () throws -> [String]) {
+        do { lines[id, default: []] += try work() } catch { failures[id] = failures[id] ?? error }
+    }
+}
+
+/// The engine calls one at a time, and its caller waits until the last call is over. So what this
+/// captures never runs twice at once.
+struct WhileWaiting: @unchecked Sendable {
+    let call: (ManagedRelease.Outcome) -> Void
 }

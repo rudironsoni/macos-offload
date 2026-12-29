@@ -10,7 +10,25 @@ final class InterruptHold {
     nonisolated(unsafe) private static var holds = 0
     nonisolated(unsafe) private static var previous: [(signal: Int32, action: sigaction)] = []
     nonisolated(unsafe) private static var queue: Int32 = -1
+    nonisolated(unsafe) private static var arrived: Set<Int32> = []
     private var active = false
+
+    /// Somebody asked us to stop, and that waits for `release`.
+    static var isPending: Bool {
+        lock.withLock {
+            collect()
+            return !arrived.isEmpty
+        }
+    }
+
+    /// Reading the kqueue empties it, so what it had is kept here.
+    private static func collect() {
+        guard queue >= 0 else { return }
+        var events = signals.map { _ in Darwin.kevent() }
+        var now = timespec()
+        let count = kevent(queue, nil, 0, &events, Int32(events.count), &now)
+        arrived.formUnion(events.prefix(Int(max(0, count))).map { Int32($0.ident) })
+    }
 
     func begin() {
         guard !active else { return }
@@ -40,7 +58,7 @@ final class InterruptHold {
     func release() {
         guard active else { return }
         active = false
-        let arrived: [Int32] = Self.lock.withLock {
+        let late: Set<Int32> = Self.lock.withLock {
             Self.holds -= 1
             guard Self.holds == 0, Self.queue >= 0 else { return [] }
             for (signal, action) in Self.previous {
@@ -48,14 +66,13 @@ final class InterruptHold {
                 sigaction(signal, &action, nil)
             }
             Self.previous = []
-            var events = Self.signals.map { _ in Darwin.kevent() }
-            var now = timespec()
-            let count = kevent(Self.queue, nil, 0, &events, Int32(events.count), &now)
+            Self.collect()
             close(Self.queue)
             Self.queue = -1
-            return events.prefix(Int(max(0, count))).map { Int32($0.ident) }
+            defer { Self.arrived = [] }
+            return Self.arrived
         }
-        for signal in arrived { kill(getpid(), signal) }
+        for signal in late { kill(getpid(), signal) }
     }
 
     /// For tests that install their own handler: no hold may save or restore handlers meanwhile.
