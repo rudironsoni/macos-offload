@@ -19,9 +19,10 @@ hdiutil create -quiet -size 40g -type SPARSEBUNDLE -fs APFS -volname ProbeIn "$W
 for f in cold hot dirty; do dd if=/dev/urandom of="$folder/$f" bs=1m count=30 2>/dev/null; done; cp "$P" "$folder/run"
 if [ "$1" = simulator ]; then
   xcode=/Applications/Xcode_26.6.app; sudo xcode-select -s $xcode
-  read -r bundle id < <(xcrun simctl list runtimes -j | python3 -c 'import json,sys; r=[r for r in json.load(sys.stdin)["runtimes"] if ".iOS-" in r["identifier"]][0]; print(r["bundlePath"], r["identifier"])')
+  IFS=$'\t' read -r bundle id < <(xcrun simctl list runtimes -j | python3 -c 'import json,sys; r=[r for r in json.load(sys.stdin)["runtimes"] if ".iOS-" in r["identifier"]][0]; print(r["bundlePath"], r["identifier"], sep="\t")')
   uuid=$(xcrun simctl runtime list -j | python3 -c 'import json,sys; print(*[i for i, r in json.load(sys.stdin).items() if r["runtimeIdentifier"]==sys.argv[1]])' "$id")
-  echo "$bundle $id $uuid"; time ditto "$bundle" "$folder/$(basename "$bundle")"
+  echo "$bundle | $id | $uuid"; [ -d "$bundle" ] && [ -n "$uuid" ] || exit 1
+  time ditto "$bundle" "$folder/$(basename "$bundle")" || exit 1
   xcrun simctl runtime delete "$uuid"; sleep 15
   launchctl kill SIGTERM "user/$(id -u)/com.apple.CoreSimulator.CoreSimulatorService"; sleep 5
   udid=$(xcrun simctl create Try com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$id") || exit 1

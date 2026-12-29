@@ -12,7 +12,7 @@ jobs:
       matrix:
         mode: [synthetic, simulator]
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v7.0.0
       - run: bash scripts/probe-dead.sh ${{ matrix.mode }}
