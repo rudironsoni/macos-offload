@@ -380,7 +380,7 @@ macos-offload mounts compact --detach --only device-support --dry-run
 
 Omit `--dry-run` to run it. The command detaches the image, makes it as small as its files allow for a moment, compacts it, gives it its old size back and mounts it again. It says how much was freed. Without `--only`, it takes every installed writable image. Without `--detach`, it refuses to start if a selected image is attached. It never forces a detach, and it refuses a missing or linked image or one on a different volume.
 
-Compaction has no time limit, and a large image can take hours. The images that stay mounted are still saved every second. The old sizes are written to a journal first. After Ctrl-C the command puts the sizes back before it stops. After a crash or an unplug, connect the SSD and run `macos-offload mounts recover`, or `macos-offload mounts repair`.
+Compaction has no time limit, and a large image can take hours. The images that stay mounted are still saved every second. The old sizes are written to a journal first. After Ctrl-C the command puts the sizes back before it stops. After a crash or an unplug, connect the SSD and run `macos-offload mounts recover`, or `macos-offload mounts repair`. If the command was ended with `kill -9`, a helper of macOS can keep the image open. Recovery then names it and prints the command that ends it. An almost empty image can keep up to about 440 MB.
 
 ### The agent, updates and privacy
 
