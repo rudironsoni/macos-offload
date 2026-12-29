@@ -208,7 +208,7 @@ func newRuntimesAreDownloadedByXcodeItself(_ version: String, _ platform: String
     let done = try tool.download(version, config: config, runtime: true, dryRun: false, cache: bin, freeBytes: { _ in .max })
     let call = try #require(calls.value.first)
     #expect(call.0 == "/usr/bin/xcodebuild")
-    #expect(call.1.prefix(3) == ["-downloadPlatform", platform, "-exportPath"] && call.1.suffix(2) == ["-buildVersion", number])
+    #expect(call.1.prefix(3) == ["-downloadPlatform", platform, "-exportPath"] && Array(call.1[4...]) == ["-buildVersion", number] + (number.hasPrefix("26") ? ["-architectureVariant", "arm64"] : []))
     #expect(call.1[3].hasPrefix(config.runtimeInstallers + "/"))
     // Apple's tool signs in and keeps its settings as always. Only its temporary files move.
     #expect(call.2["TMPDIR"] == config.tmp + "/" && call.2["HOME"] == "/Users/someone")
@@ -485,6 +485,28 @@ private final class WaitingFiles: FileManager, @unchecked Sendable {
     let count = syncer.synced.count
     usleep(50_000)
     #expect(syncer.synced.count == count)
+}
+
+/// The folder that `xcodebuild -downloadPlatform` writes.
+@Test func theFolderFromXcodeIsImportedByTheImageInIt() throws {
+    let world = try ComponentWorld()
+    let c = world.config
+    _ = try world.install(ComponentRequest(profile: .yolo, only: ["archives"]))
+    try FileManager.default.removeItem(atPath: c.runtimeInstallers + "/Runtime.dmg")
+    let bundle = c.home + "/iOS.exportedBundle", folder = bundle + "/AssetData/Restore"
+    try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+    let tool = XcodesCompatibilityActions(runner: world.runner)
+    // No image, and an image that is only a link.
+    let outside = c.home + "/Other.dmg"
+    try "other".write(toFile: outside, atomically: true, encoding: .utf8)
+    for _ in 0..<2 {
+        let error = #expect(throws: CommandError.self) { try tool.importRuntime(bundle, config: c, dryRun: false) }
+        #expect(error?.message.contains("exactly one") == true, "\(error?.message ?? "")")
+        try? FileManager.default.createSymbolicLink(atPath: folder + "/Link.dmg", withDestinationPath: outside)
+    }
+    try "new".write(toFile: folder + "/Apple.dmg", atomically: true, encoding: .utf8)
+    _ = try tool.importRuntime(bundle, config: c, dryRun: false)
+    #expect(try String(contentsOfFile: c.runtimeInstallers + "/Runtime.dmg", encoding: .utf8) == "new")
 }
 
 @Test func theStoredRuntimeImageIsNotImportedOverItself() throws {

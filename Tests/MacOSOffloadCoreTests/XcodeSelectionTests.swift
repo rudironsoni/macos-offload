@@ -468,23 +468,35 @@ private func downloading(_ mac: Mac, writes names: [String], free: @escaping (St
     try xcode(mac.apps + "/Xcode.app")
     return try mac.tool { _, args, _ in
         started.update { $0 += 1 }
-        for name in names { try Data().write(to: URL(fileURLWithPath: args[3] + "/" + name)) }
+        for name in names {
+            let file = URL(fileURLWithPath: args[3] + "/" + name)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: file)
+        }
         return 0
     }.download("iOS 26.0", config: mac.config, runtime: true, dryRun: dryRun, freeBytes: { free($0) }).joined(separator: "\n")
 }
 
 @Test func aRuntimeDownloadWithoutAnInstallerIsAnError() throws {
-    for names in [["iOS.exportedBundle", "notes.txt"], []] {
+    for names in [["iOS.exportedBundle/Info.plist", "notes.txt"], ["iOS.exportedBundle/A.dmg", "iOS.exportedBundle/B.dmg"], []] {
         let mac = try Mac()
         let error = #expect(throws: CommandError.self) { try downloading(mac, writes: names) }
         let text = error?.message ?? ""
         #expect(text.contains("no installer") && text.contains(mac.config.runtimeInstallers), "\(text)")
         #expect(text.contains("Xcode > Settings > Components") && !text.contains("-importPlatform"), "\(text)")
-        for name in names { #expect(text.contains(name), "\(name)") }
+        for name in names { #expect(text.contains(name.split(separator: "/")[0]), "\(name)") }
     }
-    let text = try downloading(try Mac(), writes: ["iOS.dmg", "iOS.exportedBundle"])
-    #expect(text.contains("iOS.exportedBundle") && text.contains("/iOS.dmg"))
+    let text = try downloading(try Mac(), writes: ["iOS.dmg", "notes.txt"])
+    #expect(text.contains("notes.txt") && text.contains("/iOS.dmg"))
     #expect(text.components(separatedBy: "-importPlatform").count == 3, "one for the .dmg and one in the general hint")
+}
+
+/// Since Xcode 26, Apple's tool writes a folder with the image somewhere inside.
+@Test func aRuntimeDownloadFindsTheImageInTheFolderThatXcodeWrites() throws {
+    let bundle = "iphonesimulator_26.0_23A1.exportedBundle", image = bundle + "/AssetData/Restore/Apple.dmg"
+    let text = try downloading(try Mac(), writes: [image, bundle + "/Info.plist"])
+    #expect(text.contains("runtime-import ") && text.contains("/" + image), "\(text)")
+    #expect(!text.contains("not an installer"), "\(text)")
 }
 
 @Test func aRuntimeDownloadChecksTheSpaceOfThisMac() throws {

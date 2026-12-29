@@ -87,6 +87,24 @@ extension XcodesCompatibilityActions {
         return (platform, words[1])
     }
 
+    /// From 26 on Apple has two downloads of a runtime, and without this it answers "not available".
+    private static func variant(_ number: String) -> [String] {
+        (number.split(separator: ".").first.flatMap { Int($0) } ?? 0) >= 26 ? ["-architectureVariant", "arm64"] : []
+    }
+
+    /// The path below `folder` of the image that Apple's tool exported: the file itself, or since Xcode 26
+    /// the only one in an `.exportedBundle`. Nil when there is none, or more than one.
+    private func exportedImage(_ name: String, in folder: String) throws -> String? {
+        func isImage(_ path: String) throws -> Bool {
+            try path.lowercased().hasSuffix(".dmg") && StorageTransfer.info(folder + "/" + path).map { $0.st_mode & S_IFMT == S_IFREG } == true
+        }
+        if try isImage(name) { return name }
+        guard name.hasSuffix(".exportedBundle"), try StorageTransfer.info(folder + "/" + name).map({ $0.st_mode & S_IFMT == S_IFDIR }) == true else { return nil }
+        // subpaths does not follow links.
+        let images = try fileManager.subpathsOfDirectory(atPath: folder + "/" + name).map { name + "/" + $0 }.filter(isImage)
+        return images.count == 1 ? images[0] : nil
+    }
+
     public func download(_ version: String, config given: StorageConfig, runtime: Bool, dryRun: Bool,
                          cache: String = Self.downloadCache,
                          freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes) throws -> [String] {
@@ -108,7 +126,7 @@ extension XcodesCompatibilityActions {
         let developer = apple == nil ? nil : developerFolder(config)
         if apple != nil, developer == nil { throw LocalXcode.notFound }
         let target = parent + "/" + UUID().uuidString
-        let xcodebuild = apple.map { ["-downloadPlatform", $0.platform, "-exportPath", target, "-buildVersion", $0.number] } ?? []
+        let xcodebuild = apple.map { ["-downloadPlatform", $0.platform, "-exportPath", target, "-buildVersion", $0.number] + Self.variant($0.number) } ?? []
         var warning: String?
         if apple == nil, findExecutable("aria2c") == nil {
             warning = "Without aria2, xcodes keeps the running download on the internal disk in \(cache). To download straight to the SSD: brew install aria2"
@@ -173,11 +191,9 @@ extension XcodesCompatibilityActions {
     /// The next steps for a downloaded runtime. Without an installer that this tool knows there are none.
     private func runtimeResult(_ target: String, _ version: String, _ config: StorageConfig) throws -> [String] {
         let files = try StorageTransfer.entries(target).sorted()
-        let images = files.filter { name in
-            guard name.lowercased().hasSuffix(".dmg"), let node = (try? StorageTransfer.info(target + "/" + name)).flatMap({ $0 }) else { return false }
-            return node.st_mode & S_IFMT == S_IFREG
-        }
-        let others = files.filter { !images.contains($0) }
+        let found = try files.map { ($0, try exportedImage($0, in: target)) }
+        let images = found.compactMap(\.1)
+        let others = found.filter { $0.1 == nil }.map(\.0)
         guard !images.isEmpty else {
             var found = "The folder is empty and was removed."
             if files.isEmpty { rmdir(target) } else {
@@ -295,11 +311,22 @@ extension XcodesCompatibilityActions {
     }
 
     public func importRuntime(_ source: String, config given: StorageConfig, dryRun: Bool) throws -> [String] {
-        let path = URL(fileURLWithPath: source).standardizedFileURL.path
+        var path = URL(fileURLWithPath: source).standardizedFileURL.path
+        if path.hasSuffix(".exportedBundle"), try StorageTransfer.info(path) != nil {
+            let folder = (path as NSString).deletingLastPathComponent
+            guard let image = try exportedImage((path as NSString).lastPathComponent, in: folder) else {
+                throw CommandError("expected exactly one installer (.dmg) in \(path)", exitCode: 64)
+            }
+            path = folder + "/" + image
+        }
+        return try importRuntime(at: path, config: given, dryRun: dryRun)
+    }
+
+    private func importRuntime(at path: String, config given: StorageConfig, dryRun: Bool) throws -> [String] {
         guard let node = try StorageTransfer.info(path) else { throw CommandError("missing runtime: \(path)") }
         let image = path.lowercased().hasSuffix(".dmg") && node.st_mode & S_IFMT == S_IFREG
         guard image || (path.hasSuffix(".simruntime") && node.st_mode & S_IFMT == S_IFDIR) else {
-            throw CommandError("supply a regular DMG or a .simruntime directory, without symlinks", exitCode: 64)
+            throw CommandError("supply a regular DMG, the .exportedBundle that Xcode downloads or a .simruntime directory, without symlinks", exitCode: 64)
         }
         if !image, let part = try StorageTransfer.unreadable(path) {
             throw CommandError("macOS does not let you read \(part), so this folder cannot be copied completely. "
