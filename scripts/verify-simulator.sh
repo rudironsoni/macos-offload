@@ -21,13 +21,20 @@ mkdir -p "$ssd"
 step() { echo "==> $* (${SECONDS}s)"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 wait_for() { # seconds, description, command
-  local end=$((SECONDS + $1)) what=$2; shift 2
+  local start=$SECONDS end=$((SECONDS + $1)) what=$2; shift 2
   until "$@"; do [ $SECONDS -lt $end ] || fail "$what"; sleep 1; done
+  echo "    waited $((SECONDS - start)) s, or else: $what"
 }
 mounted() { mount | grep -Fq " on $devices ("; }
 unmounted() { ! mounted; }
 connect() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$ssd" "$disk"; }
 agent_log() { log show --last 10m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | tail -n 60 || true; }
+# What the agent did in this step, and whether the machine itself is slow.
+explain() { # how far back
+  uptime
+  ps -Aceo %cpu,etime,comm -r | sed -n 1,6p
+  log show --last "$1" --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | cut -c1-300 | tail -n 40 || true
+}
 report() {
   result=$?
   trap - EXIT
@@ -128,12 +135,15 @@ xcrun simctl bootstatus "$udid" -b
 sleep 6
 hdiutil detach -quiet -force "$ssd"
 wait_for 180 "the dead simulator folder was not released" unmounted
+explain 4m
 if (echo stray >"$devices/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
 if xcrun simctl boot "$udid" 2>"$work/absent"; then fail "a simulator started without the disk"; fi
 cat "$work/absent"
 
 step "reconnect and use the same simulator again"
+start=$SECONDS
 connect
+echo "    attached the disk in $((SECONDS - start)) s"
 wait_for 180 "the simulator folder did not come back" mounted
 listed() { xcrun simctl list devices 2>/dev/null | grep -Fq "$udid"; }
 wait_for 60 "the simulator is not listed after reconnecting" listed
@@ -141,6 +151,7 @@ wait_for 60 "status is not ready" "$bin" mounts status
 # macOS 26 keeps the simulator running on the dead disk, where its data is lost. The agent stops it.
 stopped() { xcrun simctl list devices 2>/dev/null | grep -F "$udid" | grep -Fq "(Shutdown)"; }
 wait_for 90 "the simulator from before the unplug still runs" stopped
+explain 8m
 xcrun simctl bootstatus "$udid" -b
 xcrun simctl launch "$udid" "$bundle"
 wait_for 60 "the app lost its data" launches 2
