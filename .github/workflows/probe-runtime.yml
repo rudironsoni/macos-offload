@@ -10,9 +10,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [delete, keep]
-    runs-on: xcode-27
+        include:
+          - {os: xcode-27, xcode: /Applications/Xcode_27.2.app, build: 24B8117, id: iOS-27-2}
+          - {os: macos-26, xcode: /Applications/Xcode_26.6.app, build: 23F77, id: iOS-26-5}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.0
-      - run: bash scripts/probe-runtime.sh ${{ matrix.part }}
+      - run: bash scripts/probe-runtime.sh ${{ matrix.xcode }} ${{ matrix.build }} ${{ matrix.id }}
