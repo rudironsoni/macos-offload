@@ -115,8 +115,12 @@ else
   mounted() { mount | grep -Fq " on $mounts ("; }
   step "find Apple's runtime"
   xcrun simctl runtime list
-  source=$(find /Library/Developer/CoreSimulator/Volumes -maxdepth 8 -name 'iOS*.simruntime' -type d -prune 2>/dev/null | sort | tail -1)
-  [ -n "$source" ] || fail "no iOS runtime on this machine"
+  # The one that the SDK of the selected Xcode asks for. Some iPhones have a runtime of their own, with a longer name.
+  sdk=$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1,2)
+  source=$(xcrun simctl list runtimes -j | python3 -c '
+import json, sys
+print(*[r["bundlePath"] for r in json.load(sys.stdin)["runtimes"] if r["identifier"].endswith(".iOS-" + sys.argv[1].replace(".", "-"))][:1])' "$sdk")
+  [ -n "$source" ] || fail "no iOS $sdk runtime on this machine"
   identifier=$(plutil -extract CFBundleIdentifier raw "$source/Contents/Info.plist")
   # Before the import, so that the copy can never be in this list.
   ids() { python3 -c '
@@ -129,7 +133,9 @@ print(*[k for k, r in json.load(open(sys.argv[1])).items() if r.get("runtimeIden
 import json, sys
 print([r["version"] for r in json.load(sys.stdin)["runtimes"] if r["identifier"] == sys.argv[1]][0])' "$identifier")
   image=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["path"])' "$work/runtimes.json" "${internal%% *}")
-  echo "    version $version, CoreSimulator $(defaults read /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Info CFBundleVersion)"
+  # Since Xcode 27 this is the folder around the image.
+  [ ! -d "$image" ] || image=$(find "$image" -name '*.dmg' -type f | head -1)
+  echo "    version $version, image $image, CoreSimulator $(defaults read /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Info CFBundleVersion)"
   mount | grep CoreSimulator || true
 
   step "install the runtime folder on the disk"

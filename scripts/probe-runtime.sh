@@ -17,15 +17,14 @@ xcrun simctl runtime list -j >r.json
 python3 - "$version" <<'P' >pick
 import json,sys
 d=json.load(open('r.json')); ios=[r for r in d.values() if r['version'].startswith(sys.argv[1]) and '.iOS-' in r['runtimeIdentifier']]
-print(ios[0]['path']); print(ios[0]['runtimeIdentifier']); print(' '.join(r['identifier'] for r in ios)); print(ios[0]['build'])
+ios.sort(key=lambda r: r['runtimeIdentifier'].count('-')); print(ios[0]['path']); print(ios[0]['runtimeIdentifier']); print(' '.join(r['identifier'] for r in ios if r['build']==ios[0]['build'])); print(ios[0]['build'])
 P
 cat pick; image=$(sed -n 1p pick) name=$(sed -n 2p pick) ids=$(sed -n 3p pick) number=$(sed -n 4p pick)
-xcrun simctl runtime match list | head -40
 say "baseline with the internal runtime"
 kind=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; print([[t["identifier"] for t in r["supportedDeviceTypes"] if t["productFamily"]=="iPhone"][0] for r in json.load(sys.stdin)["runtimes"] if r["identifier"]==sys.argv[1]][0])' "$name")
 u=$(xcrun simctl create probe "$kind" "$name"); echo "$kind $u"
 dest; build "platform=iOS Simulator,id=$u"
-say "copy and delete"; cp "$image" Apple.dmg
+say "copy and delete"; [ ! -d "$image" ] || { find "$image" -maxdepth 4 -exec ls -ld {} +; image=$(find "$image" -name '*.dmg' -type f | head -1); }; ls -l "$image"; cp "$image" Apple.dmg; hdiutil imageinfo Apple.dmg | grep -E "Format:|Total Bytes"
 for id in $ids; do xcrun simctl runtime delete "$id"; done
 for i in $(seq 60); do xcrun simctl runtime list | grep -qF "($number)" || break; sleep 2; done
 xcrun simctl runtime list | head -20

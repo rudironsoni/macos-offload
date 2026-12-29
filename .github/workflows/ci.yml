@@ -121,12 +121,16 @@ jobs:
         run: bash scripts/verify-simulator.sh
 
   xcode:
-    name: A real Xcode ${{ matrix.part }} on an external disk
-    runs-on: macos-26
+    name: A real Xcode ${{ matrix.part }} on an external disk on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        part: [app, runtime]
+        include:
+          - {os: macos-26, part: app}
+          - {os: macos-26, part: runtime}
+          # macOS 27. Its first Xcode has no runtime for most iPhones.
+          - {os: xcode-27, part: runtime, select: /Applications/Xcode_27.2.app}
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -134,6 +138,10 @@ jobs:
 
       - name: Build
         run: swift build
+
+      - name: Select the Xcode
+        if: ${{ matrix.select }}
+        run: sudo xcode-select -s ${{ matrix.select }}
 
       - name: Copy, use, unplug and use again
         run: bash scripts/verify-xcode.sh ${{ matrix.part }}
