@@ -351,7 +351,7 @@ final class EngineRunner: CommandRunning, @unchecked Sendable {
     try engineUnlock(config)
 
     let eject = try #require(runner.commands.firstIndex(of: "/usr/sbin/diskutil eject force /dev/disk20"))
-    let attach = try #require(runner.commands.firstIndex { $0.contains("image attach") && $0.contains(config.deviceStoreImage) })
+    let attach = try #require(runner.commands.firstIndex { $0.contains(" attach ") && $0.contains(config.deviceStoreImage) })
     #expect(eject < attach)
 }
 
@@ -482,7 +482,7 @@ final class LockedBox<Value>: @unchecked Sendable {
     try? engineUnlock(config)
 
     let eject = try #require(runner.commands.firstIndex(of: "/usr/sbin/diskutil eject force /dev/disk12"))
-    let attach = try #require(runner.commands.firstIndex { $0.contains("image attach") && $0.contains(config.deviceStoreImage) })
+    let attach = try #require(runner.commands.firstIndex { $0.contains(" attach ") && $0.contains(config.deviceStoreImage) })
     #expect(eject < attach)
 }
 
