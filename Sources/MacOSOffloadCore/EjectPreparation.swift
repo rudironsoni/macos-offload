@@ -261,6 +261,14 @@ extension EjectPreparation {
         }
     }
 
+    /// A booted simulator with a runtime in one of these folders, wherever its devices are.
+    func runsSimulator(from runtimes: [String], _ running: [Tool]) -> Bool {
+        let simulators = Set(running.filter(\.isSimulator).map(\.pid))
+        return running.contains { tool in
+            runtimes.contains { PathMatching.isDescendant(tool.path, of: $0) } && (simulators.contains(tool.pid) || isBelow(simulators, tool.pid))
+        }
+    }
+
     /// Every program of a simulator comes from its launchd_sim. The path in `ps` does not always tell.
     private func isBelow(_ ancestors: Set<pid_t>, _ pid: pid_t) -> Bool {
         var current = pid
@@ -469,17 +477,23 @@ extension MountActions {
                 }
                 // macOS uses a runtime for up to minutes after its last simulator. Nothing else is worth the wait.
                 let end: ContinuousClock.Instant = .now + .seconds(runtimePatience)
+                let runtimes = mounts.filter(\.isRuntime)
                 var hasSaidSo = false
                 let left = closeImages(mounts, flusher: MountFlusher(state: state)) { failed, closedAny in
+                    if isStopped() { return true }
                     if closedAny { return false }
-                    let onlyRuntimes = failed.allSatisfy { outcome in mounts.contains { $0.id == outcome.id && $0.isRuntime } }
-                    guard onlyRuntimes, .now < end, !isStopped(), users().isEmpty else { return true }
+                    // The Xcode closes after the runtimes.
+                    let busy = failed.map(\.id).filter { $0 != "xcode-apps" }
+                    let onlyRuntimes = !busy.isEmpty && busy.allSatisfy { runtimes.map(\.id).contains($0) }
+                    guard onlyRuntimes, .now < end, users().isEmpty,
+                          (try? prep.runsSimulator(from: runtimes.map(\.mountPoint), prep.processes())) != true else { return true }
                     if !hasSaidSo {
                         hasSaidSo = true
                         onStep?("macOS is still using the simulator runtimes. Waiting up to \(Int(runtimePatience)) seconds")
                     }
                     return false
                 }
+                if !left.isEmpty, isStopped() { throw CommandError("Stopped. The SSD was not ejected.", exitCode: 130) }
                 if let error = left.first?.error {
                     let busy = users()
                     let inUse = busy.isEmpty ? "" : "The SSD is in use. To continue:\n\(busy)\n"
@@ -508,7 +522,13 @@ extension MountActions {
             return plans + ending
         }
         if dryRun { return try work() }
-        let plan = try MountLifecycleFiles.withLock(config: given, fileManager: fileManager) { try pausingLegacyAgents(given, work) }
+        let plan = try MountLifecycleFiles.withLock(config: given, fileManager: fileManager) {
+            // Ctrl-C waits until the closed images are mounted again.
+            let interrupts = InterruptHold()
+            interrupts.begin()
+            defer { interrupts.release() }
+            return try pausingLegacyAgents(given, work)
+        }
         // Release the lifecycle lock before macOS calls back into the agent.
         if sleep {
             do {

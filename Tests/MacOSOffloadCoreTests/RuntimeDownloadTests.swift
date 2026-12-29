@@ -69,6 +69,7 @@ private struct DownloadLab {
     lab.before = [.onePhone]
     for dryRun in [true, false] {
         let error = #expect(throws: CommandError.self) { try lab.download(dryRun: dryRun) }
+        #expect(error?.message.contains("24B8117") == false, "a build of one version is no example for another")
         #expect(error?.message.contains("iOS-27-2-iPhone19-4") == true && error?.message.contains("simctl runtime delete ID-24B91016s") == true, "\(error?.message ?? "")")
     }
     #expect(lab.calls.value.isEmpty)
@@ -109,4 +110,15 @@ private struct DownloadLab {
         (lab.before, lab.sends, lab.code, lab.wholeImage) = ([.normal], sends, code, whole)
         #expect(throws: (any Error).self, "\(sends) \(code) \(whole)") { try lab.download() }
     }
+}
+
+/// Apple numbers a beta from 5000 on, so it looks newer than the final version. Other final builds can end with a letter too.
+@Test(arguments: [(["24D5034e", "24D60"], "24D60"), (["24D5034e", "24D254a"], "24D254a"), (["24D5034e"], "27.3")])
+func theFinalRuntimeWinsOverItsBeta(_ builds: [String], _ wanted: String) throws {
+    var lab = try DownloadLab()
+    lab.before = builds.map { Runtime(build: $0, version: "27.3", identifier: "iOS-27-3") }
+    lab.sends = ["24D60"]
+    let text = try lab.download("iOS 27.3")
+    #expect(lab.request.prefix(2) == ["-buildVersion", wanted], "\(lab.request)")
+    #expect(text.contains("build 24D60"), "\(text)")
 }

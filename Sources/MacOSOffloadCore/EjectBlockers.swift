@@ -129,10 +129,16 @@ extension MountActions {
         return !helpers.isEmpty
     }
 
-    /// Work of macOS that runs from a runtime and cannot be stopped without an administrator.
+    /// What keeps a runtime while no program of the user has a file open there: a simulator, or work of
+    /// macOS that runs from it and cannot be stopped without an administrator.
     func systemWork(in mounts: [ManagedMount]) -> String? {
         let runtimes = mounts.filter(\.isRuntime).map(\.mountPoint)
-        guard !runtimes.isEmpty, let running = try? EjectPreparation(runner: runner).processes() else { return nil }
+        let prep = EjectPreparation(runner: runner)
+        guard !runtimes.isEmpty, let running = try? prep.processes() else { return nil }
+        let keepsHelper = running.contains { $0.isSimulator && $0.uid == getuid() } && running.contains { $0.name.hasPrefix("SimLaunchHost.") && $0.uid == getuid() }
+        if keepsHelper || prep.runsSimulator(from: runtimes, running) {
+            return "A running simulator keeps the simulator runtimes in use. Shut down the simulators and try again."
+        }
         let work = running.filter { tool in runtimes.contains { PathMatching.isDescendant(tool.path, of: $0) } }
         guard !work.isEmpty else { return nil }
         return "macOS is still preparing a simulator runtime: \(work.map(\.label).joined(separator: ", ")). Try again in a few minutes."

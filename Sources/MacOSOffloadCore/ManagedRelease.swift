@@ -48,7 +48,9 @@ struct ManagedRelease: Sendable {
                 // Task-local values do not reach this thread.
                 PowerWindow.$current.withValue(window) {
                     MountLifecycleFiles.$hasLock.withValue(hasLock) {
-                        let isNeeded = isProvider && mounts.contains { $0.isDeviceSet && results[$0]?.error != nil }
+                        // A runtime that stayed used up the time for the Xcode, which is no problem of its own.
+                        let isLate = mount.id == "xcode-apps" && deadline.map { .now >= $0 } == true
+                        let isNeeded = isProvider && mounts.contains { ($0.isDeviceSet || isLate && $0.isRuntime) && results[$0]?.error != nil }
                         results.add(isNeeded
                             ? Outcome(id: mount.id, error: Self.isNeeded(mount))
                             : outcome(mount) { try start(mount, deadline: deadline, patience: patience) })

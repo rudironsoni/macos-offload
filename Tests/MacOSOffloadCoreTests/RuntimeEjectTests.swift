@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import MacOSOffloadCore
@@ -15,8 +16,8 @@ private struct UsedRuntime {
     let onRefusal = LockedBox<@Sendable () -> Void>({})
 
     /// `refusals` is how often macOS says no. Nil: until the helper of the simulators ended.
-    init(refusals: Int? = nil, running: [(Int, String)] = [(50, host)]) throws {
-        let (seen, world) = (seen, try ejectWorld(seen, components: ["runtimes", "archives"]))
+    init(refusals: Int? = nil, running: [(Int, String)] = [(50, host)], components: [String] = ["runtimes", "archives"]) throws {
+        let (seen, world) = (seen, try ejectWorld(seen, components: components))
         self.world = world
         seen.update { $0.processes = [(111, "/bin/test")] + running }
         world.failEject = ["runtimes"]
@@ -35,10 +36,11 @@ private struct UsedRuntime {
         }
     }
 
-    func eject(patience: TimeInterval = 5) throws -> [String] {
+    func eject(patience: TimeInterval = 5, isStopped: @escaping @Sendable () -> Bool = { false }) throws -> [String] {
         var actions = MountActions(runner: runner, state: world.state, probe: StaticMountProbe(dead: []))
         actions.ejectPatience = 0
         actions.runtimePatience = patience
+        actions.isStopped = isStopped
         actions.diskSiblings = { _, _ in [] }
         if let xcodes = world.xcodes { actions.xcodes = xcodes }
         actions.onStep = { [steps] step in steps.update { $0.append(step) } }
@@ -91,5 +93,55 @@ private struct UsedRuntime {
     let start = Date()
     let error = try #require(#expect(throws: CommandError.self) { try used.eject(patience: 60) })
     #expect(error.message.contains("quit it: editor (PID 70)"))
+    #expect(Date().timeIntervalSince(start) < 20)
+}
+
+/// The Xcode on the SSD closes after the runtimes, so it has no time left in a round that waits for one.
+@Test(arguments: [["runtimes", "xcode-apps"], ["runtimes", "xcode-apps", "archives"]])
+func ejectAlsoWaitsForARuntimeWhenXcodeIsOnTheSSD(_ components: [String]) throws {
+    let used = try UsedRuntime(components: components)
+    _ = try used.eject(patience: 30)
+    #expect(used.world.attached.isEmpty)
+    #expect(used.ends == 1)
+
+    let stuck = try UsedRuntime(refusals: 1_000, running: [], components: components)
+    let error = try #require(#expect(throws: CommandError.self) { try stuck.eject(patience: 0) })
+    #expect(!error.message.contains("out of time"), "\(error.message)")
+}
+
+/// It can be in a device set that this tool does not know. It does not end by itself.
+@Test func aSimulatorThatUsesTheRuntimeIsNamedAtOnce() throws {
+    let used = try UsedRuntime(refusals: 1_000, running: [(50, host)])
+    let system = used.world.config.home + "/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot"
+    used.seen.update { $0.processes += [(51, system + "/sbin/launchd_sim")] }
+    let start = Date()
+    let error = try #require(#expect(throws: CommandError.self) { try used.eject(patience: 60) })
+    #expect(error.message.contains("Shut down the simulators") && !error.message.contains("preparing"), "\(error.message)")
+    #expect(Date().timeIntervalSince(start) < 20)
+    #expect(used.ends == 0)
+}
+
+/// One with an internal runtime keeps the helper, and so the runtime on the SSD.
+@Test func theSimulatorThatKeepsTheHelperIsNamed() throws {
+    let used = try UsedRuntime(refusals: 1_000, running: [(50, host), (51, "launchd_sim")])
+    let error = try #require(#expect(throws: CommandError.self) { try used.eject(patience: 0) })
+    #expect(error.message.contains("Shut down the simulators"), "\(error.message)")
+}
+
+/// Ctrl-C while it waits: the other images are closed already and have to come back first.
+@Test func aStoppedEjectMountsTheImagesAgain() throws {
+    let used = try UsedRuntime(refusals: 1_000, running: [])
+    let (stopped, held) = (LockedBox(false), LockedBox(false))
+    used.onRefusal.update { $0 = {
+        var action = sigaction()
+        sigaction(SIGINT, nil, &action)
+        let isDefault = unsafeBitCast(action.__sigaction_u.__sa_handler, to: Int.self) == 0
+        held.update { $0 = !isDefault }
+        stopped.update { $0 = true }
+    } }
+    let start = Date()
+    let error = try #require(#expect(throws: CommandError.self) { try used.eject(patience: 60) { stopped.value } })
+    #expect(held.value, "Ctrl-C ends the process at once")
+    #expect(error.message.contains("Everything is mounted again."), "\(error.message)")
     #expect(Date().timeIntervalSince(start) < 20)
 }
