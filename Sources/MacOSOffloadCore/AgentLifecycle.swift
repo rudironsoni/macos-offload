@@ -18,6 +18,8 @@ final class AgentLifecycle {
     private var lost: String?
     private var refusal: String?
     private var stuck: String?
+    /// What was mounted at the end of the last round. macOS can take a dead mount away before we look.
+    private var seen: Set<String> = []
     private let cutOff = CutOffMounts()
     /// This agent had the lock and found the journal of an operation that ended halfway.
     private var interrupted = false
@@ -77,6 +79,7 @@ final class AgentLifecycle {
                 runtimes.removeAll()
                 missing.removeAll()
                 notified.removeAll()
+                seen.removeAll()
                 identity = saved.volumeUUID
             }
             forgetEjectedDisk()
@@ -85,6 +88,16 @@ final class AgentLifecycle {
             catch { logger.error("login environment refresh failed: \(String(describing: error), privacy: .public)") }
             let mounts = try ManagedMounts.installed(config: config)
             let before = try actions.state.mounts()
+            // An eject of ours takes the image out of the snapshot first.
+            let recorded = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)?.mountedIDs ?? []
+            actions.markForCheck(mounts.filter {
+                seen.contains($0.id) && recorded.contains($0.id) && before.entry(at: $0.mountPoint) == nil
+            }, config: config)
+            defer {
+                if let table = try? actions.state.mounts() {
+                    seen = Set(mounts.filter { table.entry(at: $0.mountPoint) != nil }.map(\.id))
+                }
+            }
             do {
                 _ = try actions.reconcileLocked(config: config, dryRun: false, createImages: false, selection: nil)
             } catch {
@@ -270,7 +283,8 @@ final class AgentLifecycle {
                 guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) else { return }
                 let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)
                 var report = SleepReport(volumeUUID: saved.volumeUUID, startedAt: Date())
-                var ids: [String] = []
+                // Until they are detached. The SSD can be gone already.
+                var ids = previous?.mountedIDs ?? []
                 func record(_ error: String? = nil) throws {
                     var snapshot = MountLifecycleSnapshot(state: .sleeping, rootPath: config.root,
                         volumeUUID: saved.volumeUUID, mountedIDs: ids, lastError: error)

@@ -67,12 +67,14 @@ public struct MountFlusher: Sendable {
 
     /// Flushes each managed mount that is really mounted from its image, then the external
     /// volume that holds the images. Never touches a bare folder or a mount whose image is gone.
+    /// Looks at every mount of this version, because what is mounted needs this also when the saved
+    /// list is lost.
     public func flush(config: StorageConfig, fileManager: FileManager = .default) throws -> [FlushOutcome] {
         let mounts = try state.mounts()
         let attachments = try state.attachments()
         var outcomes: [FlushOutcome] = []
 
-        for managedMount in try ManagedMounts.installed(config: config, fileManager: fileManager) {
+        for managedMount in Components.mounts(ids: Components.all.map(\.id), config: config) {
             guard !managedMount.readOnlyRuntime, mounts.entry(at: managedMount.mountPoint) != nil,
                   attachments.show(managedMount, probe: SystemMountProbe()),
                   fileManager.fileExists(atPath: managedMount.imagePath) else {

@@ -403,6 +403,93 @@ func aRealImageThatStayedSmallGetsItsSizeBack(_ command: String, isKilledResize:
     print("resized with", shrink)
 }
 
+/// A journal as a compact leaves it when the power goes, and the image detached.
+private func stopCompact(_ world: ComponentWorld, small: Int64? = nil) throws -> ManagedMount {
+    let mount = Components.mounts(ids: ["archives"], config: world.config)[0]
+    var journal = try MountOperation(kind: .compact, config: world.config, uuid: try #require(world.saved()).volumeUUID,
+                                     previous: world.saved(), mounts: [mount], table: world.state.mounts())
+    journal.sizes = ["archives": ImageSize(bytes: ComponentWorld.capacity, sectors: nil)]
+    try journal.save(world.config)
+    world.state.detach(mount)
+    if let small { try writeCapacity(small, of: mount.imagePath) }
+    return mount
+}
+
+/// Somebody put another image there, for example from a backup. The journal says nothing about that one.
+@Test func aReplacedImageKeepsItsOwnSize() throws {
+    let world = try compactWorld()
+    let mount = try stopCompact(world)
+    let copy = mount.imagePath + ".copy"
+    try FileManager.default.copyItem(atPath: mount.imagePath, toPath: copy)
+    try FileManager.default.moveItem(atPath: mount.imagePath, toPath: mount.imagePath + ".old")
+    try FileManager.default.moveItem(atPath: copy, toPath: mount.imagePath)
+    let lines = try world.actions.recover(config: world.config, dryRun: false)
+    #expect(!world.runner.commands.contains { $0.contains(" resize ") })
+    #expect(lines.contains { $0.contains("archives") && $0.contains("replaced") })
+    #expect(world.attached == ["archives", "previews"])
+    #expect(!FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+}
+
+/// Mounted before the journal says so, a later recover would find it in use and refuse it for ever.
+@Test func anImageIsNotMountedWhenTheJournalCannotBeWritten() throws {
+    let folder = LockedBox("")
+    let world = try compactWorld { _, args in
+        // From the last resize on, nothing can be written next to the journal.
+        if !folder.value.isEmpty, args.contains("\(ComponentWorld.capacity)"), args.contains("resize") { chmod(folder.value, 0o500) }
+        return nil
+    }
+    let mount = try stopCompact(world, small: 600_000_000)
+    let support = world.config.applicationSupportDirectory
+    folder.update { $0 = support }
+    defer { chmod(support, 0o700) }
+    #expect(throws: CommandError.self) { try world.actions.recover(config: world.config, dryRun: false) }
+    #expect(world.attached == ["previews"])
+
+    folder.update { $0 = "" }
+    chmod(support, 0o700)
+    _ = try world.actions.recover(config: world.config, dryRun: false)
+    #expect(world.attached == ["archives", "previews"])
+    #expect(try capacity(mount.imagePath) == ComponentWorld.capacity)
+}
+
+/// A resize moves data. An image that is perhaps damaged is left alone until a check says that it is good.
+@Test(arguments: [false, true]) func anImageThatWasNotCheckedAfterALossIsNotCompacted(isMounted: Bool) throws {
+    let answer = LockedBox<Int32>(124)
+    let world = try compactWorld { exe, _ in
+        exe == "/sbin/fsck_apfs" ? ProcessResult(exitCode: answer.value, stdout: "", stderr: "") : nil
+    }
+    let mount = Components.mounts(ids: ["archives"], config: world.config)[0]
+    world.actions.markForCheck([mount], config: world.config)
+    if !isMounted { world.state.detach(mount) }
+    let error = #expect(throws: CommandError.self) { try world.compact(only: ["archives"]) }
+    #expect(error?.message.contains("archives was not checked for damage") == true)
+    #expect(!world.runner.commands.contains { $0.contains(" resize ") || $0.contains(" compact ") })
+    #expect(world.attached == (isMounted ? ["archives", "previews"] : ["previews"]))
+
+    answer.update { $0 = 0 }
+    _ = try world.compact(only: ["archives"])
+    #expect(world.runner.commands.contains { $0.contains(" compact ") })
+}
+
+@Test func theOthersAreSavedWhileARecoveryResizes() throws {
+    let syncer = RecordingSyncer()
+    let place = LockedBox("")
+    let world = try compactWorld { _, args in
+        guard !place.value.isEmpty, args.contains("resize") else { return nil }
+        let end = ContinuousClock.now + .seconds(5)
+        while !syncer.synced.contains(place.value), .now < end { usleep(5_000) }
+        return nil
+    }
+    _ = try stopCompact(world)
+    let previews = Components.mounts(ids: ["previews"], config: world.config)[0].mountPoint
+    place.update { $0 = previews }
+    var actions = world.actions
+    actions.syncer = syncer
+    actions.saveInterval = 0.01
+    _ = try actions.recover(config: world.config, dryRun: false)
+    #expect(syncer.synced.contains(previews))
+}
+
 // MARK: - who still has the image open
 
 private let helper = "/System/Library/PrivateFrameworks/DiskImages.framework/Resources/diskimages-helper"

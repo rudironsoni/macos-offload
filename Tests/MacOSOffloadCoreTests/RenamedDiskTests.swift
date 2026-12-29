@@ -70,7 +70,7 @@ private struct RenamedWorld {
 
     let config = world.actions.effectiveConfig(world.old)
     let flushed = try MountFlusher(state: world.state, syncer: RecordingSyncer()).flush(config: config)
-    #expect(flushed.map(\.path) == world.mounts.map(\.mountPoint) + [world.new.root])
+    #expect(Set(flushed.map(\.path)) == Set(world.mounts.map(\.mountPoint) + [world.new.root]) && flushed.last?.path == world.new.root)
     let outcomes = try world.actions.release.release(ManagedMounts.installed(config: config), deadline: .now + .seconds(2))
     #expect(outcomes.count == 2 && outcomes.allSatisfy { $0.error == nil })
     #expect(try world.state.attachments().isEmpty)

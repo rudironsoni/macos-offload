@@ -22,6 +22,8 @@ struct MountOperation: Codable {
     var completed: [String] = []
     /// What each image can hold, from before a compact made it small.
     var sizes: [String: ImageSize]?
+    /// The inode of each image of a compact. An image that was put there later is not ours to resize.
+    let images: [String: UInt64]?
 
     init(kind: Kind, config: StorageConfig, uuid: String, previous: MountConfiguration?,
          mounts: [ManagedMount], table: [MountEntry], components: [String]? = nil,
@@ -34,6 +36,9 @@ struct MountOperation: Codable {
         self.replacementAgent = replacementAgent
         self.ids = components ?? mounts.map(\.id)
         self.priorMounts = mounts.filter { table.entry(at: $0.mountPoint) != nil }.map(\.id)
+        self.images = kind != .compact ? nil : Dictionary(uniqueKeysWithValues: try mounts.compactMap { mount in
+            try StorageTransfer.info(mount.imagePath).map { (mount.id, UInt64($0.st_ino)) }
+        })
         try StorageTransfer.checkPath(config.home + "/Library/LaunchAgents", below: config.home)
         let path = config.mountUserLaunchAgentPath
         if let node = try StorageTransfer.info(path) {
@@ -76,7 +81,7 @@ struct MountOperation: Codable {
         guard isRoot, !record.ids.isEmpty,
               Set(record.priorMounts).isSubset(of: record.ids), Set(record.completed).isSubset(of: record.ids),
               Set(record.ids).isSubset(of: known), Set(record.staged.keys).isSubset(of: record.ids),
-              (record.kind == .compact) == (record.sizes != nil),
+              (record.kind == .compact) == (record.sizes != nil), (record.sizes != nil) == (record.images != nil),
               Set((record.sizes ?? [:]).keys).isSubset(of: record.ids),
               record.previous?.volumeUUID == nil || record.previous?.volumeUUID == record.volumeUUID else {
             throw CommandError("invalid journal or incorrect root: \(path(config))", exitCode: 78)
@@ -92,8 +97,11 @@ struct MountOperation: Codable {
     }
 
     mutating func record(_ id: String, config: StorageConfig) throws {
-        completed.append(id)
-        try save(config)
+        // First on the disk. Who goes on after a stop must not find less than what we act on.
+        var next = self
+        next.completed.append(id)
+        try next.save(config)
+        self = next
     }
 
     func save(_ config: StorageConfig) throws {

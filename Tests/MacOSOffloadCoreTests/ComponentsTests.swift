@@ -624,7 +624,8 @@ final class LiveState: MountStateReading, @unchecked Sendable {
         try world.writeSaved(record)
         #expect(!world.status().passed)
         #expect(world.status().checks.contains { $0.label == "Saved configuration is usable" && $0.status == .fail })
-        #expect(throws: (any Error).self) { try MountFlusher(state: world.state, syncer: RecordingSyncer()).flush(config: config) }
+        // Saving what is mounted is no change, and stopping it would only lose data.
+        #expect(try MountFlusher(state: world.state, syncer: RecordingSyncer()).flush(config: config).count == 3)
         #expect(throws: (any Error).self) {
             try world.actions.uninstall(components: ComponentRequest(only: ["archives"]), config: config, dryRun: false)
         }

@@ -81,6 +81,56 @@ private struct LosingProbe: MountProbing {
     #expect(loss.checks.count == 1)
 }
 
+/// macOS took the mount away before anybody looked, perhaps only for a moment. No dead mount shows that.
+@Test(arguments: ["gone", "back at once", "only the image is left"])
+func theAgentRemembersWhatWasMounted(_ how: String) throws {
+    let loss = try LossWorld()
+    let agent = loss.agent()
+    try agent.reconcile()
+    loss.world.detachAll()
+    if how != "back at once" {
+        if how == "only the image is left" {
+            let archives = Components.mounts(ids: ["archives"], config: loss.config)[0]
+            loss.world.state.attach(archives)
+            loss.world.state.keepOnlyTheImage(archives)
+        }
+        try FileManager.default.moveItem(atPath: loss.config.root, toPath: loss.config.root + ".away")
+        #expect(throws: CommandError.self) { try agent.reconcile() }
+        #expect(throws: CommandError.self) { try agent.reconcile() }
+        try loss.comeBack()
+    }
+    try agent.reconcile()
+    #expect(loss.checks.count == 1)
+    #expect(loss.world.attached == ["archives", "previews"])
+
+    // Once is enough.
+    try agent.reconcile()
+    #expect(loss.checks.count == 1)
+}
+
+/// After a sleep the images are attached again. That is no loss.
+@Test func theImagesThatTheAgentEjectsForSleepAreNotChecked() throws {
+    let loss = try LossWorld()
+    let agent = loss.agent()
+    try agent.reconcile()
+    try agent.sleep()
+    #expect(loss.world.attached.isEmpty)
+    try agent.wake()
+    #expect(loss.world.attached == ["archives", "previews"])
+    #expect(loss.checks.isEmpty)
+}
+
+/// Without the saved list nobody mounts or ejects anything, and what is mounted is still saved.
+@Test func everyMountedImageIsSavedWithoutTheSavedList() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives", "previews"]))
+    #expect(!Components.classicIDs.contains("previews"))
+    try FileManager.default.removeItem(atPath: world.config.mountConfigurationPath)
+    let saved = try MountFlusher(state: world.state, syncer: RecordingSyncer()).flush(config: world.config)
+    let points = Components.mounts(ids: ["archives", "previews"], config: world.config).map(\.mountPoint)
+    #expect(saved.map(\.path).sorted() == (points + [world.config.root]).sorted())
+}
+
 @Test func aCleanEjectIsNotFollowedByACheck() throws {
     let loss = try LossWorld()
     let volume = try ManagedMounts.installed(config: loss.config)

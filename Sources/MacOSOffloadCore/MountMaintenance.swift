@@ -47,7 +47,7 @@ extension MountActions {
             }
         }
         try requireIdle(mounted, table: table, config: config)
-        for mount in mounts where !mounted.contains(mount) { _ = try checkAfterLoss(mount, config: config, dryRun: false) }
+        for mount in mounts where !mounted.contains(mount) { try requireChecked(mount, config: config) }
 
         // Before the detach, because that can already give space back.
         let sizes = mounts.map { DiskUsage.bytes($0.imagePath) }
@@ -55,6 +55,7 @@ extension MountActions {
         var journal: MountOperation?
         do {
             if let failure = unmount(mounted, dryRun: false, unlock: false).first { throw failure }
+            for mount in mounted { try requireChecked(mount, config: config) }
             let originals = try mounts.map { try requireDetached($0, config: config) }
             // From the first change on, an image can be too small to use. Whoever goes on after a
             // stop finds the old sizes here.
@@ -92,6 +93,14 @@ extension MountActions {
         let end = finishCompact(journal, mounted: mounted, config: config)
         guard end.problems.isEmpty else { throw CommandError((end.problems + results).joined(separator: "\n"), exitCode: 75) }
         return results
+    }
+
+    /// Resizing moves data. That can make damage worse, so here a check without an answer is not enough.
+    private func requireChecked(_ mount: ManagedMount, config: StorageConfig) throws {
+        guard try !checkAfterLoss(mount, config: config, dryRun: false).isEmpty,
+              MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.unchecked?.contains(mount.id) == true else { return }
+        throw CommandError("\(mount.id) was not checked for damage after the SSD went away, because the check did not finish. "
+            + "Nothing was compacted. Run the command again to check it again.", exitCode: 75)
     }
 
     private static let stopped = CommandError("Stopped before everything was compacted.", exitCode: 130)
@@ -166,15 +175,20 @@ extension MountActions {
         for mount in mounts where !journal.completed.contains(mount.id) {
             do {
                 guard let size = journal.sizes?[mount.id] else { throw CommandError("no saved size") }
-                _ = try requireDetached(mount, config: config)
+                let image = try requireDetached(mount, config: config)
+                guard UInt64(image.st_ino) == journal.images?[mount.id] else {
+                    notes.append("\(mount.id) has another image than before, because \(mount.imagePath) was replaced. Its size was not changed.")
+                    try journal.record(mount.id, config: config)
+                    continue
+                }
                 try requireNobodyHasOpen(mount, config: config)
                 let wasSmall = try DiskImageTool.capacity(of: mount.imagePath) < size.bytes
                 var refusal: Error?
                 // A killed resize can leave an image with its old size and a small volume in it. Growing
                 // such an image does nothing, so it gets small first. Seen with diskutil and hdiutil.
-                do { try runOrThrow(DiskImageTool.shrinkCommand(imagePath: mount.imagePath, from: size), timeoutSeconds: .infinity) }
+                do { try savingOthers(config) { try runOrThrow(DiskImageTool.shrinkCommand(imagePath: mount.imagePath, from: size), timeoutSeconds: .infinity) } }
                 catch where !wasSmall { refusal = error } catch {}
-                do { try putSizeBack(mount, size) } catch {
+                do { try savingOthers(config) { try putSizeBack(mount, size) } } catch {
                     guard try DiskImageTool.capacity(of: mount.imagePath) >= size.bytes else {
                         try requireNobodyHasOpen(mount, config: config, after: error)
                         throw error

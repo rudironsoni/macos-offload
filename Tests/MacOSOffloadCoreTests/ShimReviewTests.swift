@@ -1284,7 +1284,7 @@ private func cache(_ folder: String) throws -> String {
     #expect(records.first { $0.id == "archives" }?.testedMacOS == [15, 26, 27])
     #expect(records.first { $0.id == "docker" }?.testedMacOS == [])
     let text = try run(tool, ["components", "--home", home]).stdout
-    #expect(text.contains("cannot be made again") && text.contains("Tested with a real disk on macOS 15, 27") && text.contains("Not tested"))
+    #expect(text.contains("cannot be made again") && text.contains("Tested with a real disk on macOS 15, 26, 27") && text.contains("Not tested"))
     // By allToolFoldersStayEmptyWhileTheDiskIsAway and scripts/verify-tools-offline.sh.
     for id in ["mise", "colima", "homebrew", "npm"] { #expect(records.first { $0.id == id }?.testedMacOS == [27], "\(id)") }
     for id in ["gradle", "swiftpm", "orbstack"] { #expect(records.first { $0.id == id }?.testedMacOS == [], "\(id)") }
