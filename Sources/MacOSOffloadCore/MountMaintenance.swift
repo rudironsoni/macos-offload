@@ -106,20 +106,28 @@ extension MountActions {
         } catch where isStopped() { throw Self.stopped }
     }
 
-    /// Nobody can resize an image that another process has open. The caller proved that it is not attached.
-    private func requireNobodyHasOpen(_ mount: ManagedMount, config: StorageConfig) throws {
+    /// What macOS starts to work on an image. Nobody else can resize the image meanwhile.
+    private static let imageTools = ["diskimages-helper", "hdiutil", "diskutil", "diskimagescontroller"]
+
+    /// The caller proved that the image is not attached. Waits a moment for one of our tools. After a
+    /// `refusal` of macOS, everybody who has the image open can be the reason.
+    private func requireNobodyHasOpen(_ mount: ManagedMount, config: StorageConfig, after refusal: Error? = nil) throws {
         let image = mount.imagePath
         let files = [image] + ["token", "lock", "bands", "Info.plist"].map { image + "/" + $0 }
         let prep = preparation(config, mounts: [])
         let deadline = ContinuousClock.now + .seconds(ejectPatience)
         while let use = prep.diskUse(on: files) {
-            guard let holder = use.running.first(where: { use.used[$0.pid] != nil && $0.pid != getpid() }) else { return }
+            let holder = use.running.first { tool in
+                use.used[tool.pid] != nil && tool.pid != getpid() && (refusal != nil || Self.imageTools.contains(tool.name))
+            }
+            guard let holder else { return }
             // Without hdiutil its helper never ends. Others can still be at work for a moment.
             let isHelper = holder.name == "diskimages-helper"
-            if ContinuousClock.now >= deadline || isHelper && !use.running.contains(where: { $0.name == "hdiutil" }) {
+            if refusal != nil || ContinuousClock.now >= deadline || isHelper && !use.running.contains(where: { $0.name == "hdiutil" }) {
                 let step = isHelper ? "It was left behind when a compact was stopped. To end it: kill -9 \(holder.pid)"
                     : "Wait until it ends, or quit it."
-                throw CommandError("\(holder.name) (PID \(holder.pid)) still has \(image) open. \(step)", exitCode: 75)
+                let reason = refusal.map { describe($0) + "\n" } ?? ""
+                throw CommandError(reason + "\(holder.name) (PID \(holder.pid)) still has \(image) open. \(step)", exitCode: 75)
             }
             usleep(200_000)
         }
@@ -167,11 +175,16 @@ extension MountActions {
                 do { try runOrThrow(DiskImageTool.shrinkCommand(imagePath: mount.imagePath, from: size), timeoutSeconds: .infinity) }
                 catch where !wasSmall { refusal = error } catch {}
                 do { try putSizeBack(mount, size) } catch {
-                    guard try DiskImageTool.capacity(of: mount.imagePath) >= size.bytes else { throw error }
+                    guard try DiskImageTool.capacity(of: mount.imagePath) >= size.bytes else {
+                        try requireNobodyHasOpen(mount, config: config, after: error)
+                        throw error
+                    }
                     refusal = refusal ?? error
                 }
                 // An image that macOS does not change works as before, and must not lock all the others.
                 if let refusal {
+                    // Unless somebody was in the way. Then the next try can work.
+                    try requireNobodyHasOpen(mount, config: config, after: refusal)
                     notes.append("\(mount.id) can have less space than before, because macOS did not resize it: \(describe(refusal))\n"
                         + "To try again: macos-offload mounts compact --detach --only \(mount.id)")
                 }

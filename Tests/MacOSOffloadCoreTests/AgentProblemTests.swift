@@ -43,8 +43,13 @@ private extension ComponentWorld {
 
 func waitFor(_ what: String, _ seconds: TimeInterval = 20, _ condition: () -> Bool) {
     let end = Date() + seconds
-    while !condition(), Date() < end { usleep(20_000) }
-    #expect(condition(), "\(what)")
+    // Asked once more after it was true, a lock can be taken again.
+    var isTrue = condition()
+    while !isTrue, Date() < end {
+        usleep(20_000)
+        isTrue = condition()
+    }
+    #expect(isTrue, "\(what)")
 }
 
 @Test func statusSaysWhenOnlyTheEjectCommandWorks() throws {

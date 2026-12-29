@@ -448,6 +448,34 @@ func aHelperThatKeepsTheImageIsNamedAndTheJournalStays(_ command: String, _ size
     #expect(!FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
 }
 
+/// A backup that reads the image is only in the way when macOS then refuses the resize.
+@Test(arguments: [false, true]) func aProgramThatOnlyReadsTheImageIsNamedWhenTheResizeFails(fails: Bool) throws {
+    let refuses = LockedBox(false)
+    let world = try compactWorld { exe, args in
+        if exe == "/usr/sbin/lsof", args.contains(where: { $0.hasSuffix("/token") }) {
+            return ProcessResult(exitCode: 0, stdout: "p333\nu501\nf5\nG0x1;0x0\nn/x\n", stderr: "")
+        }
+        if exe == "/bin/ps" { return ProcessResult(exitCode: 0, stdout: "\(getuid()) 333 /usr/local/bin/backup\n", stderr: "") }
+        guard refuses.value, args.contains("resize") else { return nil }
+        return ProcessResult(exitCode: 35, stdout: "", stderr: "Resource temporarily unavailable")
+    }
+    let mount = Components.mounts(ids: ["archives"], config: world.config)[0]
+    var journal = try MountOperation(kind: .compact, config: world.config, uuid: try #require(world.saved()).volumeUUID,
+                                     previous: world.saved(), mounts: [mount], table: world.state.mounts())
+    journal.sizes = ["archives": ImageSize(bytes: ComponentWorld.capacity, sectors: nil)]
+    try journal.save(world.config)
+    world.state.detach(mount)
+    refuses.update { $0 = fails }
+    if fails {
+        let error = #expect(throws: CommandError.self) { try world.actions.recover(config: world.config, dryRun: false) }
+        #expect(error?.message.contains("backup (PID 333)") == true && error?.message.contains("kill") == false)
+        #expect(FileManager.default.fileExists(atPath: MountOperation.path(world.config)))
+    } else {
+        _ = try world.actions.recover(config: world.config, dryRun: false)
+        #expect(world.attached == ["archives", "previews"])
+    }
+}
+
 /// Ctrl-C while hdiutil works. The images get their size back and are mounted before we go.
 @Test func aStopInTheMiddleOfACompactPutsEverythingBack() throws {
     let stopped = LockedBox(false)
@@ -488,8 +516,8 @@ private func isCompacting(below parent: pid_t) -> Bool {
 }
 
 /// Stops the built tool while hdiutil compacts a real image. Temporary root and home only.
-@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"), arguments: [SIGTERM, SIGHUP, SIGKILL])
-func aRealCompactThatIsStoppedCanBeFinished(_ signal: Int32) throws {
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"), arguments: [(SIGTERM, ""), (SIGINT, ""), (SIGHUP, ""), (SIGKILL, "recover"), (SIGKILL, "repair")])
+func aRealCompactThatIsStoppedCanBeFinished(_ signal: Int32, _ command: String) throws {
     let tool = try #require(builtTool(), "macos-offload is not built next to the tests")
     let c = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory())
     let actions = MountActions(reserve: SpaceReserve(freeBytes: { _ in 0 }))
@@ -497,14 +525,17 @@ func aRealCompactThatIsStoppedCanBeFinished(_ signal: Int32) throws {
     defer {
         if (try? actions.unmount(managedMount: mount, dryRun: false)) != nil { try? FileManager.default.removeItem(atPath: c.root) }
     }
-    _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false,
+    func install() throws -> [String] {
+        try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false,
                             components: ComponentRequest(only: [mount.id]))
+    }
+    _ = try install()
     let marker = mount.mountPoint + "/marker"
     try "kept".write(toFile: marker, atomically: true, encoding: .utf8)
     let part = Data((0..<1_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
     #expect(FileManager.default.createFile(atPath: mount.mountPoint + "/big", contents: nil))
     let file = try #require(FileHandle(forWritingAtPath: mount.mountPoint + "/big"))
-    for _ in 0..<600 { try file.write(contentsOf: part) }
+    for _ in 0..<300 { try file.write(contentsOf: part) }
     try file.close()
     try SystemVolumeSyncer().sync(mountPoint: mount.mountPoint)
     try FileManager.default.removeItem(atPath: mount.mountPoint + "/big")
@@ -525,9 +556,9 @@ func aRealCompactThatIsStoppedCanBeFinished(_ signal: Int32) throws {
     if signal == SIGKILL {
         // Nobody can hold this one back. Whoever goes on is told who has the image, and what to do.
         for _ in 0..<5 {
-            do { _ = try actions.recover(config: c, dryRun: false); break } catch {
+            do { _ = try command == "recover" ? actions.recover(config: c, dryRun: false) : install(); break } catch {
                 let text = actions.describe(error)
-                print("recover:", text)
+                print("recover:", command, text)
                 let step = try #require(text.firstMatch(of: /kill -9 (\d+)/))
                 // Only the helper of this test: it has this image open.
                 kill(try #require(pid_t(step.1)), SIGKILL)
