@@ -57,8 +57,8 @@ public struct MountActions {
     var environment = ProcessInfo.processInfo.environment
     /// Seconds to try again when macOS does not let go of an image or of the SSD.
     var ejectPatience: TimeInterval = 10
-    /// Seconds that `macos-offload eject` waits for macOS to let go of a simulator runtime.
-    var runtimePatience: TimeInterval = 120
+    /// Seconds that `macos-offload eject` waits for macOS while no program that it can see is in the way.
+    var systemPatience: TimeInterval = 120
     /// Other volumes on the disk of this device. Only tests set it.
     var diskSiblings: @Sendable (String, [MountEntry]) -> [MountEntry] = { DiskFamily.siblings(of: $0, in: $1) }
     var diskExit: DiskExiting

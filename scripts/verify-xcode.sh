@@ -255,7 +255,11 @@ holders() {
 step "eject"
 [ "$part" = app ] || holders
 began=$SECONDS
-if "$bin" eject; then
+# Who macOS has at work there, if the eject has to wait.
+(while sleep 5; do holders; done) & watcher=$!
+code=0; "$bin" eject || code=$?
+kill "$watcher"; wait "$watcher" 2>/dev/null || true
+if [ $code = 0 ]; then
   echo "    ejected after $((SECONDS - began)) s"
 else
   problem "eject failed after $((SECONDS - began)) s"

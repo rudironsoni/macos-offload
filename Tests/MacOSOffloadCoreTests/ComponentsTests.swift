@@ -501,7 +501,7 @@ final class ComponentWorld: @unchecked Sendable {
     var actions: MountActions {
         var actions = MountActions(runner: runner, state: state, reserve: SpaceReserve(freeBytes: { _ in 0 }), probe: probe ?? StaticMountProbe(dead: []))
         actions.ejectPatience = ejectPatience
-        actions.runtimePatience = 0
+        actions.systemPatience = 0
         actions.diskSiblings = diskSiblings
         if let xcodes { actions.xcodes = xcodes }
         // A signal that another test sends to this process must not stop a compact.

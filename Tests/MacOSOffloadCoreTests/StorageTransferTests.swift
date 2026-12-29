@@ -232,6 +232,7 @@ func phaseSixRealImageDetachesForSleepAndReattachesOnWake() throws {
         }
         var actions = MountActions(runner: runner, state: FakeMountState())
         actions.ejectPatience = 0
+        actions.systemPatience = 0
         if mode == "success" || mode == "preview" {
             let plan = try actions.eject(config: config, dryRun: mode == "preview", sleep: true)
             #expect(plan.joined().lowercased().contains("sleep"))

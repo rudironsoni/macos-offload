@@ -6,7 +6,7 @@ import Testing
 private let host = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/SimLaunchHost.arm64.xpc/Contents/MacOS/SimLaunchHost.arm64"
 private let endHost = "/bin/launchctl kill SIGKILL user/\(getuid())/com.apple.CoreSimulator.SimLaunchHost-arm64"
 
-/// A runtime that a simulator ran from: macOS refuses to let go of it.
+/// One folder, usually a runtime that a simulator ran from: macOS refuses to let go of it.
 private struct UsedRuntime {
     let seen = LockedBox(Seen())
     let world: ComponentWorld
@@ -16,15 +16,17 @@ private struct UsedRuntime {
     let onRefusal = LockedBox<@Sendable () -> Void>({})
 
     /// `refusals` is how often macOS says no. Nil: until the helper of the simulators ended.
-    init(refusals: Int? = nil, running: [(Int, String)] = [(50, host)], components: [String] = ["runtimes", "archives"]) throws {
+    init(refusals: Int? = nil, running: [(Int, String)] = [(50, host)], components: [String] = ["runtimes", "archives"],
+         stuck: String = "runtimes") throws {
         let (seen, world) = (seen, try ejectWorld(seen, components: components))
         self.world = world
         seen.update { $0.processes = [(111, "/bin/test")] + running }
-        world.failEject = ["runtimes"]
+        world.failEject = [stuck]
+        let folder = try #require(Components.mounts(ids: [stuck], config: world.config).first).mountPoint
         let (left, onRefusal) = (LockedBox(refusals), onRefusal)
         runner = EngineRunner { exe, args in
             if ([exe] + args).joined(separator: " ") == endHost, refusals == nil { world.failEject = [] }
-            if args.first == "eject", let last = args.last, last.hasSuffix("/Profiles/Runtimes"), let now = left.value {
+            if args.first == "eject", args.last == folder, let now = left.value {
                 left.update { $0 = now - 1 }
                 if now <= 1 { world.failEject = [] }
                 if now > 0 {
@@ -39,7 +41,7 @@ private struct UsedRuntime {
     func eject(patience: TimeInterval = 5, isStopped: @escaping @Sendable () -> Bool = { false }) throws -> [String] {
         var actions = MountActions(runner: runner, state: world.state, probe: StaticMountProbe(dead: []))
         actions.ejectPatience = 0
-        actions.runtimePatience = patience
+        actions.systemPatience = patience
         actions.isStopped = isStopped
         actions.diskSiblings = { _, _ in [] }
         if let xcodes = world.xcodes { actions.xcodes = xcodes }
@@ -64,6 +66,20 @@ private struct UsedRuntime {
     #expect(used.world.attached.isEmpty)
     #expect(used.ends == 0)
     #expect(used.steps.value.filter { $0.contains("macOS is still using the simulator runtimes") }.count == 1)
+}
+
+/// Seen on macOS 26: after a build it kept the Xcode for 14 seconds, and nobody else had a file open.
+@Test(arguments: ["xcode-apps", "archives"]) func ejectWaitsForMacOSToLetGoOfAnyFolder(stuck: String) throws {
+    let components = ["xcode-apps", "archives"]
+    let used = try UsedRuntime(refusals: 20, running: [], components: components, stuck: stuck)
+    _ = try used.eject(patience: 30)
+    #expect(used.world.attached.isEmpty)
+    #expect(used.steps.value.filter { $0.contains("macOS is still using \(stuck). Waiting up to 30 seconds") }.count == 1, "\(used.steps.value)")
+
+    let never = try UsedRuntime(refusals: 1_000, running: [], components: components, stuck: stuck)
+    let error = try #require(#expect(throws: CommandError.self) { try never.eject(patience: 0) })
+    #expect(error.message.contains("A system process keeps \(stuck) in use. Try again in a few minutes."), "\(error.message)")
+    #expect(error.message.contains("Everything is mounted again."))
 }
 
 /// The simulator can be one that has nothing on the SSD. Its helper is the same.

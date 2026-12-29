@@ -370,6 +370,12 @@ extension MountActions {
         }
     }
 
+    /// The Xcode closes after the runtimes, so then it is not what macOS uses.
+    private func names(_ busy: [ManagedRelease.Outcome], runtimes: [ManagedMount]) -> String {
+        let others = busy.map(\.id).filter { id in !runtimes.contains { $0.id == id } && (runtimes.isEmpty || id != "xcode-apps") }
+        return ((runtimes.isEmpty ? [] : ["the simulator runtimes"]) + others).joined(separator: ", ")
+    }
+
     /// macOS keeps a disk open for a moment after the images are gone.
     private func ejectWhenIdle(_ volume: ExternalVolume, uuid: String, prep: EjectPreparation) throws {
         let deadline = Date() + ejectPatience
@@ -475,30 +481,31 @@ extension MountActions {
                 func users() -> String {
                     prep.advice(prep.holders(on: [volume.MountPoint] + mounts.map(\.mountPoint), ignoring: []))
                 }
-                // macOS uses a runtime for up to minutes after its last simulator. Nothing else is worth the wait.
-                let end: ContinuousClock.Instant = .now + .seconds(runtimePatience)
+                // macOS uses a runtime for up to minutes after its last simulator, and an Xcode after a build.
+                let end: ContinuousClock.Instant = .now + .seconds(systemPatience)
                 let runtimes = mounts.filter(\.isRuntime)
                 var hasSaidSo = false
                 let left = closeImages(mounts, flusher: MountFlusher(state: state)) { failed, closedAny in
                     if isStopped() { return true }
                     if closedAny { return false }
-                    // The Xcode closes after the runtimes.
-                    let busy = failed.map(\.id).filter { $0 != "xcode-apps" }
-                    let onlyRuntimes = !busy.isEmpty && busy.allSatisfy { runtimes.map(\.id).contains($0) }
-                    guard onlyRuntimes, .now < end, users().isEmpty,
-                          (try? prep.runsSimulator(from: runtimes.map(\.mountPoint), prep.processes())) != true else { return true }
+                    let busyRuntimes = runtimes.filter { runtime in failed.contains { $0.id == runtime.id } }
+                    guard .now < end, users().isEmpty, busyRuntimes.isEmpty
+                        || (try? prep.runsSimulator(from: busyRuntimes.map(\.mountPoint), prep.processes())) != true else { return true }
                     if !hasSaidSo {
-                        hasSaidSo = true
-                        onStep?("macOS is still using the simulator runtimes. Waiting up to \(Int(runtimePatience)) seconds")
+                        onStep?("macOS is still using \(names(failed, runtimes: busyRuntimes)). Waiting up to \(Int(systemPatience)) seconds")
                     }
+                    hasSaidSo = true
                     return false
                 }
                 if !left.isEmpty, isStopped() { throw CommandError("Stopped. The SSD was not ejected.", exitCode: 130) }
                 if let error = left.first?.error {
                     let busy = users()
                     let inUse = busy.isEmpty ? "" : "The SSD is in use. To continue:\n\(busy)\n"
-                    let work = systemWork(in: mounts.filter { mount in left.contains { $0.id == mount.id } }).map { $0 + "\n" } ?? ""
-                    throw CommandError(inUse + work + left.compactMap { $0.error?.message }.joined(separator: "\n"), exitCode: error.exitCode)
+                    let leftRuntimes = runtimes.filter { runtime in left.contains { $0.id == runtime.id } }
+                    let onlyBusy = left.allSatisfy { $0.error?.exitCode == 75 }
+                    let work = systemWork(in: leftRuntimes)
+                        ?? (busy.isEmpty && onlyBusy ? "A system process keeps \(names(left, runtimes: leftRuntimes)) in use. Try again in a few minutes." : nil)
+                    throw CommandError(inUse + (work.map { $0 + "\n" } ?? "") + left.compactMap { $0.error?.message }.joined(separator: "\n"), exitCode: error.exitCode)
                 }
                 let remaining = try state.attachments()
                 let target = try ejectTarget(config, saved: saved)
