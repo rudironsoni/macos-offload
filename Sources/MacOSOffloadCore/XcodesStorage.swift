@@ -102,52 +102,25 @@ extension XcodesCompatibilityActions {
         private static func major(_ number: String) -> Int { Int(number.prefix(while: \.isNumber)) ?? 0 }
     }
 
-    /// A runtime that macOS installed. Some iPhones have one of their own, with the version of the normal one.
-    private struct InstalledRuntime {
-        let id: String, build: String, version: String, name: String
-
-        /// Such as 24D5034e. Apple numbers them from 5000 on, so they look newer than the final version.
-        var isBeta: Bool { build.wholeMatch(of: /[0-9]{2}[A-Z]5[0-9]{3}[a-z]/) != nil }
-
-        /// The normal one is "iOS-27-2". One for a single device goes on with the device.
-        var isNormal: Bool { name.wholeMatch(of: /[A-Za-z]+(-[0-9]+)+/) != nil }
-
-        func matches(_ wanted: AppleRuntime) -> Bool {
-            func short(_ version: String) -> String { version.hasSuffix(".0") ? String(version.dropLast(2)) : version }
-            let platform = wanted.platform == "visionOS" ? "xrOS" : wanted.platform
-            return name.hasPrefix(platform + "-") && short(version) == short(wanted.number)
-        }
+    /// The build to ask Apple for. Nil when its list cannot be read or does not have this version.
+    private func normalBuild(_ wanted: AppleRuntime) -> String? {
+        if wanted.isBuild { return wanted.number }
+        guard let list = try? runner.run("/usr/bin/curl", arguments: ["-fsSL", "--max-time", "60", AppleRuntimeList.address],
+                                         environment: [:], timeoutSeconds: 70), list.succeeded else { return nil }
+        return (try? AppleRuntimeList(list.stdout))?.normalBuild(platform: wanted.platform, version: wanted.number)
     }
 
-    /// Empty when macOS does not answer. Then the download goes by the version alone.
-    private func installedRuntimes(_ developer: String) -> [InstalledRuntime] {
+    /// The builds that macOS installed for a single device. The normal runtime is "iOS-27-2", and the name of
+    /// such a one goes on with the device. Empty when macOS does not answer.
+    private func singleDeviceBuilds(_ developer: String) -> Set<String> {
         guard let result = try? runner.run("/usr/bin/xcrun", arguments: ["simctl", "runtime", "list", "-j"],
                                            environment: ["DEVELOPER_DIR": developer], timeoutSeconds: 60), result.succeeded,
               let all = try? JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [String: [String: Any]] else { return [] }
-        return all.compactMap { id, runtime in
-            guard runtime["state"] as? String == "Ready", let build = runtime["build"] as? String, let version = runtime["version"] as? String,
-                  let name = (runtime["runtimeIdentifier"] as? String)?.split(separator: ".").last else { return nil }
-            return InstalledRuntime(id: id, build: build, version: version, name: String(name))
-        }.sorted { $0.build.compare($1.build, options: .numeric) == .orderedDescending }
-    }
-
-    /// What to ask Apple for. By version its command takes the runtime of a single iPhone when that one
-    /// is installed, and by build number it always takes the right one. A beta must not hide a final version.
-    private func request(_ wanted: AppleRuntime, _ version: String, _ developer: String, prefix: String) throws -> [String] {
-        let same = wanted.isBuild ? [] : installedRuntimes(developer).filter { $0.matches(wanted) }
-        let normal = same.filter(\.isNormal), single = same.filter { !$0.isNormal }
-        if let best = normal.first(where: { !$0.isBeta }) ?? (single.isEmpty ? nil : normal.first) { return ["-buildVersion", best.build] + wanted.variant }
-        guard single.isEmpty else {
-            throw CommandError("this Mac has \(version) only as a runtime for a single device: \(single.map(\.name).joined(separator: ", ")). "
-                + "While it is installed, Apple's command downloads that one again and not the normal one.\n"
-                + Self.withoutIt(single, wanted, prefix), exitCode: 78)
-        }
-        return ["-buildVersion", wanted.number] + wanted.variant
-    }
-
-    private static func withoutIt(_ runtimes: [InstalledRuntime], _ wanted: AppleRuntime, _ prefix: String) -> String {
-        "Delete it and run this again: " + runtimes.map { "\(prefix)xcrun simctl runtime delete \($0.id)" }.joined(separator: " && ")
-            + "\nOr, if you know the build number of the normal one: macos-offload xcodes runtime-download '\(wanted.platform) BUILD'"
+        return Set(all.values.compactMap { runtime in
+            guard let name = (runtime["runtimeIdentifier"] as? String)?.split(separator: ".").last,
+                  name.wholeMatch(of: /[A-Za-z]+(-[0-9]+)+/) == nil else { return nil }
+            return runtime["build"] as? String
+        })
     }
 
     /// The path below `folder` of the image that Apple's tool exported: the file itself, or since Xcode 26
@@ -184,8 +157,8 @@ extension XcodesCompatibilityActions {
         let developer = apple == nil ? nil : developerFolder(config)
         if apple != nil, developer == nil { throw LocalXcode.notFound }
         let target = parent + "/" + UUID().uuidString
-        let prefix = LocalXcode.commandPrefix(config: config, runner: runner, environment: environment, places: places)
-        let xcodebuild = try apple.map { ["-downloadPlatform", $0.platform, "-exportPath", target] + (try request($0, version, developer ?? "", prefix: prefix)) } ?? []
+        let build = apple.flatMap(normalBuild)
+        let xcodebuild = apple.map { ["-downloadPlatform", $0.platform, "-exportPath", target, "-buildVersion", build ?? $0.number] + $0.variant } ?? []
         var warning: String?
         if apple == nil, findExecutable("aria2c") == nil {
             warning = "Without aria2, xcodes keeps the running download on the internal disk in \(cache). To download straight to the SSD: brew install aria2"
@@ -235,7 +208,7 @@ extension XcodesCompatibilityActions {
         }
         try start(apple == nil ? (runtime ? ["runtimes"] : []) + ["download", version, "--directory", target] : xcodebuild)
         if runtime {
-            return try runtimeResult(target, version, config, apple: apple, developer: developer ?? "") + notes.suffix(1)
+            return try runtimeResult(target, version, config, apple: apple, build: build, developer: developer ?? "") + notes.suffix(1)
         }
         guard try storage(given, apps: true) == config else { throw CommandError("storage changed during download") }
         let archives = try StorageTransfer.entries(target).filter { ["xip","aea"].contains(($0 as NSString).pathExtension.lowercased()) }
@@ -265,7 +238,8 @@ extension XcodesCompatibilityActions {
     }
 
     /// The next steps for a downloaded runtime. Without an installer that this tool knows there are none.
-    private func runtimeResult(_ target: String, _ version: String, _ config: StorageConfig, apple: AppleRuntime?, developer: String) throws -> [String] {
+    private func runtimeResult(_ target: String, _ version: String, _ config: StorageConfig, apple: AppleRuntime?, build: String?,
+                               developer: String) throws -> [String] {
         let files = try StorageTransfer.entries(target).sorted()
         let found = try files.map { ($0, try exportedImage($0, in: target)) }
         var images = found.compactMap(\.1)
@@ -279,16 +253,19 @@ extension XcodesCompatibilityActions {
                 + "Look in Xcode > Settings > Components: the runtime can be installed on this Mac already, or you can install it there.", exitCode: 65)
         }
         let prefix = LocalXcode.commandPrefix(config: config, runner: runner, environment: environment, places: places)
-        // Apple's tool also installs what it exports, so macOS knows which runtime each one is.
         var unwanted: [String] = []
-        if let apple, !apple.isBuild {
-            let special = installedRuntimes(developer).filter { !$0.isNormal }
-            let wrong = images.compactMap { image in special.first { $0.build == Self.exportedBuild(image, in: target) }.map { (image, $0) } }
-            images.removeAll { image in wrong.contains { $0.0 == image } }
-            unwanted = wrong.map { "Not what you asked for, and only for a single device (\($0.1.name)): \(target)/\($0.0). Delete it if you do not need it." }
+        if let apple {
+            // Apple's tool also installs what it exports, so macOS knows which runtime each one is.
+            let single = build == nil ? singleDeviceBuilds(developer) : []
+            let wrong = images.filter { image in
+                Self.exportedBuild(image, in: target).map { build == nil ? single.contains($0) : $0 != build } ?? false
+            }
+            images.removeAll(where: wrong.contains)
+            unwanted = wrong.map { "Not what you asked for: \(target)/\($0). Delete it if you do not need it." }
             if images.isEmpty {
                 throw CommandError((["Apple's command did not download the normal runtime of \(version)."] + unwanted
-                    + [Self.withoutIt(wrong.map(\.1), apple, prefix)]).joined(separator: "\n"), exitCode: 65)
+                    + ["Ask for the normal one by its build number: macos-offload xcodes runtime-download '\(apple.platform) BUILD'"])
+                    .joined(separator: "\n"), exitCode: 65)
             }
         }
         var lines: [String] = ["Runtime installer downloaded to \(target)"]

@@ -3,7 +3,7 @@ import Testing
 @testable import MacOSOffloadCore
 
 /// What `simctl runtime list -j` says on a Mac with Xcode 27. One iPhone has a runtime of its own, with the same version.
-private struct Runtime {
+private struct Runtime: Sendable {
     var build: String, version = "27.2", identifier = "iOS-27-2", platform = "iphonesimulator", state = "Ready"
     static let normal = Runtime(build: "24B8117")
     static let onePhone = Runtime(build: "24B91016s", identifier: "iOS-27-2-iPhone19-4")
@@ -16,17 +16,48 @@ private struct Runtime {
     }
 }
 
+/// Lines of Apple's public list, with the values of December 2026: platform, version, build, name, and its SDKs with what Apple says of each.
+private struct Listed {
+    var build: String, version = "27.2", platform = "iphoneos", name = "", sdks: [(String, String?)] = []
+
+    static let iOS272 = [
+        Listed(build: "24B5110a", name: " beta 4", sdks: [("24B91007", "preferred")]),
+        Listed(build: "24B91011", name: " beta 4", sdks: [("24B91007", nil)]),
+        Listed(build: "24B114", name: " Release Candidate", sdks: [("24B91013", "preferred")]),
+        Listed(build: "24B91014", name: " Release Candidate", sdks: [("24B91013", nil)]),
+        Listed(build: "24B8117", sdks: [("24B91015", "preferred")]),
+        Listed(build: "24B91016s", sdks: [("24B91015", nil)]),
+        Listed(build: "24K150", platform: "appletvos"),
+        Listed(build: "24A434", version: "27.0", sdks: [("24A430", "preferred")]),
+    ]
+
+    static func plist(_ all: [Listed]) throws -> String {
+        let list: [String: Any] = [
+            "downloadables": all.map { ["platform": "com.apple.platform.\($0.platform)", "name": "iOS \($0.version)\($0.name) Simulator Runtime",
+                                        "simulatorVersion": ["version": $0.version, "buildUpdate": $0.build]] },
+            "sdkToSimulatorMappings": all.flatMap { one in one.sdks.map { sdk, affinity in
+                ["sdkBuildUpdate": sdk, "simulatorBuildUpdate": one.build].merging(affinity.map { ["affinity": $0] } ?? [:]) { $1 }
+            } },
+        ]
+        return String(decoding: try PropertyListSerialization.data(fromPropertyList: list, format: .xml, options: 0), as: UTF8.self)
+    }
+}
+
 private struct DownloadLab {
     let config: StorageConfig
     let calls = LockedBox<[[String]]>([])
     var before: [Runtime] = [], after: [Runtime]?
+    /// Nil is a list that cannot be read.
+    var list: [Listed]? = Listed.iOS272
     var sends: [String] = [], code: Int32 = 0, wholeImage = true
 
     init() throws { config = StorageConfig(root: try engineTemporaryDirectory(), home: try engineTemporaryDirectory()) }
 
     func download(_ version: String = "iOS 27.2", dryRun: Bool = false) throws -> String {
         let (calls, before, after, whole) = (calls, before, after, wholeImage)
-        let runner = EngineRunner { _, arguments in
+        let list = try list.map(Listed.plist)
+        let runner = EngineRunner { path, arguments in
+            if path == "/usr/bin/curl" { return ProcessResult(exitCode: list == nil ? 6 : 0, stdout: list ?? "", stderr: "") }
             if arguments == ["simctl", "runtime", "list", "-j"] {
                 return ProcessResult(exitCode: 0, stdout: Runtime.json(calls.value.isEmpty ? before : after ?? before), stderr: "")
             }
@@ -52,51 +83,55 @@ private struct DownloadLab {
     var request: [String] { Array((calls.value.first ?? []).dropFirst(4)) }
 }
 
-/// By version Apple's command takes the runtime of the one iPhone. By build number it takes the right one.
-@Test func aRuntimeOnThisMacIsRequestedByItsBuildNumber() throws {
+/// By version Apple's command takes the runtime of the one iPhone, also when this Mac has no runtime at all.
+@Test(arguments: [[], [Runtime.onePhone], [.normal, .onePhone]]) private func theBuildOfTheNormalRuntimeComesFromApplesList(_ installed: [Runtime]) throws {
     var lab = try DownloadLab()
-    lab.before = [.onePhone, Runtime(build: "24B114"), .normal, Runtime(build: "24K150", identifier: "tvOS-27-2", platform: "appletvsimulator"),
-                  Runtime(build: "24A434", version: "27.0", identifier: "iOS-27-0"), Runtime(build: "24B9999", state: "Deleting")]
-    lab.sends = ["24B8117"]
+    (lab.before, lab.sends) = (installed, ["24B8117"])
     #expect(try lab.download(dryRun: true).contains("-buildVersion 24B8117"))
     let text = try lab.download()
-    #expect(lab.request.prefix(2) == ["-buildVersion", "24B8117"], "\(lab.request)")
-    #expect(text.contains("24B8117.exportedBundle") && text.contains("runtime-import "), "\(text)")
+    #expect(lab.request == ["-buildVersion", "24B8117", "-architectureVariant", "arm64"], "\(lab.request)")
+    #expect(text.contains("24B8117.exportedBundle") && text.contains("runtime-import ") && text.contains("build 24B8117"), "\(text)")
 }
 
-@Test func theRuntimeOfOneIPhoneStopsADownloadByVersion() throws {
-    var lab = try DownloadLab()
-    lab.before = [.onePhone]
-    for dryRun in [true, false] {
-        let error = #expect(throws: CommandError.self) { try lab.download(dryRun: dryRun) }
-        #expect(error?.message.contains("24B8117") == false, "a build of one version is no example for another")
-        #expect(error?.message.contains("iOS-27-2-iPhone19-4") == true && error?.message.contains("simctl runtime delete ID-24B91016s") == true, "\(error?.message ?? "")")
-    }
-    #expect(lab.calls.value.isEmpty)
-    // Another version is not affected, and a build number is what the user wants.
-    for (version, request) in [("iOS 27.1", "27.1"), ("iOS 24B8117", "24B8117"), ("iOS 24B91016s", "24B91016s")] {
+@Test func theListAnswersForEachVersionAndPlatform() throws {
+    let cases: [(String, [Listed], String)] = [
+        ("tvOS 27.2", Listed.iOS272, "24K150"), ("iOS 27", Listed.iOS272, "24A434"), ("iOS 27.0", Listed.iOS272, "24A434"),
+        // Apple numbers a beta from 5000 on, so it looks newer than the final version. Other final builds can end with a letter too.
+        ("iOS 27.3", [Listed(build: "24C5049d", version: "27.3", name: " beta 2"), Listed(build: "24C64", version: "27.3")], "24C64"),
+        ("iOS 26.4", [Listed(build: "23E244", version: "26.4"), Listed(build: "23E254a", version: "26.4"), Listed(build: "23E99", version: "26.4")], "23E254a"),
+        ("iOS 27.3", [Listed(build: "24C5037i", version: "27.3", name: " beta"), Listed(build: "24C5049d", version: "27.3", name: " beta 2")], "24C5049d"),
+        ("iOS 26.1", [Listed(build: "23B86", version: "26.1", sdks: [("23B77", "preferred")]), Listed(build: "23B90", version: "26.1", sdks: [("23B77", "unavailable")])], "23B86"),
+        // The only one of its version is right, also when Apple prefers another version for that SDK.
+        ("iOS 27.1", [Listed(build: "24A434", version: "27.0", sdks: [("24A94420", "preferred")]), Listed(build: "24A94425", version: "27.1", sdks: [("24A94420", nil)])], "24A94425"),
+        // Not in the list, and a build number that the user gives.
+        ("iOS 27.9", Listed.iOS272, "27.9"), ("iOS 24B91016s", Listed.iOS272, "24B91016s"),
+    ]
+    for (version, list, build) in cases {
         var lab = try DownloadLab()
-        (lab.before, lab.sends) = ([.onePhone], ["24B91016s"])
-        if version == "iOS 27.1" { lab.sends = ["24A94425"] }
+        (lab.list, lab.sends) = (list, [build == "27.9" ? "24Z1" : build])
         _ = try lab.download(version)
-        #expect(lab.request == ["-buildVersion", request, "-architectureVariant", "arm64"], "\(version): \(lab.request)")
+        #expect(lab.request.prefix(2) == ["-buildVersion", build], "\(version): \(lab.request)")
     }
 }
 
-/// The Mac did not have it before, so nothing could be said in advance.
+/// Without the list Apple decides, and what it sent is checked. To run the same again would not help.
 @Test func anotherRuntimeThanTheRequestedOneIsNotOffered() throws {
     var lab = try DownloadLab()
-    (lab.after, lab.sends) = ([.onePhone], ["24B91016s"])
+    (lab.list, lab.after, lab.sends) = (nil, [.onePhone], ["24B91016s"])
     let error = #expect(throws: CommandError.self) { try lab.download() }
     let text = error?.message ?? ""
-    #expect(text.contains("iOS-27-2-iPhone19-4") && text.contains(lab.config.runtimeInstallers) && !text.contains("runtime-import"), "\(text)")
+    #expect(lab.request.prefix(2) == ["-buildVersion", "27.2"])
+    #expect(text.contains("24B91016s") && text.contains(lab.config.runtimeInstallers) && text.contains("runtime-download 'iOS BUILD'")
+        && !text.contains("runtime-import") && !text.contains("run this again"), "\(text)")
 
     // With both, only the right one is offered.
-    var both = try DownloadLab()
-    (both.after, both.sends) = ([.onePhone, .normal], ["24B8117", "24B91016s"])
-    let done = try both.download()
-    #expect(done.contains("24B8117.exportedBundle") && done.contains("only for a single device")
-        && done.components(separatedBy: "runtime-import ").count == 2, "\(done)")
+    for list in [nil, Listed.iOS272] {
+        var both = try DownloadLab()
+        (both.list, both.after, both.sends) = (list, [.onePhone, .normal], ["24B8117", "24B91016s"])
+        let done = try both.download()
+        #expect(done.contains("24B8117.exportedBundle") && done.contains("Not what you asked for")
+            && done.components(separatedBy: "runtime-import ").count == 2, "\(done)")
+    }
 }
 
 /// Apple's command ends with 70 after a complete export when the runtime is on this Mac already.
@@ -110,15 +145,4 @@ private struct DownloadLab {
         (lab.before, lab.sends, lab.code, lab.wholeImage) = ([.normal], sends, code, whole)
         #expect(throws: (any Error).self, "\(sends) \(code) \(whole)") { try lab.download() }
     }
-}
-
-/// Apple numbers a beta from 5000 on, so it looks newer than the final version. Other final builds can end with a letter too.
-@Test(arguments: [(["24D5034e", "24D60"], "24D60"), (["24D5034e", "24D254a"], "24D254a"), (["24D5034e"], "27.3")])
-func theFinalRuntimeWinsOverItsBeta(_ builds: [String], _ wanted: String) throws {
-    var lab = try DownloadLab()
-    lab.before = builds.map { Runtime(build: $0, version: "27.3", identifier: "iOS-27-3") }
-    lab.sends = ["24D60"]
-    let text = try lab.download("iOS 27.3")
-    #expect(lab.request.prefix(2) == ["-buildVersion", wanted], "\(lab.request)")
-    #expect(text.contains("build 24D60"), "\(text)")
 }
