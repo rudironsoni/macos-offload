@@ -109,7 +109,9 @@ for way in "repair at once" "log in again"; do
   replaced() { local now; now=$(agent_pid); [ -n "$now" ] && [ "$now" != "$first" ]; }
   wait_for 30 "the new agent does not run" replaced
   # Only the new agent marks an image that is in use.
-  image=$(find "$root" -maxdepth 4 -name '*.sparsebundle' -type d | grep -i archives)
+  # macOS keeps folders at the top of a volume that find may not read.
+  image=$(find "$root/Xcode" -maxdepth 3 -name '*.sparsebundle' -type d | grep -i archives | head -1) || true
+  [ -n "$image" ] || fail "no archives image on the disk"
   marked() { xattr -p io.github.rudironsoni.macos-offload.in-use "$image" >/dev/null 2>&1; }
   wait_for 30 "the new agent did not take over" marked
   ready() { offload mounts status; }

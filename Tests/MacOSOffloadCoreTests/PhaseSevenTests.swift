@@ -236,6 +236,14 @@ func phaseSevenRealImageWritableRuntimeAndXcodeStorage() throws {
     _ = try actions.uninstall(config: c, scope: .user, unload: false, dryRun: false)
 }
 
+/// The build is not in the name of a runtime: a beta and the final version have the same one.
+private func writeBuild(_ build: String, in bundle: String) throws {
+    let folder = bundle + "/Contents/Resources/RuntimeRoot/System/Library/CoreServices"
+    try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+    try PropertyListSerialization.data(fromPropertyList: ["ProductBuildVersion": build], format: .xml, options: 0)
+        .write(to: URL(fileURLWithPath: folder + "/SystemVersion.plist"))
+}
+
 /// An image like Apple's: a normal user cannot read a part of it while macOS shows its real owner.
 private func protectedRuntimeImage(in folder: String, megabytes: Int = 0) throws -> String {
     let runner = SystemCommandRunner()
@@ -255,6 +263,7 @@ private func protectedRuntimeImage(in folder: String, megabytes: Int = 0) throws
         let bundle = mount + "/Library/Developer/CoreSimulator/Profiles/Runtimes/\(name).simruntime"
         try FileManager.default.createDirectory(atPath: bundle, withIntermediateDirectories: true)
         try name.write(toFile: bundle + "/marker", atomically: true, encoding: .utf8)
+        try writeBuild("23F1", in: bundle)
         for number in 0..<megabytes {
             var part = Data(count: 1 << 20)
             part.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
@@ -287,10 +296,20 @@ func applesImageIsUnpackedIntoTheRuntimesSparsebundle() throws {
     }
     _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false,
         dryRun: false, components: ComponentRequest(profile: .yolo, only: ["runtimes"]))
-    let tool = XcodesCompatibilityActions()
-    _ = try tool.importRuntime(image, config: c, dryRun: true)
+    var tool = XcodesCompatibilityActions()
+    let plan = try tool.importRuntime(image, config: c, dryRun: true)
+    #expect(plan.contains { $0.hasPrefix("Not checked yet: ") }, "\(plan)")
+    // The disk can have room while the sparsebundle on it has none.
+    tool.freeBytes = { $0 == mount.mountPoint ? 1 << 20 : .max }
+    let full = #expect(throws: CommandError.self) { try tool.importRuntime(image, config: c, dryRun: false) }
+    #expect(full?.exitCode == 73 && full?.message.contains(mount.mountPoint) == true, "\(full?.message ?? "")")
     #expect(try StorageTransfer.entries(mount.mountPoint, image: true).isEmpty)
-    _ = try tool.importRuntime(image, config: c, dryRun: false)
+    tool.freeBytes = SpaceReserve.volumeFreeBytes
+    // A folder of downloads can be a link to the disk. macOS lists the image by its real path.
+    let link = try engineTemporaryDirectory() + "/Downloads"
+    try fm.createSymbolicLink(atPath: link, withDestinationPath: (image as NSString).deletingLastPathComponent)
+    _ = try tool.importRuntime(link + "/Apple.dmg", config: c, dryRun: false)
+    #expect(try actions.state.attachments().attachments(of: image).isEmpty)
     for name in ["iOS 26.5", "iOS 18.6"] {
         #expect(try String(contentsOfFile: mount.mountPoint + "/\(name).simruntime/marker", encoding: .utf8) == name)
     }
@@ -299,11 +318,46 @@ func applesImageIsUnpackedIntoTheRuntimesSparsebundle() throws {
     #expect(again?.message.contains("already") == true, "\(again?.message ?? "")")
     #expect(try actions.state.attachments().attachments(of: image).isEmpty)
     #expect(!fm.fileExists(atPath: c.runtimeInstallers + "/Runtime.dmg"))
+
+    let old = mount.mountPoint + "/iOS 26.5.simruntime"
+    try writeBuild("23F0", in: old)
+    let other = #expect(throws: CommandError.self) { try tool.importRuntime(image, config: c, dryRun: false) }
+    #expect(other?.message.contains("23F0") == true && other?.message.contains("23F1") == true && other?.message.contains(old) == true, "\(other?.message ?? "")")
+    try fm.removeItem(atPath: old)
+    let last = try tool.importRuntime(image, config: c, dryRun: false)
+    #expect(last.contains("Copied iOS 26.5.simruntime") && last.contains { $0.hasPrefix("Already there: iOS 18.6") }, "\(last)")
+}
+
+/// An import that was killed can leave the image open, with a program that still reads it.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func theLeftoverOfAKilledImportIsClosedAlsoWhenItIsBusy() throws {
+    let c = try sevenConfig()
+    let image = try protectedRuntimeImage(in: try engineTemporaryDirectory())
+    let actions = MountActions(reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    let mount = try #require(Components.mounts(ids: ["runtimes"], config: c).first)
+    defer { _ = try? actions.unmount(managedMount: mount, dryRun: false) }
+    _ = try actions.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false,
+        dryRun: false, components: ComponentRequest(profile: .yolo, only: ["runtimes"]))
+    let left = try engineTemporaryDirectory() + "/macos-offload-runtime-left"
+    try FileManager.default.createDirectory(atPath: left, withIntermediateDirectories: false)
+    try DiskImageTool(runner: SystemCommandRunner()).attach(imagePath: image, mountPoint: left, readOnly: true, owners: false) { false }
+    let marker = left + "/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 26.5.simruntime/marker"
+    let reader = try #require(FileHandle(forReadingAtPath: marker))
+    defer { try? reader.close() }
+    _ = try XcodesCompatibilityActions().importRuntime(image, config: c, dryRun: false)
+    #expect(try actions.state.attachments().attachments(of: image).isEmpty)
+}
+
+@Test func aStoppedImportStillNamesTheCopyThatItCouldNotRemove() {
+    let lost = CommandError("disk gone\nAn unfinished copy may remain at /x. Delete it when the disk is back.", exitCode: 74)
+    let error = XcodesCompatibilityActions.stopped(SIGINT, after: lost)
+    #expect(error.exitCode == 130 && error.message.contains("stopped") && error.message.contains("may remain at /x"))
+    #expect(!XcodesCompatibilityActions.stopped(SIGINT, after: CommandError("busy")).message.contains("busy"))
 }
 
 /// Otherwise the image would stay open and keep the disk from being ejected.
-@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"), arguments: [SIGINT, SIGTERM])
-func anImportThatIsStoppedLeavesNothingOpenAndCanStartAgain(_ signal: Int32) throws {
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"), arguments: [SIGINT, SIGTERM], [false, true])
+func anImportThatIsStoppedLeavesNothingOpenAndCanStartAgain(_ signal: Int32, _ isImpatient: Bool) throws {
     let c = try sevenConfig()
     let image = try protectedRuntimeImage(in: try engineTemporaryDirectory(), megabytes: 250)
     let actions = MountActions(reserve: SpaceReserve(freeBytes: { _ in 0 }))
@@ -322,10 +376,15 @@ func anImportThatIsStoppedLeavesNothingOpenAndCanStartAgain(_ signal: Int32) thr
     while process.isRunning, Date() < deadline, try names().isEmpty { usleep(5000) }
     try #require(process.isRunning, "the copy ended before the signal")
     kill(process.processIdentifier, signal)
+    while isImpatient, process.isRunning { usleep(10_000); kill(process.processIdentifier, signal) }
     process.waitUntilExit()
     let text = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-    #expect(process.terminationReason == .exit && process.terminationStatus == 128 + signal, "\(text)")
-    #expect(text.contains("stopped"), "\(text)")
+    #expect(text.contains("Stopping") && !text.contains("Warning"), "\(text)")
+    // The last one can come when everything is closed and the program is about to end.
+    if !isImpatient {
+        #expect(process.terminationReason == .exit && process.terminationStatus == 128 + signal, "\(text)")
+        #expect(text.contains("stopped"), "\(text)")
+    }
     #expect(try actions.state.attachments().attachments(of: image).isEmpty)
     #expect(try names().filter { $0.hasPrefix(".runtime-") }.isEmpty)
     _ = try XcodesCompatibilityActions().importRuntime(image, config: c, dryRun: false)

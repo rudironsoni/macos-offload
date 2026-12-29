@@ -141,6 +141,7 @@ print([r["version"] for r in json.load(sys.stdin)["runtimes"] if r["identifier"]
   step "download Apple's installer for iOS $version to the disk"
   download_failed=
   "$bin" xcodes runtime-download "iOS $version" --root "$root" || download_failed="the download ended with $?"
+  mkdir -p "$root/Xcode/RuntimeInstallers"
   find "$root/Xcode/RuntimeInstallers" -maxdepth 4 -exec ls -ld {} + | cut -c1-250
   installer=$(find "$root/Xcode/RuntimeInstallers" -name '*.dmg' -type f | head -1)
   if [ -z "$installer" ]; then

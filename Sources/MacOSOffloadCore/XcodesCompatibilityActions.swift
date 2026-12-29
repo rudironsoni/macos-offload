@@ -11,6 +11,8 @@ public struct XcodesCompatibilityActions {
     var places = XcodePlaces()
     /// Saves the mounted images during a long copy. Only tests set it.
     var saver: MountActions?
+    /// The free space for a runtime from Apple's image. Only tests set it.
+    var freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),

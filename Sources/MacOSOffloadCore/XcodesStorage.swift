@@ -44,10 +44,12 @@ extension XcodesCompatibilityActions {
                 if case .success(nil) = Result(catching: { try StorageTransfer.info(stage) }) { throw error }
             }
             throw CommandError("\((error as? CommandError)?.message ?? error.localizedDescription)\n"
-                + "An unfinished copy may remain at \(stage). Delete it when the disk is back.",
+                + "\(Self.leftover) \(stage). Delete it when the disk is back.",
                 exitCode: (error as? CommandError)?.exitCode ?? 74)
         }
     }
+
+    private static let leftover = "An unfinished copy may remain at"
 
     /// Copies that an interrupted run could not remove. Another run may still be writing one.
     private func unfinishedCopies(in folder: String, prefix: String) -> [String] {
@@ -56,10 +58,12 @@ extension XcodesCompatibilityActions {
     }
 
     /// The unfinished copies can be the reason that the disk is full.
-    private func requireSpace(_ bytes: Int64, on config: StorageConfig, unfinished: [String],
+    private func requireSpace(_ bytes: Int64, on config: StorageConfig, and folder: String? = nil, unfinished: [String],
                               freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes) throws {
         do {
-            try StorageTransfer.checkSpace(needed: bytes, available: freeBytes(config.root), path: config.root)
+            for path in [config.root, folder].compactMap({ $0 }) {
+                try StorageTransfer.checkSpace(needed: bytes, available: freeBytes(path), path: path)
+            }
         } catch let error as CommandError {
             throw CommandError(([error.message] + unfinished).joined(separator: "\n"), exitCode: error.exitCode)
         }
@@ -386,18 +390,30 @@ extension XcodesCompatibilityActions {
         let unfinished = unfinishedCopies(in: folder, prefix: ".runtime-")
         let plan = ["Copy and verify the runtimes in \(image) at \(folder)", "Keep \(image). When the runtime works, you can delete it to free its space on the disk."] + unfinished
             + ["Experimental: not tested with a real Apple runtime"]
-        if dryRun { return plan }
-        let copied = try withOpenImage(image) { opened -> [String] in
+        // Unpacked it only gets larger.
+        try requireSpace(StorageTransfer.info(image)?.st_size ?? 0, on: config, and: folder, unfinished: unfinished, freeBytes: freeBytes)
+        if dryRun {
+            return plan + ["Not checked yet: which runtimes the installer has, whether they are already there, and the space for them, "
+                + "which is about twice the size of the installer"]
+        }
+        let (copied, skipped) = try withOpenImage(image) { opened -> ([String], [String]) in
             let source = opened + "/Library/Developer/CoreSimulator/Profiles/Runtimes"
             try StorageTransfer.checkPath(source, below: opened)
             let names = try StorageTransfer.info(source) == nil ? [] : StorageTransfer.entries(source).filter { $0.hasSuffix(".simruntime") }.sorted()
             guard !names.isEmpty else { throw CommandError("there is no simulator runtime in \(image)", exitCode: 78) }
             let missing = try names.filter { try StorageTransfer.info(folder + "/" + $0) == nil }
+            let there = names.filter { !missing.contains($0) }
+            for name in there where Self.build(source + "/" + name) != Self.build(folder + "/" + name) {
+                throw CommandError("another build of \(name) is already there: \(Self.build(folder + "/" + name) ?? "unknown"), and the installer has "
+                    + "\(Self.build(source + "/" + name) ?? "unknown"). To replace it, shut down the simulators, delete \(folder)/\(name) and run this again.", exitCode: 78)
+            }
             guard !missing.isEmpty else {
                 throw CommandError("already at \(folder): \(names.joined(separator: ", ")). There is nothing to import.", exitCode: 78)
             }
             let bytes = try missing.reduce(Int64(0)) { try $0 + StorageTransfer.bytes(source + "/" + $1) }
-            try requireSpace(bytes, on: config, unfinished: unfinished)
+            // A runtime has very many small files, and each one takes whole blocks and an entry.
+            // A full SSD would also stop the writes to the other images on it.
+            try requireSpace(bytes + bytes / 20 + 64 << 20, on: config, and: folder, unfinished: unfinished, freeBytes: freeBytes)
             for name in missing {
                 let stage = folder + "/.runtime-" + UUID().uuidString
                 try publishCopy(of: source + "/" + name, to: folder + "/" + name, as: stage, config: config) {
@@ -406,44 +422,74 @@ extension XcodesCompatibilityActions {
                     try requireReady()
                 }
             }
-            return missing
+            return (missing, there)
         }
-        return plan + copied.map { "Copied \($0)" } + internalRuntimes(config)
+        return plan + copied.map { "Copied \($0)" } + skipped.map { "Already there: \($0)" } + internalRuntimes(config)
+    }
+
+    /// A beta and the final version of a runtime have the same name.
+    private static func build(_ runtime: String) -> String? {
+        let file = runtime + "/Contents/Resources/RuntimeRoot/System/Library/CoreServices/SystemVersion.plist"
+        guard let data = FileManager.default.contents(atPath: file),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
+        return info["ProductBuildVersion"] as? String
+    }
+
+    static func stopped(_ signal: Int32, after error: Error) -> CommandError {
+        let lines = ((error as? CommandError)?.message ?? "").split(separator: "\n").filter { $0.hasPrefix(leftover) }
+        return CommandError((["stopped, the import is not complete. Run it again to go on."] + lines).joined(separator: "\n"), exitCode: 128 + signal)
     }
 
     /// Shows Apple's image in a private folder, read-only and with every file readable, only while
     /// `work` runs. A runtime has folders that belong to macOS and that nobody else can read.
-    private func withOpenImage<T>(_ image: String, _ work: (String) throws -> T) throws -> T {
+    private func withOpenImage<T>(_ given: String, _ work: (String) throws -> T) throws -> T {
+        // macOS lists an open image by its real path, also when a folder above it is a link.
+        guard let real = realpath(given, nil) else { throw CommandError("cannot find \(given)", exitCode: 66) }
+        let image = String(cString: real)
+        free(real)
         let images = DiskImageTool(runner: runner)
         let state = MountStateFactory.matching(runner)
         let release = ImageReleaseFactory.matching(runner, state: state, images: images)
         let ours = "macos-offload-runtime-"
         @Sendable func close(_ attachment: DiskImageAttachment, force: Bool) throws {
             guard let device = attachment.wholeDisk else { throw CommandError("cannot find the device of \(image)", exitCode: 70) }
-            try release.release(attachment, device: device, force: force)
+            do { try release.release(attachment, device: device, force: force) } catch where !force {
+                // Nothing can be lost in a read-only image, and after an unplug only force works.
+                try release.release(attachment, device: device, force: true)
+            }
             attachment.mountPoints.forEach { rmdir($0) }
         }
-        for open in try state.attachments().attachments(of: image) {
+        /// macOS takes an image down in steps, and lists it without a volume or a device meanwhile.
+        @Sendable func settled() throws -> [DiskImageAttachment] {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while true {
+                let open = try state.attachments().attachments(of: image)
+                if open.allSatisfy({ !$0.mountPoints.isEmpty }) || ContinuousClock.now >= deadline { return open }
+                usleep(20_000)
+            }
+        }
+        for open in try settled() {
             // Only an import that was stopped leaves one of these, and no other import runs now.
             guard !open.mountPoints.isEmpty, open.mountPoints.allSatisfy({ ($0 as NSString).lastPathComponent.hasPrefix(ours) }) else {
-                throw CommandError("\(image) is already open. Eject it in Finder or with: diskutil eject \(open.wholeDisk ?? "DISK")", exitCode: 75)
+                throw CommandError("\(image) is already open. Eject it\(open.mountPoints.isEmpty ? "" : " in Finder or") with: diskutil eject \(open.wholeDisk ?? "DISK")", exitCode: 75)
             }
             try close(open, force: false)
         }
         let folder = fileManager.temporaryDirectory.path + "/" + ours + UUID().uuidString
         try fileManager.createDirectory(atPath: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { rmdir(folder) }
+        // The end of the work waits for a signal that is closing the image already.
+        let closing = NSLock()
         @Sendable func shut(force: Bool) {
+            closing.lock()
+            defer { closing.unlock() }
             do {
-                for open in try state.attachments().attachments(of: image) {
-                    // Nothing can be lost in a read-only image, and after an unplug only force works.
-                    do { try close(open, force: force) } catch where !force { try close(open, force: true) }
-                }
+                for open in try state.attachments().attachments(of: image) where open.wholeDisk != nil { try close(open, force: force) }
+                guard try settled().isEmpty, try state.mounts().entry(at: folder) == nil else { throw CommandError("still open") }
             } catch {
                 FileHandle.standardError.write(Data("Warning: \(image) is still open. Eject it before you disconnect the disk.\n".utf8))
             }
         }
-        defer { shut(force: false) }
         // Closing the image ends the copy with an error, and that error path removes what is unfinished.
         let stop = OSAllocatedUnfairLock<Int32?>(initialState: nil)
         let signals = [SIGINT, SIGTERM, SIGHUP].compactMap { number -> DispatchSourceSignal? in
@@ -451,7 +497,11 @@ extension XcodesCompatibilityActions {
             if unsafeBitCast(signal(number, SIG_IGN), to: Int.self) == unsafeBitCast(SIG_IGN, to: Int.self) { return nil }
             let source = DispatchSource.makeSignalSource(signal: number, queue: .global(qos: .userInitiated))
             source.setEventHandler {
-                stop.withLock { $0 = number }
+                let isFirst = stop.withLock { old in
+                    defer { old = old ?? number }
+                    return old == nil
+                }
+                if isFirst { FileHandle.standardError.write(Data("Stopping. The installer is being closed.\n".utf8)) }
                 shut(force: true)
             }
             source.resume()
@@ -463,17 +513,20 @@ extension XcodesCompatibilityActions {
                 signal(Int32(source.handle), SIG_DFL)
             }
         }
-        func requireRunning() throws {
-            if let number = stop.withLock({ $0 }) { throw CommandError("stopped, the import is not complete. Run it again to go on.", exitCode: 128 + number) }
+        // Runs before the signals end the program again, so a second Ctrl-C cannot leave the image open.
+        defer { shut(force: false) }
+        func requireRunning(after error: Error = CommandError("")) throws {
+            if let number = stop.withLock({ $0 }) { throw Self.stopped(number, after: error) }
         }
         do {
             try images.attach(imagePath: image, mountPoint: folder, readOnly: true, owners: false) {
-                try state.attachments().contains(imagePath: image, mountedAt: folder)
+                try requireRunning()
+                return try state.attachments().contains(imagePath: image, mountedAt: folder)
             }
             try requireRunning()
             return try work(folder)
         } catch {
-            try requireRunning()
+            try requireRunning(after: error)
             throw error
         }
     }
