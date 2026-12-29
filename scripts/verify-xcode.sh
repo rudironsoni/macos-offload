@@ -134,9 +134,10 @@ print(*[k for k, r in json.load(open(sys.argv[1])).items() if r.get("runtimeIden
 import json, sys
 print([r["version"] for r in json.load(sys.stdin)["runtimes"] if r["identifier"] == sys.argv[1]][0])' "$identifier")
   image=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["path"])' "$work/runtimes.json" "${internal%% *}")
+  number=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["build"])' "$work/runtimes.json" "${internal%% *}")
   # Since Xcode 27 this is the folder around the image.
   [ ! -d "$image" ] || image=$(find "$image" -name '*.dmg' -type f | head -1)
-  echo "    version $version, image $image, CoreSimulator $(defaults read /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Info CFBundleVersion)"
+  echo "    version $version ($number), image $image, CoreSimulator $(defaults read /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Info CFBundleVersion)"
   mount | grep CoreSimulator || true
 
   step "install the runtime folder on the disk"
@@ -150,11 +151,13 @@ print([r["version"] for r in json.load(sys.stdin)["runtimes"] if r["identifier"]
   "$bin" xcodes runtime-download "iOS $version" --root "$root" || download_failed="the download ended with $?"
   mkdir -p "$root/Xcode/RuntimeInstallers"
   find "$root/Xcode/RuntimeInstallers" -maxdepth 4 -exec ls -ld {} + | cut -c1-250
-  installer=$(find "$root/Xcode/RuntimeInstallers" -name '*.dmg' -type f | head -1)
+  # The folder has the build number in its name. Another one is a runtime that nobody asked for.
+  installer=$(find "$root/Xcode/RuntimeInstallers" -path "*_$number.exportedBundle/*" -name '*.dmg' -type f | head -1)
   if [ -z "$installer" ]; then
     # Go on with the image that macOS installed, to see the rest too. The job fails at the end.
-    [ -n "$download_failed" ] || download_failed="the download has no .dmg"
+    [ -n "$download_failed" ] || download_failed="the download has no .dmg of $number"
     echo "    $download_failed"
+    find "$root/Xcode/RuntimeInstallers" -mindepth 1 -delete
     installer="$root/Apple.dmg"
     cp "$image" "$installer"
   fi
