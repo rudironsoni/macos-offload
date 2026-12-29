@@ -25,27 +25,20 @@ extension MountActions {
         let plan = "check \(mount.imagePath.shellQuoted) for damage, because the SSD went away while it was in use"
         guard !dryRun else { return [plan] }
 
-        try runOrThrow(images.attachWithoutMountCommand(imagePath: mount.imagePath))
-        let attached = try state.attachments().attachments(of: mount.imagePath)
-        guard attached.count == 1, attached[0].mountPoints.isEmpty, let disk = attached[0].wholeDisk else {
-            throw CommandError("cannot tell which disk \(mount.imagePath) is", exitCode: 75)
-        }
-        let device = disk.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
-        let result = Result {
-            try runner.run("/sbin/fsck_apfs", arguments: ["-n", device], environment: [:], timeoutSeconds: Self.checkLimit)
-        }
-        let release = Result { try eject(attached[0], force: false, dryRun: false) }
+        let result = Result { try answerOfCheck(mount) }
+        // Whatever stopped the check, the image was attached only for it.
+        let release = Result { try releaseAfterCheck(mount) }
         try PowerWindow.check()
 
         // 8 is damage. 65 is a disk in use, 66 one that cannot be opened, and 124 and more a check that
         // took too long or was ended. Those say nothing about the files.
-        let code = try result.get().exitCode
+        let code = try result.get()
         let isUnknown = (64...78).contains(code) || code >= 124
         guard code == 0 || isUnknown else {
             try change(config) { $0.damaged = Set($0.damaged ?? []).union([mount.id]).sorted() }
             throw Self.damage(mount)
         }
-        _ = try release.get()
+        try release.get()
         guard code == 0 else {
             logger.error("the check of \(mount.id, privacy: .public) ended with \(code)")
             return [plan, "Warning: \(mount.id) was not checked for damage, because the check did not finish. The next connection tries again."]
@@ -55,6 +48,27 @@ extension MountActions {
             $0.damaged = Self.without(mount.id, $0.damaged)
         }
         return [plan]
+    }
+
+    private func answerOfCheck(_ mount: ManagedMount) throws -> Int32 {
+        try runOrThrow(images.attachWithoutMountCommand(imagePath: mount.imagePath))
+        let attached = try state.attachments().attachments(of: mount.imagePath)
+        guard attached.count == 1, attached[0].mountPoints.isEmpty, let disk = attached[0].wholeDisk else {
+            throw CommandError("cannot tell which disk \(mount.imagePath) is", exitCode: 75)
+        }
+        let device = disk.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
+        return try runner.run("/sbin/fsck_apfs", arguments: ["-n", device], environment: [:], timeoutSeconds: Self.checkLimit).exitCode
+    }
+
+    /// A sleep or an eject of the SSD ends the window of the check, and then nothing else could take
+    /// the image away. So this has a short one of its own.
+    private func releaseAfterCheck(_ mount: ManagedMount) throws {
+        let window = PowerWindow.current.map { _ in PowerWindow(deadline: .now + .seconds(5)) { true } }
+        try PowerWindow.$current.withValue(window) {
+            for attachment in try state.attachments().attachments(of: mount.imagePath) where attachment.mountPoints.isEmpty {
+                _ = try eject(attachment, force: false, dryRun: false)
+            }
+        }
     }
 
     /// The check attaches and ejects the image, and each of that is an event that wakes the agent.

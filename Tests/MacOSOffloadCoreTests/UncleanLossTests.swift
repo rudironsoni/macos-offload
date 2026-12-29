@@ -10,13 +10,16 @@ private final class LossWorld {
     let check = LockedBox(ProcessResult(exitCode: 0, stdout: "", stderr: ""))
     /// Each attach and eject is an event for the agent.
     let onDisk = LockedBox<@Sendable () -> Void>({})
+    let duringCheck = LockedBox<@Sendable () -> Void>({})
     var config: StorageConfig { world.config }
 
     init(_ components: [String] = ["archives", "previews"]) throws {
-        let (check, onDisk) = (self.check, onDisk)
+        let (check, onDisk, duringCheck) = (self.check, onDisk, duringCheck)
         world = try ComponentWorld { executable, arguments in
             if executable == "/usr/sbin/diskutil", arguments.contains("attach") || arguments.first == "eject" { onDisk.value() }
-            return executable == "/sbin/fsck_apfs" ? check.value : nil
+            guard executable == "/sbin/fsck_apfs" else { return nil }
+            duringCheck.value()
+            return check.value
         }
         _ = try world.install(ComponentRequest(only: components))
     }
@@ -157,6 +160,29 @@ private struct LosingProbe: MountProbing {
     context.trigger()
     context.queue.sync {}
     #expect(loss.checks.count == 4 && loss.world.snapshot()?.state == .ready)
+}
+
+/// The Mac goes to sleep, or the user ejects the SSD. The image was attached only for the check.
+@Test(arguments: ["attach", "check"]) func aCheckThatIsCutOffLeavesNothingAttached(_ moment: String) throws {
+    let loss = try LossWorld()
+    try loss.lose()
+    try loss.comeBack()
+    let isValid = LockedBox(true)
+    let end: @Sendable () -> Void = { isValid.update { $0 = false } }
+    if moment == "check" { loss.duringCheck.update { $0 = end } } else { loss.onDisk.update { $0 = end } }
+    loss.check.update { $0 = ProcessResult(exitCode: 124, stdout: "", stderr: "") }
+    let error = #expect(throws: CommandError.self) {
+        try PowerWindow.$current.withValue(PowerWindow(deadline: nil) { isValid.value }) { _ = try loss.agent().reconcile() }
+    }
+    #expect(error?.message.contains("power transition") == true)
+    #expect(try loss.world.state.attachments().isEmpty)
+    #expect(loss.world.snapshot()?.unchecked == ["archives"] && loss.world.snapshot()?.damaged == nil)
+
+    // After the wake it is checked again.
+    (isValid.update { $0 = true }, loss.duringCheck.update { $0 = {} }, loss.onDisk.update { $0 = {} })
+    loss.check.update { $0 = ProcessResult(exitCode: 0, stdout: "", stderr: "") }
+    try loss.agent().reconcile()
+    #expect(loss.world.attached == ["archives", "previews"])
 }
 
 /// No answer proves no damage. Files that are fine must not stay away because of it.
