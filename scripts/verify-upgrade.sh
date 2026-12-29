@@ -19,7 +19,7 @@ work=$(cd "$(mktemp -d "$RUNNER_TEMP/offload-upgrade.XXXXXXXX")" && pwd -P)
 mkdir "$work/tmp"
 export TMPDIR="$work/tmp/"
 unset MACOS_OFFLOAD_ROOT
-writer= home="$work/none" ssd="$work/none"
+writer= asleep= home="$work/none" ssd="$work/none"
 step() { echo "==> $* (${SECONDS} s)"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 wait_for() { # seconds, description, command
@@ -42,6 +42,7 @@ cleanup() {
   result=$?
   trap - EXIT
   stop_writer
+  [ -z "$asleep" ] || kill -CONT "$asleep" 2>/dev/null || true
   launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
   images | sed -E 's/^.* on (.*) \([^(]*$/\1/' | while read -r folder; do hdiutil detach -quiet "$folder" || true; done
   if connected; then hdiutil detach -quiet "$ssd" || result=1; fi
@@ -123,8 +124,14 @@ for way in "repair at once" "log in again"; do
 
   step "pull the disk and connect it again"
   since=$(date '+%F %T')
+  # macOS asks the agent before it detaches, and the agent then closes the images. Nobody asks before a
+  # cable is pulled, so the agent must not be able to answer here.
+  asleep=$(agent_pid)
+  kill -STOP "$asleep"
   hdiutil detach -quiet -force "$ssd" || echo "    hdiutil answered $?"
-  wait_for 30 "the disk is still there" gone
+  wait_for 60 "the disk is still there" gone
+  kill -CONT "$asleep"
+  asleep=
   wait_for 30 "dead folders were not released" none_mounted
   connect
   wait_for 60 "the folders did not come back" all_mounted
