@@ -1,6 +1,6 @@
 import Foundation
 
-/// An image that was in use when its disk went away can be damaged. One that holds files that nobody
+/// An image that was in use when its disk went away or the Mac crashed can be damaged. One that holds files that nobody
 /// can make again is checked once before it is mounted again.
 extension MountActions {
     /// Generous: 100,000 files take less than a second.
@@ -9,7 +9,7 @@ extension MountActions {
     private static func isYours(_ mount: ManagedMount) -> Bool { Components.component(mount.id)?.data == .yours }
 
     func markInUse(_ mount: ManagedMount, config: StorageConfig) {
-        guard Self.isYours(mount), !InUseMark.isSet(on: mount.imagePath) else { return }
+        guard Self.isYours(mount), !InUseMark.isLeft(on: mount.imagePath) else { return }
         do { try InUseMark.set(on: mount.imagePath) }
         catch {
             logger.error("\(describe(error), privacy: .public)")
@@ -47,7 +47,7 @@ extension MountActions {
     /// The caller knows that the image is not mounted. Nothing when it needs no check. Throws when it is
     /// damaged: then it must not be mounted.
     func checkAfterLoss(_ mount: ManagedMount, config: StorageConfig, dryRun: Bool) throws -> [String] {
-        let plan = "check \(mount.imagePath.shellQuoted) for damage, because the SSD went away while it was in use"
+        let plan = "check \(mount.imagePath.shellQuoted) for damage, because it was not closed cleanly"
         guard !dryRun else { return needsCheck(mount, config: config) ? [plan] : [] }
         switch try checkAfterLoss(mount, config: config) {
         case .notNeeded: return []
@@ -127,7 +127,7 @@ extension MountActions {
 
     private static func damage(_ mount: ManagedMount) -> CommandError {
         CommandError(
-            "\(mount.id) stays locked: the SSD went away while it was in use, and macOS now finds damage in it. "
+            "\(mount.id) stays locked: it was not closed cleanly, and macOS now finds damage in it. "
                 + "Open \(mount.imagePath) in Disk Utility, run First Aid and eject it. Then run macos-offload mounts repair.",
             exitCode: 78
         )

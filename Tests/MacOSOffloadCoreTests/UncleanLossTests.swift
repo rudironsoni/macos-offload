@@ -141,7 +141,6 @@ func theAgentRemembersWhatWasMounted(_ how: String) throws {
     #expect(throws: CommandError.self) { try agent.sleep() }
     #expect(throws: CommandError.self) { try agent.wake() }
     try loss.comeBack()
-    try InUseMark.set(on: Components.mounts(ids: ["archives"], config: loss.config)[0].imagePath, session: "before the restart")
     try loss.agent().reconcile()
     #expect(loss.checks.count == 1)
 }
@@ -168,16 +167,6 @@ func theAgentRemembersWhatWasMounted(_ how: String) throws {
     chmod(image, 0o300)
     defer { chmod(image, 0o700) }
     #expect(InUseMark.isLeft(on: image))
-}
-
-/// Unreadable is not the same as marked: the next mount has to write a mark that counts.
-@Test func aMountReplacesAMarkThatCannotBeRead() throws {
-    let loss = try LossWorld()
-    let image = Components.mounts(ids: ["archives"], config: loss.config)[0].imagePath
-    try InUseMark.set(on: image, session: String(repeating: "x", count: 500))
-    #expect(InUseMark.isLeft(on: image) && !InUseMark.isSet(on: image))
-    _ = try loss.reconcile()
-    #expect(InUseMark.isSet(on: image))
 }
 
 /// An eject or a sleep stops the command, or it runs out of time. macOS can finish the attach all the
@@ -343,16 +332,21 @@ private struct ScriptedRelease: ImageReleasing {
     }
 }
 
-/// A restart of the Mac leaves the mark too, and a check at each login would only cost time.
-@Test func aMarkFromBeforeTheLastStartOfTheMacIsOld() throws {
+/// Nobody closed the images when the Mac crashed or lost power. A normal shutdown looks the same.
+@Test func anImageFromBeforeARestartOfTheMacIsChecked() throws {
     let loss = try LossWorld()
     let image = Components.mounts(ids: ["archives"], config: loss.config)[0].imagePath
-    #expect(InUseMark.isLeft(on: image))
     loss.world.detachAll()
-    try InUseMark.set(on: image, session: "another start")
-    _ = try loss.reconcile()
-    #expect(loss.checks.isEmpty)
-    #expect(InUseMark.isLeft(on: image))
+    // The mark of another start of the Mac, or of another Mac.
+    let value = "another start"
+    try #require(setxattr(image, "io.github.rudironsoni.macos-offload.in-use", value, value.utf8.count, 0, XATTR_NOFOLLOW) == 0)
+    // The agent of the new start knows nothing about the old one.
+    try? FileManager.default.removeItem(atPath: loss.config.mountStatePath)
+    try loss.agent().reconcile()
+    #expect(loss.checks.count == 1)
+    #expect(loss.world.attached == ["archives", "previews"])
+    try loss.agent().reconcile()
+    #expect(loss.checks.count == 1)
 }
 
 /// After a sleep the images are attached again. That is no loss.
