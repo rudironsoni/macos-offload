@@ -115,6 +115,9 @@ public struct MountLifecycleSnapshot: Codable, Equatable, Sendable {
     var attachedRoots: AttachedRoots?
     /// Images that were in use when the disk went away. They are checked before they are mounted again.
     var unchecked: [String]?
+    /// Images whose check found damage. The agent leaves them alone until the disk comes back or
+    /// the user runs repair.
+    var damaged: [String]?
 
     public init(
         schemaVersion: Int = 1,

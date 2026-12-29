@@ -8,11 +8,16 @@ private final class LossWorld {
     let world: ComponentWorld
     /// What fsck_apfs answers.
     let check = LockedBox(ProcessResult(exitCode: 0, stdout: "", stderr: ""))
+    /// Each attach and eject is an event for the agent.
+    let onDisk = LockedBox<@Sendable () -> Void>({})
     var config: StorageConfig { world.config }
 
     init(_ components: [String] = ["archives", "previews"]) throws {
-        let check = self.check
-        world = try ComponentWorld { executable, _ in executable == "/sbin/fsck_apfs" ? check.value : nil }
+        let (check, onDisk) = (self.check, onDisk)
+        world = try ComponentWorld { executable, arguments in
+            if executable == "/usr/sbin/diskutil", arguments.contains("attach") || arguments.first == "eject" { onDisk.value() }
+            return executable == "/sbin/fsck_apfs" ? check.value : nil
+        }
         _ = try world.install(ComponentRequest(only: components))
     }
 
@@ -108,6 +113,50 @@ private struct LosingProbe: MountProbing {
     _ = try loss.reconcile()
     #expect(loss.world.attached == ["archives", "previews"])
     #expect(loss.checks.count == 3)
+}
+
+/// The check itself attaches and ejects the image, and both wake the agent again.
+@Test func theAgentAsksOnlyOnceAboutADamagedImage() throws {
+    let loss = try LossWorld()
+    try loss.lose()
+    try loss.comeBack()
+    loss.check.update { $0 = ProcessResult(exitCode: 8, stdout: "", stderr: "error: btn") }
+    let context = MountAgentContext(actions: loss.world.actions, config: loss.config, effectiveRoot: EffectiveRootCache(),
+                                    flusher: MountFlusher(state: loss.world.state, syncer: RecordingSyncer()), settleDelay: 0)
+    loss.onDisk.update { $0 = { [weak context] in context?.trigger() } }
+    context.trigger()
+    waitFor("the others") { loss.world.attached == ["previews"] }
+    usleep(1_000_000)
+    context.queue.sync {}
+    #expect(loss.checks.count == 1)
+    #expect(loss.world.snapshot()?.failures?["archives"]?.contains("First Aid") == true)
+    #expect(loss.alerts.count { $0.contains("archives stays locked") } == 1)
+
+    // The user opens it in Disk Utility, as the message says. Nobody takes it away.
+    let archives = Components.mounts(ids: ["archives"], config: loss.config)[0]
+    loss.world.state.attach(archives)
+    loss.world.state.keepOnlyTheImage(archives)
+    context.trigger()
+    context.queue.sync {}
+    #expect(throws: CommandError.self) { try loss.world.actions.reconcileInstalled(config: loss.config) }
+    #expect(try loss.world.state.attachments().attachments(of: archives.imagePath).count == 1)
+    #expect(loss.checks.count == 1)
+    loss.world.state.detach(archives)
+
+    // Repair asks again, and so does the next connection of the SSD.
+    #expect(throws: CommandError.self) { try loss.world.install() }
+    #expect(loss.checks.count == 2)
+    try loss.lose()
+    try loss.comeBack()
+    context.trigger()
+    context.queue.sync {}
+    #expect(loss.checks.count == 3)
+    loss.check.update { $0 = ProcessResult(exitCode: 0, stdout: "", stderr: "") }
+    _ = try loss.world.install()
+    #expect(loss.world.attached == ["archives", "previews"])
+    context.trigger()
+    context.queue.sync {}
+    #expect(loss.checks.count == 4 && loss.world.snapshot()?.state == .ready)
 }
 
 /// No answer proves no damage. Files that are fine must not stay away because of it.

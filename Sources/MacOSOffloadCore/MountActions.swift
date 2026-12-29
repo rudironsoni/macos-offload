@@ -265,6 +265,7 @@ public struct MountActions {
             try MountOperation.requireClear(config)
             // This saves the three of an old version. Never forget anything else that is there.
             if let missing = try missingSavedState(config), missing.isMoreThanClassic { throw missing.error }
+            if !dryRun { try forgetDamage(config) }
             let actions = try reconcileLocked(config: config, dryRun: dryRun, createImages: createImages, selection: nil)
             if !dryRun { try requireFolders(config) }
             return actions
@@ -1228,6 +1229,7 @@ public struct MountActions {
                     try Components.refuseLink(at: mount.mountPoint, below: config.home)
                     try validateMountPaths(mount)
                     try requireImage(mount)
+                    try requireNoKnownDamage(mount, config: config)
                     actions += try self.mount(managedMount: mount, config: config, dryRun: dryRun, rollback: nil, onAttach: onAttach)
                 } catch {
                     try PowerWindow.check()
@@ -1493,7 +1495,9 @@ public struct MountActions {
         }
         snapshot.attachedRoots = attachedRoots(for: snapshot, previous: previous?.knownRoots)
         snapshot.unchecked = previous?.unchecked
-        if let previous, previous.lastSleep == snapshot.lastSleep,
+        // The next connection of the disk asks again.
+        snapshot.damaged = snapshot.state == .waitingForVolume ? nil : previous?.damaged
+        if let previous, previous.damaged == snapshot.damaged, previous.lastSleep == snapshot.lastSleep,
            previous.verifiedEjectionAt == snapshot.verifiedEjectionAt, previous.failures == snapshot.failures,
            previous.state == snapshot.state,
            previous.rootPath == snapshot.rootPath,

@@ -11,7 +11,7 @@ extension MountActions {
         let ids = mounts.map(\.id).filter { Components.component($0)?.data == .yours }
         guard !ids.isEmpty else { return }
         do {
-            try saveUnchecked(config) { $0.formUnion(ids) }
+            try change(config) { $0.unchecked = Set($0.unchecked ?? []).union(ids).sorted() }
         } catch {
             // Without the mark there is no check. Keeping the dead mount would be worse.
             logger.error("cannot remember to check \(ids.joined(separator: ", "), privacy: .public): \(describe(error), privacy: .public)")
@@ -42,28 +42,51 @@ extension MountActions {
         let code = try result.get().exitCode
         let isUnknown = (64...78).contains(code) || code >= 124
         guard code == 0 || isUnknown else {
-            throw CommandError(
-                "\(mount.id) stays locked: the SSD went away while it was in use, and macOS now finds damage in it. "
-                    + "Open \(mount.imagePath) in Disk Utility, run First Aid and eject it. Then run macos-offload mounts repair.",
-                exitCode: 78
-            )
+            try change(config) { $0.damaged = Set($0.damaged ?? []).union([mount.id]).sorted() }
+            throw Self.damage(mount)
         }
         _ = try release.get()
         guard code == 0 else {
             logger.error("the check of \(mount.id, privacy: .public) ended with \(code)")
             return [plan, "Warning: \(mount.id) was not checked for damage, because the check did not finish. The next connection tries again."]
         }
-        try saveUnchecked(config) { $0.remove(mount.id) }
+        try change(config) {
+            $0.unchecked = Self.without(mount.id, $0.unchecked)
+            $0.damaged = Self.without(mount.id, $0.damaged)
+        }
         return [plan]
     }
 
-    private func saveUnchecked(_ config: StorageConfig, _ change: (inout Set<String>) -> Void) throws {
-        guard var snapshot = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager) else { return }
-        var ids = Set(snapshot.unchecked ?? [])
-        change(&ids)
-        let unchecked = ids.isEmpty ? nil : ids.sorted()
-        guard unchecked != snapshot.unchecked else { return }
-        snapshot.unchecked = unchecked
+    /// The check attaches and ejects the image, and each of that is an event that wakes the agent.
+    /// Without this it would check again for ever, and eject the image that the user repairs.
+    func requireNoKnownDamage(_ mount: ManagedMount, config: StorageConfig) throws {
+        let damaged = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager)?.damaged ?? []
+        guard !damaged.contains(mount.id) else { throw Self.damage(mount) }
+    }
+
+    /// The user asked, so every image is checked again.
+    func forgetDamage(_ config: StorageConfig) throws {
+        try change(config) { $0.damaged = nil }
+    }
+
+    private static func damage(_ mount: ManagedMount) -> CommandError {
+        CommandError(
+            "\(mount.id) stays locked: the SSD went away while it was in use, and macOS now finds damage in it. "
+                + "Open \(mount.imagePath) in Disk Utility, run First Aid and eject it. Then run macos-offload mounts repair.",
+            exitCode: 78
+        )
+    }
+
+    private static func without(_ id: String, _ ids: [String]?) -> [String]? {
+        let left = (ids ?? []).filter { $0 != id }
+        return left.isEmpty ? nil : left
+    }
+
+    private func change(_ config: StorageConfig, _ change: (inout MountLifecycleSnapshot) -> Void) throws {
+        guard let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: fileManager) else { return }
+        var snapshot = previous
+        change(&snapshot)
+        guard snapshot != previous else { return }
         try MountLifecycleFiles.write(snapshot: snapshot, config: config, fileManager: fileManager)
     }
 }
