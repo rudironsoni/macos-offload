@@ -150,7 +150,11 @@ private struct LosingProbe: MountProbing {
     // Repair asks again, and so does the next connection of the SSD.
     #expect(throws: CommandError.self) { try loss.world.install() }
     #expect(loss.checks.count == 2)
-    try loss.lose()
+    // The agent sees the loss itself.
+    try FileManager.default.moveItem(atPath: loss.config.root, toPath: loss.config.root + ".away")
+    context.trigger()
+    context.queue.sync {}
+    #expect(loss.world.snapshot()?.state == .waitingForVolume)
     try loss.comeBack()
     context.trigger()
     context.queue.sync {}

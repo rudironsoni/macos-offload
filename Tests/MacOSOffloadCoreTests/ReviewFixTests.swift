@@ -210,7 +210,9 @@ private final class TimeoutRunner: CommandRunning, @unchecked Sendable {
         config: config, fileManager: .default)
     for mount in Components.mounts(ids: ["previews"], config: config) { try writeCapacity(ComponentWorld.capacity, of: mount.imagePath) }
     let runner = TimeoutRunner()
-    _ = try MountActions(runner: runner, state: FakeMountState()).compact(config: config, only: nil, dryRun: false)
+    var actions = MountActions(runner: runner, state: FakeMountState())
+    actions.isStopped = { false }
+    _ = try actions.compact(config: config, only: nil, dryRun: false)
     #expect(runner.compactLimits.value == [.infinity])
     // The real runner accepts it.
     #expect(try SystemCommandRunner().run("/usr/bin/true", arguments: [], environment: [:], timeoutSeconds: .infinity).succeeded)

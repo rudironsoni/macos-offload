@@ -94,7 +94,8 @@ func phaseNineCompactOnlyVerifiedDetachedImages(_ mode:String) throws {
         if mode == "failure" && args.first == "compact" { return ProcessResult(exitCode:2,stdout:"",stderr:"busy") }
         return nil
     }
-    let actions = MountActions(runner:runner,state:State(mode:mode,mount:mode == "race" ? mounts.first! : mounts.last!))
+    var actions = MountActions(runner:runner,state:State(mode:mode,mount:mode == "race" ? mounts.first! : mounts.last!))
+    actions.isStopped = { false }
     func execute() throws -> [String] { try actions.compact(config:c,only:nil,dryRun:mode == "preview") }
     if ["preview","detached"].contains(mode) {
         #expect(try execute().count == 2)
