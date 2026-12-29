@@ -121,6 +121,17 @@ enum StorageTransfer {
         return size.bytes
     }
 
+    /// The first file or folder below `path` that this user cannot read, and so cannot copy.
+    static func unreadable(_ path: String) throws -> String? {
+        guard let type = try info(path).map({ $0.st_mode & S_IFMT }), type == S_IFDIR || type == S_IFREG else { return nil }
+        guard access(path, type == S_IFDIR ? R_OK | X_OK : R_OK) == 0 else { return path }
+        guard type == S_IFDIR else { return nil }
+        for name in try fm.contentsOfDirectory(atPath: path) {
+            if let found = try unreadable(path + "/" + name) { return found }
+        }
+        return nil
+    }
+
     /// Mostly empty, like the disk of a virtual machine. A compressed file also uses few blocks.
     private static func isSparse(_ node: stat) -> Bool {
         node.st_mode & S_IFMT == S_IFREG && node.st_flags & UInt32(UF_COMPRESSED) == 0 && Int64(node.st_blocks) * 512 < node.st_size

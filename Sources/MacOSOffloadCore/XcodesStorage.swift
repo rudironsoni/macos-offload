@@ -293,6 +293,10 @@ extension XcodesCompatibilityActions {
         guard image || (path.hasSuffix(".simruntime") && node.st_mode & S_IFMT == S_IFDIR) else {
             throw CommandError("supply a regular DMG or a .simruntime directory, without symlinks", exitCode: 64)
         }
+        if !image, let part = try StorageTransfer.unreadable(path) {
+            throw CommandError("macOS does not let you read \(part), so this folder cannot be copied completely. "
+                + "Use the whole installer, which needs no copy of single files: macos-offload xcodes runtime-import /path/to/Runtime.dmg", exitCode: 78)
+        }
         func work() throws -> [String] {
             let config = try storage(given, apps: false)
             let actions = MountActions(runner: runner)

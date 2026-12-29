@@ -475,6 +475,24 @@ func theStepsAfterAnImportWorkNextToAnotherSourceOfRuntimes(_ ids: [String], _ i
     #expect(try String(contentsOfFile: stored, encoding: .utf8) == "only copy")
 }
 
+/// iOS 26 has a folder like this one. Half a runtime must never look like a whole one.
+@Test(arguments: [true, false])
+func aRuntimeWithProtectedPartsNamesTheWholeImage(_ isFolder: Bool) throws {
+    let (c, _) = try lab()
+    let fm = FileManager.default
+    let source = c.home + "/iOS.simruntime", part = source + "/Contents/protected"
+    try fm.createDirectory(atPath: source + "/Contents", withIntermediateDirectories: true)
+    if isFolder { try fm.createDirectory(atPath: part, withIntermediateDirectories: false) } else { try Data().write(to: URL(fileURLWithPath: part)) }
+    try #require(chmod(part, 0) == 0)
+    defer { chmod(part, 0o700) }
+    let tool = XcodesCompatibilityActions(runner: EngineRunner())
+    for dryRun in [true, false] {
+        let error = #expect(throws: CommandError.self) { try tool.importRuntime(source, config: c, dryRun: dryRun) }
+        #expect(error?.exitCode == 78)
+        #expect(error?.message.contains(part) == true && error?.message.contains("runtime-import /path/to/Runtime.dmg") == true, "\(error?.message ?? "")")
+    }
+}
+
 @Test func untestedComponentsSaySo() {
     for id in ["runtimes", "runtime-image", "xcode-apps"] {
         #expect(Components.all.first { $0.id == id }?.title.contains("experimental, not tested with a real") == true, "\(id)")
