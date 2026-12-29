@@ -12,12 +12,12 @@ private struct FakeRelease: ImageReleasing {
 
     func plan(_: DiskImageAttachment, device: String, at _: String?, force _: Bool) -> String { device }
 
-    func attempt(_ attachment: DiskImageAttachment, device _: String, at _: String?, force: Bool) throws -> String? {
+    func attempt(_ attachment: DiskImageAttachment, device _: String, at _: String?, force: Bool) throws -> ImageReleaseAttempt {
         #expect(!force)
         let mount = try #require(mounts.first { $0.imagePath == attachment.imagePath })
-        if let refusal = try hold(mount) { return refusal }
+        if let refusal = try hold(mount) { return ImageReleaseAttempt(refusal: refusal) }
         state.detach(mount)
-        return nil
+        return ImageReleaseAttempt(unmounted: true, ejected: true)
     }
 }
 

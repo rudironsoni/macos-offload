@@ -285,7 +285,8 @@ final class AgentLifecycle {
                 guard let saved = try MountLifecycleFiles.loadConfiguration(config: config, fileManager: .default) else { return }
                 let previous = MountLifecycleFiles.loadSnapshot(config: config, fileManager: .default)
                 var report = SleepReport(volumeUUID: saved.volumeUUID, startedAt: Date())
-                var ids: [String] = []
+                // Until they are detached. The SSD can be gone already, and then this says what was lost.
+                var ids = previous?.mountedIDs ?? []
                 func record(_ error: String? = nil) throws {
                     var snapshot = MountLifecycleSnapshot(state: .sleeping, rootPath: config.root,
                         volumeUUID: saved.volumeUUID, mountedIDs: ids, lastError: error)

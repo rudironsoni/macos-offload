@@ -195,7 +195,10 @@ snapshot >"$work/before"
 
 step "unplug by force"
 "$bin" mounts flush --root "$root" --home "$home" >/dev/null
-hdiutil detach -quiet -force "$ssd"
+# macOS can answer "busy" although the disk is gone. What counts is that it is gone.
+hdiutil detach -quiet -force "$ssd" || echo "    hdiutil answered $?"
+unplugged() { ! mount | grep -Fq " on $ssd ("; }
+wait_for 30 "the disk is still there after the unplug" unplugged
 wait_for 60 "dead mounts were not released" none_mounted
 
 step "without the disk"

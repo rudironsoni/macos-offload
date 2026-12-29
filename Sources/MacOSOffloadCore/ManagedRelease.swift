@@ -93,20 +93,20 @@ struct ManagedRelease: Sendable {
             if let error = flusher.sync(mount.mountPoint).error { throw CommandError(error, exitCode: 74) }
         }
         // The mount can change hands meanwhile, so each try looks again.
-        var wasMounted = false
+        var isWritten = false
         while let attachment = try attachment(of: mount) {
             try PowerWindow.check()
             let refusal: String
             if let device = attachment.wholeDisk ?? attachment.devices.first {
                 let isMounted = !attachment.mountPoints.isEmpty
-                wasMounted = wasMounted || isMounted
-                let answer = try releaser.attempt(attachment, device: device, at: isMounted ? mount.mountPoint : nil, force: false)
+                let result = try releaser.attempt(attachment, device: device, at: isMounted ? mount.mountPoint : nil, force: false)
+                isWritten = isWritten || result.unmounted
                 if try self.attachment(of: mount) == nil {
-                    // Gone without a success is a disk that went away. A leftover was cut off before.
-                    if answer == nil, wasMounted { InUseMark.clear(on: mount.imagePath) }
+                    // Everything else is a disk that went away, before or during this.
+                    if isWritten, result.ejected { InUseMark.clear(on: mount.imagePath) }
                     return
                 }
-                refusal = answer ?? "image still attached after eject: \(attachment.imagePath)"
+                refusal = result.refusal ?? "image still attached after eject: \(attachment.imagePath)"
             } else {
                 refusal = "attached image has no device to eject: \(attachment.imagePath)"
             }

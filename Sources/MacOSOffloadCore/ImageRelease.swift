@@ -5,8 +5,17 @@ import Foundation
 /// that shows it, or nil for a leftover.
 protocol ImageReleasing: Sendable {
     func plan(_ attachment: DiskImageAttachment, device: String, at mountPoint: String?, force: Bool) -> String
-    /// One try. Nil when macOS let go of the image, else why it did not.
-    func attempt(_ attachment: DiskImageAttachment, device: String, at mountPoint: String?, force: Bool) throws -> String?
+    func attempt(_ attachment: DiskImageAttachment, device: String, at mountPoint: String?, force: Bool) throws -> ImageReleaseAttempt
+}
+
+/// What one try did.
+struct ImageReleaseAttempt: Sendable {
+    /// Why macOS did not let go of the image. Nil when it is gone, also when it went away by itself.
+    var refusal: String?
+    /// We closed its volumes without force, so everything in them was written.
+    var unmounted = false
+    /// We ejected it.
+    var ejected = false
 }
 
 extension ImageReleasing {
@@ -14,7 +23,7 @@ extension ImageReleasing {
     /// refusal is tried again until the time is up.
     func release(_ attachment: DiskImageAttachment, device: String, force: Bool, patience: TimeInterval = 5) throws {
         let deadline = ContinuousClock.now + .seconds(patience)
-        while let refusal = try attempt(attachment, device: device, at: nil, force: force) {
+        while let refusal = try attempt(attachment, device: device, at: nil, force: force).refusal {
             guard ContinuousClock.now < deadline else { throw CommandError(refusal, exitCode: 75) }
             usleep(200_000)
         }
@@ -43,38 +52,43 @@ struct HeldImageRelease: ImageReleasing {
 
     /// macOS may be taking a dead image down at the same time and then waits for our handle.
     /// So a busy image is let go here, and the next try checks everything again.
-    func attempt(_ attachment: DiskImageAttachment, device: String, at _: String?, force: Bool) throws -> String? {
+    func attempt(_ attachment: DiskImageAttachment, device: String, at _: String?, force: Bool) throws -> ImageReleaseAttempt {
         try PowerWindow.check()
         guard let image = hold(device) else {
             let reason = "cannot open \(device): \(String(cString: strerror(errno)))"
             let isAttached = try state.attachments().attachments(of: attachment.imagePath).contains { $0.devices.contains(device) }
-            return isAttached ? reason : nil
+            return ImageReleaseAttempt(refusal: isAttached ? reason : nil)
         }
         defer { close(image) }
         guard let current = try state.attachments().attachments(of: attachment.imagePath)
             .first(where: { $0.devices.contains(device) }) else {
-            return nil // It went away by itself. The number may belong to another disk now.
+            return ImageReleaseAttempt() // It went away by itself. The number may belong to another disk now.
         }
         // An APFS volume sits on a second disk with its own number.
         var others: [Int32] = []
         defer { others.forEach { close($0) } }
         for other in current.devices where other != device && DiskImageAttachment.isWholeDisk(other) {
-            guard let held = hold(other) else { return "cannot open \(other): \(String(cString: strerror(errno)))" }
+            guard let held = hold(other) else { return ImageReleaseAttempt(refusal: "cannot open \(other): \(String(cString: strerror(errno)))") }
             others.append(held)
         }
+        var result = ImageReleaseAttempt(unmounted: !force && !current.mountPoints.isEmpty)
         for mountPoint in current.mountPoints {
             let code = unmountVolume(mountPoint, force ? MNT_FORCE : 0)
             guard try code == 0 || state.mounts().entry(at: mountPoint) == nil else {
-                return "cannot unmount \(mountPoint): \(String(cString: strerror(code)))"
+                return ImageReleaseAttempt(refusal: "cannot unmount \(mountPoint): \(String(cString: strerror(code)))")
             }
+            if code != 0 { result.unmounted = false }
         }
         others.forEach { close($0) }
         others = []
 
         try PowerWindow.check()
-        guard ioctl(image, Self.eject) != 0 else { return nil }
-        let code = errno
-        return code == ENXIO || code == ENODEV ? nil : "cannot eject \(device): \(String(cString: strerror(code)))"
+        if ioctl(image, Self.eject) == 0 {
+            result.ejected = true
+        } else if errno != ENXIO, errno != ENODEV {
+            result.refusal = "cannot eject \(device): \(String(cString: strerror(errno)))"
+        }
+        return result
     }
 
     /// Nil, with errno, when the device is going away or busy.
@@ -93,12 +107,12 @@ struct CommandImageRelease: ImageReleasing {
         images.ejectCommand(target: mountPoint ?? device, force: force).map(\.shellQuoted).joined(separator: " ")
     }
 
-    func attempt(_: DiskImageAttachment, device: String, at mountPoint: String?, force: Bool) throws -> String? {
+    func attempt(_: DiskImageAttachment, device: String, at mountPoint: String?, force: Bool) throws -> ImageReleaseAttempt {
         let command = images.ejectCommand(target: mountPoint ?? device, force: force)
         let result = try runner.run(command[0], arguments: Array(command.dropFirst()), environment: [:], timeoutSeconds: 300)
-        guard !result.succeeded else { return nil }
+        guard !result.succeeded else { return ImageReleaseAttempt(unmounted: !force && mountPoint != nil, ejected: true) }
         let detail = (result.stderr + "\n" + result.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
-        return detail.isEmpty ? "command failed: \(command.joined(separator: " "))" : detail
+        return ImageReleaseAttempt(refusal: detail.isEmpty ? "command failed: \(command.joined(separator: " "))" : detail)
     }
 }
 

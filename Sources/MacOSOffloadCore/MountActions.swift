@@ -1598,7 +1598,7 @@ public struct MountActions {
                 && probe.isDead(mountPoint: managedMount.mountPoint)
             if !isDead {
                 if isConfiguredImage {
-                    if !dryRun { markInUse(managedMount) }
+                    if !dryRun { markInUse(managedMount, config: config) }
                     return ["already mounted \(managedMount.mountPoint.shellQuoted)"]
                 }
                 // Alive, or not ours: never eject it.
@@ -1650,7 +1650,7 @@ public struct MountActions {
         actions.append(command.map(\.shellQuoted).joined(separator: " "))
         if !dryRun {
             // Before the attach, because the disk can go away right after it.
-            markInUse(managedMount)
+            markInUse(managedMount, config: config)
             do {
                 try images.attach(imagePath: managedMount.imagePath, mountPoint: managedMount.mountPoint, readOnly: managedMount.readOnlyRuntime) {
                     try state.attachments().contains(imagePath: managedMount.imagePath, mountedAt: managedMount.mountPoint)

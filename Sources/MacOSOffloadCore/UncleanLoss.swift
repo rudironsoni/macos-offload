@@ -8,10 +8,14 @@ extension MountActions {
 
     private static func isYours(_ mount: ManagedMount) -> Bool { Components.component(mount.id)?.data == .yours }
 
-    func markInUse(_ mount: ManagedMount) {
+    func markInUse(_ mount: ManagedMount, config: StorageConfig) {
         guard Self.isYours(mount), !InUseMark.isLeft(on: mount.imagePath) else { return }
         do { try InUseMark.set(on: mount.imagePath) }
-        catch { logger.error("\(describe(error), privacy: .public)") }
+        catch {
+            logger.error("\(describe(error), privacy: .public)")
+            // Then the home folder remembers it, and the next mount checks the image whatever happens.
+            markForCheck([mount], config: config)
+        }
     }
 
     /// Called before a mount that is proven dead is taken away, so that a stop in between loses nothing.

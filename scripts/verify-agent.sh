@@ -50,7 +50,12 @@ all_but_one_closed() { [ "$(count)" = 1 ]; }
 connected() { mount | grep -Fq " on $first ("; }
 gone() { ! connected; }
 connect() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$1" "$disk"; }
-pull() { hdiutil detach -quiet -force "$1"; }
+# macOS can answer "busy" although the disk is gone. What counts is that it is gone.
+pull() {
+  hdiutil detach -quiet -force "$1" || echo "    hdiutil answered $?"
+  absent() { ! mount | grep -Fq " on $1 ("; }
+  wait_for 30 "the disk is still there after the unplug" absent "$1"
+}
 agent_pid() { launchctl print "gui/$(id -u)/$label" 2>/dev/null | awk '$1 == "pid" { print $3; exit }'; }
 running() { [ -n "$(agent_pid)" ]; }
 stopped() { ! running; }

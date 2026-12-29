@@ -131,6 +131,78 @@ func theAgentRemembersWhatWasMounted(_ how: String) throws {
     #expect(loss.world.attached == ["archives", "previews"])
 }
 
+/// The SSD goes away, and the Mac sleeps before anybody looked. Then it restarts before the SSD is back.
+@Test func aLossBeforeASleepIsRememberedOverARestartOfTheMac() throws {
+    let loss = try LossWorld()
+    let agent = loss.agent()
+    try agent.reconcile()
+    loss.world.detachAll()
+    try FileManager.default.moveItem(atPath: loss.config.root, toPath: loss.config.root + ".away")
+    #expect(throws: CommandError.self) { try agent.sleep() }
+    #expect(throws: CommandError.self) { try agent.wake() }
+    try loss.comeBack()
+    try InUseMark.set(on: Components.mounts(ids: ["archives"], config: loss.config)[0].imagePath, session: "before the restart")
+    try loss.agent().reconcile()
+    #expect(loss.checks.count == 1)
+}
+
+/// An image that cannot carry the mark is remembered in the home folder instead.
+@Test func anImageThatCannotBeMarkedIsCheckedToo() throws {
+    let loss = try LossWorld()
+    let archives = Components.mounts(ids: ["archives"], config: loss.config)[0]
+    _ = try loss.world.actions.unmount(managedMount: archives, dryRun: false)
+    chmod(archives.imagePath, 0o500)
+    defer { chmod(archives.imagePath, 0o700) }
+    _ = try loss.reconcile()
+    try #require(loss.checks.isEmpty && loss.world.attached == ["archives", "previews"])
+    loss.world.detachAll()
+    _ = try loss.reconcile()
+    #expect(loss.checks.count == 1)
+}
+
+/// No answer is no proof that the image was closed.
+@Test func aMarkThatCannotBeReadCounts() throws {
+    let image = try engineTemporaryDirectory()
+    #expect(!InUseMark.isLeft(on: image))
+    #expect(!InUseMark.isLeft(on: image + "/missing"))
+    chmod(image, 0o300)
+    defer { chmod(image, 0o700) }
+    #expect(InUseMark.isLeft(on: image))
+}
+
+/// Only an unmount that worked, and then an eject that worked, is a clean close.
+@Test(arguments: ["closed", "gone by itself", "unmounted, then gone", "gone, and the rest was ejected"])
+func onlyACleanCloseTakesTheMarkAway(_ how: String) throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let mount = Components.mounts(ids: ["archives"], config: world.config)[0]
+    let answers: [ImageReleaseAttempt] = switch how {
+    case "closed": [ImageReleaseAttempt(refusal: "busy", unmounted: true), ImageReleaseAttempt(ejected: true)]
+    case "gone by itself": [ImageReleaseAttempt()]
+    case "unmounted, then gone": [ImageReleaseAttempt(refusal: "busy", unmounted: true), ImageReleaseAttempt()]
+    default: [ImageReleaseAttempt(refusal: "busy"), ImageReleaseAttempt(ejected: true)]
+    }
+    let release = ManagedRelease(state: world.state, releaser: ScriptedRelease(mount: mount, state: world.state, answers: LockedBox(answers)))
+    try release.release(mount, deadline: .now + .seconds(2))
+    #expect(try world.state.attachments().isEmpty)
+    #expect(InUseMark.isLeft(on: mount.imagePath) == (how != "closed"))
+}
+
+/// The first answer leaves the image attached without its mount.
+private struct ScriptedRelease: ImageReleasing {
+    let mount: ManagedMount
+    let state: LiveState
+    let answers: LockedBox<[ImageReleaseAttempt]>
+
+    func plan(_: DiskImageAttachment, device _: String, at _: String?, force _: Bool) -> String { "" }
+    func attempt(_: DiskImageAttachment, device _: String, at _: String?, force _: Bool) throws -> ImageReleaseAttempt {
+        let answer = answers.value[0]
+        answers.update { $0.removeFirst() }
+        if answer.refusal == nil { state.detach(mount) } else { state.keepOnlyTheImage(mount) }
+        return answer
+    }
+}
+
 /// A restart of the Mac leaves the mark too, and a check at each login would only cost time.
 @Test func aMarkFromBeforeTheLastStartOfTheMacIsOld() throws {
     let loss = try LossWorld()
@@ -438,4 +510,52 @@ func theEventsOfARealCheckDoNotStartItAgain() throws {
     #expect(try actions.state.attachments().attachments(of: archives.imagePath).count == 1)
     #expect(runner.checks.value == 1)
     #expect(MountLifecycleFiles.loadSnapshot(config: c, fileManager: .default)?.failures?["archives"]?.contains("First Aid") == true)
+}
+
+/// macOS closes the images here, and not a fake. The SSD is a disk image of its own, so it can be pulled.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MACOS_OFFLOAD_DISK_TESTS"] == "1"))
+func aRealEjectTakesTheMarkAwayAndARealPullLeavesIt() throws {
+    let tool = SystemCommandRunner()
+    func hdiutil(_ arguments: String...) throws {
+        let result = try tool.run("/usr/bin/hdiutil", arguments: arguments, environment: [:])
+        try #require(result.succeeded, "\(arguments.joined(separator: " ")): \(result.stderr)")
+    }
+    let (folder, disk) = (try engineTemporaryDirectory(), try engineTemporaryDirectory() + "/disk.sparseimage")
+    let c = StorageConfig(root: folder + "/offload", home: try engineTemporaryDirectory())
+    let actions = MountActions()
+    let installer = MountActions(runner: DiskOnlyRunner(), reserve: SpaceReserve(freeBytes: { _ in 0 }))
+    let archives = Components.mounts(ids: ["archives"], config: c)[0]
+    func connect() throws { try hdiutil("attach", "-quiet", "-nobrowse", "-owners", "on", "-mountpoint", folder, disk) }
+    func isConnected() -> Bool { (try? actions.state.mounts().entry(at: folder)) != nil }
+    try hdiutil("create", "-quiet", "-size", "2g", "-type", "SPARSE", "-fs", "APFS", "-volname", "Marks", disk)
+    try connect()
+    defer {
+        _ = try? actions.unmount(managedMount: archives, dryRun: false, unlock: false)
+        for attached in (try? actions.state.attachments().attachments(of: archives.imagePath)) ?? [] {
+            _ = try? actions.eject(attached, force: true, dryRun: false)
+        }
+        if isConnected() { try? hdiutil("detach", "-quiet", "-force", folder) }
+    }
+    try FileManager.default.createDirectory(atPath: c.root, withIntermediateDirectories: true)
+    _ = try installer.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false,
+                            components: ComponentRequest(only: ["archives"]))
+    #expect(InUseMark.isLeft(on: archives.imagePath))
+    _ = try actions.unmount(managedMount: archives, dryRun: false, unlock: false)
+    #expect(!InUseMark.isLeft(on: archives.imagePath))
+
+    #expect(try !actions.reconcile(config: c, dryRun: false).contains { $0.contains("for damage") })
+    try "kept".write(toFile: archives.mountPoint + "/marker", atomically: true, encoding: .utf8)
+    _ = try MountFlusher().flush(config: c)
+    // macOS can answer "busy" although the disk is gone.
+    _ = try tool.run("/usr/bin/hdiutil", arguments: ["detach", "-quiet", "-force", folder], environment: [:])
+    waitFor("the pull") { !isConnected() }
+    #expect(throws: CommandError.self) { try actions.reconcile(config: c, dryRun: false) }
+    try connect()
+    #expect(InUseMark.isLeft(on: archives.imagePath))
+    // Nobody but the image remembers it now.
+    try FileManager.default.removeItem(atPath: c.mountStatePath)
+    let lines = try actions.reconcile(config: c, dryRun: false)
+    #expect(lines.filter { $0.contains("for damage") }.count == 1, "\(lines)")
+    #expect(try !actions.reconcile(config: c, dryRun: false).contains { $0.contains("for damage") })
+    #expect(try String(contentsOfFile: archives.mountPoint + "/marker", encoding: .utf8) == "kept")
 }

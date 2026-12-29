@@ -16,10 +16,12 @@ enum InUseMark {
         return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
     }()
 
+    /// Also true when nobody can read the mark. No answer is no proof that the image was closed.
     static func isLeft(on image: String) -> Bool {
         var bytes = [UInt8](repeating: 0, count: 128)
         let size = getxattr(image, name, &bytes, bytes.count, 0, XATTR_NOFOLLOW)
-        return size > 0 && !session.isEmpty && String(decoding: bytes.prefix(size), as: UTF8.self) == session
+        guard size >= 0 else { return errno != ENOATTR && errno != ENOENT }
+        return String(decoding: bytes.prefix(size), as: UTF8.self) == session
     }
 
     /// On the drive before this returns. The disk can go away right after the mount.
