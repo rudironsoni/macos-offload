@@ -253,7 +253,8 @@ public struct DiskImageTool: Sendable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
-        throw CommandError(detail.isEmpty ? "command failed: \(command.joined(separator: " "))" : detail)
+        throw CommandError(detail.isEmpty ? "command failed: \(command.joined(separator: " "))" : detail,
+                           exitCode: result.exitCode == timedOut ? timedOut : 1)
     }
 }
 

@@ -182,15 +182,19 @@ func theAgentRemembersWhatWasMounted(_ how: String) throws {
 
 /// An eject or a sleep stops the command, or it runs out of time. macOS can finish the attach all the
 /// same, and then the image is in use without anybody knowing. A clear refusal leaves nothing behind.
-@Test(arguments: ["stopped", "out of time", "refused"]) func anAttachThatCanEndLateKeepsTheMark(_ how: String) throws {
+@Test(arguments: ["stopped", "out of time", "hdiutil out of time", "refused"]) func anAttachThatCanEndLateKeepsTheMark(_ how: String) throws {
     let isValid = LockedBox(true)
     let isFailing = LockedBox(false)
     let checks = LockedBox(0)
     let world = try ComponentWorld { executable, arguments in
         if executable == "/sbin/fsck_apfs" { checks.update { $0 += 1 } }
-        guard isFailing.value, arguments.contains("attach"), arguments.last?.hasSuffix("Archives.sparsebundle") == true else { return nil }
+        // Without this command, as on macOS 15, hdiutil attaches from the start.
+        if how.hasPrefix("hdiutil"), isFailing.value, executable == "/usr/sbin/diskutil", arguments.contains("--help") {
+            return ProcessResult(exitCode: 1, stdout: "", stderr: "no")
+        }
+        guard isFailing.value, arguments.contains("attach"), arguments.contains(where: { $0.hasSuffix("Archives.sparsebundle") }) else { return nil }
         if how == "stopped" { isValid.update { $0 = false } }
-        let isHung = how == "out of time" && executable == "/usr/sbin/diskutil"
+        let isHung = how == "out of time" ? executable == "/usr/sbin/diskutil" : how == "hdiutil out of time"
         return ProcessResult(exitCode: isHung ? 124 : 1, stdout: "", stderr: "no")
     }
     _ = try world.install(ComponentRequest(only: ["archives"]))
