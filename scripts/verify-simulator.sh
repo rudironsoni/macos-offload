@@ -133,8 +133,7 @@ step "unplug the disk while the simulator runs"
 xcrun simctl bootstatus "$udid" -b
 "$bin" mounts flush >/dev/null
 sleep 6
-# macOS can answer "busy" although the disk is gone. What counts is that it is gone.
-hdiutil detach -quiet -force "$ssd" || echo "    hdiutil answered $?"
+scripts/unannounced-pull.sh launchd "$ssd"
 unplugged() { ! mount | grep -Fq " on $ssd ("; }
 wait_for 30 "the disk is still there after the unplug" unplugged
 wait_for 180 "the dead simulator folder was not released" unmounted

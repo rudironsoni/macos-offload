@@ -14,6 +14,9 @@ bin="$PWD/.build/debug/macos-offload"
 work=$(cd "$(mktemp -d "$RUNNER_TEMP/offload-xcode.XXXXXXXX")" && pwd -P)
 disk="$work/disk.sparseimage" ssd="$work/SSD" root="$work/SSD/offload"
 mkdir -p "$ssd"
+# Goes on to show the rest too. The job fails at the end.
+problems=0
+problem() { problems=$((problems + 1)); echo "PROBLEM $problems: $*"; }
 step() { echo "==> $* (${SECONDS}s)"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 wait_for() { # seconds, description, command
@@ -27,9 +30,7 @@ connect() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$ssd" "$disk
 connected() { mount | grep -Fq " on $ssd ("; }
 unplugged() { ! connected; }
 pull() {
-  # macOS can answer "busy" although the disk is gone. What counts is that it is gone.
-  hdiutil detach -quiet -force "$ssd" || echo "    hdiutil answered $?"
-  wait_for 30 "the disk is still there after the unplug" unplugged
+  scripts/unannounced-pull.sh launchd "$ssd"
 }
 report() {
   result=$?
@@ -193,7 +194,13 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   printf '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "Lab", platforms: [.iOS(.v15)], products: [.library(name: "Lab", targets: ["Lab"])], targets: [.target(name: "Lab")])\n' >"$work/Package/Package.swift"
   echo 'import UIKit; public let lab = UIDevice.current.name' >"$work/Package/Sources/Lab/Lab.swift"
   build() { (cd "$work/Package" && limited 600 xcodebuild -quiet -scheme Lab -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$work/DerivedData" clean build); }
-  build || fail "Xcode does not build for the runtime on the disk"
+  can_build=1
+  build >"$work/build" 2>&1 || {
+    can_build=
+    problem "Xcode does not build for the runtime on the disk"
+    tail -c 6000 "$work/build"
+    (cd "$work/Package" && limited 200 xcodebuild -scheme Lab -showdestinations) || true
+  }
 
   step "start a simulator with the runtime on the disk"
   limited 900 xcrun simctl bootstatus "$udid" -b
@@ -224,11 +231,16 @@ sys.exit([d["state"] for all in json.load(sys.stdin)["devices"].values() for d i
   wait_for 120 "the simulator from before the unplug does not stop" is_off
   limited 900 xcrun simctl bootstatus "$udid" -b
   xcrun simctl shutdown "$udid"
-  build || fail "Xcode does not build again"
-  [ -z "$download_failed" ] || fail "$download_failed"
+  [ -z "$can_build" ] || build || problem "Xcode does not build again"
+  [ -z "$download_failed" ] || problem "$download_failed"
 fi
 
 step "eject"
-"$bin" eject
+"$bin" eject || {
+  ps -axo pid,ppid,user,etime,comm | grep -iE "CoreSimulator|dyld|spindump" || true
+  sudo lsof +f -- "$mounts" | awk '{ print $1, $2, $3 }' | sort | uniq -c || true
+  fail "eject"
+}
 unplugged || fail "the disk is still there after eject"
+[ $problems = 0 ] || fail "$problems problems, see above"
 step "$part verification passed"

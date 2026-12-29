@@ -7,6 +7,7 @@
 # NEEDED names tools that must be there.
 set -euo pipefail
 bin="$PWD/.build/debug/macos-offload"
+here=$(cd "$(dirname "$0")" && pwd -P)
 [ -x "$bin" ] || { echo "run swift build first" >&2; exit 66; }
 network=${NETWORK:-0}
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/offload-tools.XXXXXXXX")
@@ -238,8 +239,7 @@ snapshot >"$work/before"
 
 step "unplug by force"
 "$bin" mounts flush --root "$root" --home "$home" >/dev/null
-# macOS can answer "busy" although the disk is gone. What counts is that it is gone.
-hdiutil detach -quiet -force "$ssd" || echo "    hdiutil answered $?"
+"$here/unannounced-pull.sh" "$agent" "$ssd"
 unplugged() { ! mount | grep -Fq " on $ssd ("; }
 wait_for 30 "the disk is still there after the unplug" unplugged
 if has gradle; then

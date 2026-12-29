@@ -339,8 +339,8 @@ for moment in "before the images close" "with one image left" "after the images 
   wait_for 60 "not everything came back" all_mounted
 done
 
-step "unplug by force"
-pull "$first"
+step "unplug without a word to the agent"
+scripts/unannounced-pull.sh "$([ $load = 1 ] && echo launchd || echo "$agent")" "$first"
 wait_for 30 "dead mount was not released" unmounted
 if (echo stray >"$archives/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
 
