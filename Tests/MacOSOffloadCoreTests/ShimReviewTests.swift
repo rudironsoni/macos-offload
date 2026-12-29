@@ -1281,7 +1281,7 @@ private func cache(_ folder: String) throws -> String {
     func ids(_ data: ComponentData) -> Set<String> { Set(records.filter { $0.data == data }.map(\.id)) }
     #expect(ids(.yours) == ["devices", "archives", "jetbrains", "android-avd", "ollama", "colima", "orbstack", "docker"])
     #expect(ids(.rebuildable) == ["derived-data", "device-support", "device-support-watchos", "device-support-tvos", "device-support-visionos", "device-support-macos", "previews", "test-devices"])
-    #expect(records.first { $0.id == "archives" }?.testedMacOS == [15, 27])
+    #expect(records.first { $0.id == "archives" }?.testedMacOS == [15, 26, 27])
     #expect(records.first { $0.id == "docker" }?.testedMacOS == [])
     let text = try run(tool, ["components", "--home", home]).stdout
     #expect(text.contains("cannot be made again") && text.contains("Tested with a real disk on macOS 15, 27") && text.contains("Not tested"))

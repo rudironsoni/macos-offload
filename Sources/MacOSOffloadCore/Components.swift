@@ -150,7 +150,7 @@ public enum Components {
             title: "Simulator devices",
             tier: .standard,
             whenUnplugged: "simctl and simulator builds are refused by the shims; a booted simulator stops working until the disk is back",
-            data: .yours, testedMacOS: [15, 27]
+            data: .yours, testedMacOS: [15, 26, 27]
         ) { config in
             [ManagedMount(
                 id: "devices", scope: .user, imagePath: config.deviceStoreImage, mountPoint: config.deviceMount,
@@ -162,7 +162,7 @@ public enum Components {
             title: "Xcode DerivedData",
             tier: .standard,
             whenUnplugged: "builds are refused by the shims, or fail in Xcode with a permission error; everything in it can be rebuilt",
-            data: .rebuildable, testedMacOS: [15, 27]
+            data: .rebuildable, testedMacOS: [15, 26, 27]
         ) { config in
             [ManagedMount(
                 id: "derived-data", scope: .user, imagePath: config.mountDerivedDataImage, mountPoint: config.mountDerivedDataMount,
@@ -174,7 +174,7 @@ public enum Components {
             title: "Xcode Archives",
             tier: .standard,
             whenUnplugged: "archiving fails with a permission error, and the Organizer shows no archives",
-            data: .yours, testedMacOS: [15, 27]
+            data: .yours, testedMacOS: [15, 26, 27]
         ) { config in
             [ManagedMount(
                 id: "archives", scope: .user, imagePath: config.mountArchivesImage, mountPoint: config.mountArchivesMount,
@@ -186,7 +186,7 @@ public enum Components {
             title: "iOS device support files",
             tier: .standard,
             whenUnplugged: "Xcode cannot prepare a connected iPhone or iPad for development until the disk is back",
-            data: .rebuildable, testedMacOS: [15, 27]
+            data: .rebuildable, testedMacOS: [15, 26, 27]
         ) { config in
             [ManagedMount(
                 id: "device-support", scope: .user,
@@ -201,7 +201,7 @@ public enum Components {
             title: "SwiftUI preview data",
             tier: .standard,
             whenUnplugged: "SwiftUI previews fail to start until the disk is back",
-            data: .rebuildable, testedMacOS: [15, 27]
+            data: .rebuildable, testedMacOS: [15, 26, 27]
         ) { config in
             [ManagedMount(
                 id: "previews", scope: .user,
@@ -215,7 +215,7 @@ public enum Components {
             title: "Simulator devices made by test runs",
             tier: .standard,
             whenUnplugged: "tests that clone simulators fail until the disk is back",
-            data: .rebuildable, testedMacOS: [15, 27]
+            data: .rebuildable, testedMacOS: [15, 26, 27]
         ) { config in
             [ManagedMount(
                 id: "test-devices", scope: .user,
