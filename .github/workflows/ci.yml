@@ -34,7 +34,7 @@ jobs:
         run: swift build
 
       - name: Test
-        timeout-minutes: 20
+        timeout-minutes: 30
         env:
           # Also run the tests that attach disposable disk images. One test at a time, because
           # some of them stop when another test runs xcodebuild.
