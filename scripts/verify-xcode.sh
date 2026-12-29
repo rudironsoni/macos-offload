@@ -38,7 +38,7 @@ report() {
   if [ $result != 0 ]; then
     { df -h / || true; "$bin" mounts status --verbose || true; mount; limited 60 xcrun simctl list runtimes || true
       log show --last 10m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | cut -c1-300 | tail -n 60 || true
-      tail -n 25 "$HOME/Library/Logs/CoreSimulator/CoreSimulator.log" 2>/dev/null | cut -c1-300 || true; } >&2 2>&1
+      tail -n 60 "$HOME/Library/Logs/CoreSimulator/CoreSimulator.log" 2>/dev/null | cut -c1-900 || true; } >&2 2>&1
   fi
   exit $result
 }
