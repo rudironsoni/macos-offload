@@ -6,6 +6,7 @@
 # By default the agent is a child of this script. With --load, launchd runs it, and the script also
 # checks restarts and Ctrl-C during a repair. That is for disposable CI machines only.
 set -euo pipefail
+. "$(dirname "$0")/release-image.sh"
 # diskutil waits as long as macOS shows a password window for any disk image.
 diskutil() { perl -e 'alarm shift; exec @ARGV or die' 120 /usr/sbin/diskutil "$@"; }
 load=0
@@ -95,9 +96,8 @@ cleanup() {
   stop_helper
   [ $result = 0 ] || examine >&2 || true
   mount | sed -n "s|^/dev/[^ ]* on \($home/.*\) (.*|\1|p" | while read -r folder; do hdiutil detach -quiet "$folder" || true; done
-  for folder in "$first" "$second" "$work/edit" "$work/copy"; do
-    if mount | grep -Fq " on $folder ("; then hdiutil detach -quiet "$folder" || result=1; fi
-  done
+  release "$disk" || result=1
+  release "$work/copy.sparseimage" || result=1
   if [ $result = 0 ]; then rm -f "$disk" "$work/copy.sparseimage"; else
     echo "Kept $work" >&2
     log show --last 3m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' >&2 || true

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Exercise user mounts only, including the real disk image backend and cleanup.
 set -euo pipefail
+. "$(dirname "$0")/release-image.sh"
 # diskutil waits as long as macOS shows a password window for any disk image.
 diskutil() { perl -e 'alarm shift; exec @ARGV or die' 120 /usr/sbin/diskutil "$@"; }
 bin="$PWD/.build/debug/macos-offload"
@@ -16,7 +17,7 @@ hdiutil attach -nobrowse -owners on -mountpoint "$volume" "$image"
 cleanup() {
   result=$?
   trap - EXIT
-  if ! hdiutil detach "$volume"; then
+  if ! release "$image"; then
     echo "Temporary image is still attached at $volume" >&2
     exit 1
   fi

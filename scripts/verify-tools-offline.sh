@@ -47,6 +47,7 @@ done
 export HOME="$home" CFFIXED_USER_HOME="$home" TMPDIR="$work/tmp/" PATH="$home/.local/bin:$real:/usr/bin:/bin:/usr/sbin:/sbin"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 GOTOOLCHAIN=local MISE_OFFLINE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_BREAK_SYSTEM_PACKAGES=1
 
+. "$here/release-image.sh"
 agent= server= building=
 step() { echo "==> $*"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
@@ -69,7 +70,7 @@ cleanup() {
   [ -z "$building" ] || { kill "$building" 2>/dev/null || true; wait "$building" 2>/dev/null || true; }
   images | sed -E 's/^.* on (.*) \([^(]*$/\1/' | while read -r folder; do hdiutil detach -quiet "$folder" || true; done
   # An idle Gradle daemon keeps files open.
-  if mount | grep -Fq " on $ssd ("; then hdiutil detach -quiet "$ssd" || hdiutil detach -quiet -force "$ssd" || result=1; fi
+  release "$disk" -force || result=1
   if [ $result = 0 ]; then rm -f "$disk"; else echo "Kept $work" >&2; cat "$work/out" "$work/err" "$work/agent.log" >&2 2>/dev/null || true; fi
   exit $result
 }

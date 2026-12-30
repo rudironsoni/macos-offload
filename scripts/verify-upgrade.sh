@@ -5,6 +5,7 @@
 #
 # It changes the login session and runs an old release, so it only runs on GitHub's own machines.
 set -euo pipefail
+. "$(dirname "$0")/release-image.sh"
 if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
   echo "This installs an old release and only runs on a GitHub-hosted runner" >&2
   exit 64
@@ -19,7 +20,7 @@ work=$(cd "$(mktemp -d "$RUNNER_TEMP/offload-upgrade.XXXXXXXX")" && pwd -P)
 mkdir "$work/tmp"
 export TMPDIR="$work/tmp/"
 unset MACOS_OFFLOAD_ROOT
-writer= home="$work/none" ssd="$work/none"
+writer= disk= home="$work/none" ssd="$work/none"
 step() { echo "==> $* (${SECONDS} s)"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 wait_for() { # seconds, description, command
@@ -44,7 +45,7 @@ cleanup() {
   stop_writer
   launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
   images | sed -E 's/^.* on (.*) \([^(]*$/\1/' | while read -r folder; do hdiutil detach -quiet "$folder" || true; done
-  if connected; then hdiutil detach -quiet "$ssd" || result=1; fi
+  [ -z "$disk" ] || release "$disk" || result=1
   if [ $result != 0 ]; then
     cat "$work/out" "$home/Library/Logs/"macos-offload-mounts-user.* >&2 2>/dev/null || true
     log show --last 3m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | cut -c1-300 | tail -40 >&2 || true

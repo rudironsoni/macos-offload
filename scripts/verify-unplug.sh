@@ -10,10 +10,11 @@ mkdir "$disk"
 hdiutil create -quiet -size 10g -type SPARSE -fs APFS -volname OffloadPull "$image"
 attach() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$disk" "$image"; }
 attach
+. "$here/release-image.sh"
 cleanup() {
   result=$?
   trap - EXIT
-  if [ "$result" = 0 ] && hdiutil detach -quiet "$disk"; then
+  if [ "$result" = 0 ] && release "$image"; then
     # The test removed its own folder, so only the empty disk and its image are left.
     rm -f "$image" && rmdir "$disk" "$work"
   else
