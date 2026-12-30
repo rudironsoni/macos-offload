@@ -224,6 +224,8 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   step "pull the disk while it runs"
   pull
   released() { ! mounted; }
+  # TEMPORARY, only for probe-dead.sh agent.
+  [ -z "${PROBE_TOOL:-}" ] || { bash scripts/probe-dead.sh watch "$PROBE_TOOL" "$mounts" "$root/Xcode/CoreSimulator/Runtimes.sparsebundle" & }
   wait_for 180 "the dead runtime folder was not released" released
   if (echo stray >"$mounts/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
   limited 60 xcrun simctl list devices >/dev/null || fail "simctl hangs without the disk"
@@ -243,6 +245,10 @@ import json, sys
 sys.exit([d["state"] for all in json.load(sys.stdin)["devices"].values() for d in all if d["udid"] == sys.argv[1]] != ["Shutdown"])' "$udid"
   }
   wait_for 120 "the simulator from before the unplug does not stop" is_off
+  # The agent restarts Apple's service once no simulator runs. The new one needs a moment to list the runtime.
+  settled() { ! grep -q runtimesUnseen "$HOME/Library/Application Support/macos-offload/mount-state.json"; }
+  wait_for 120 "the agent did not restart the simulator service" settled
+  wait_for 120 "macOS does not offer the runtime after the restart of its service" available
   limited 900 xcrun simctl bootstatus "$udid" -b
   xcrun simctl shutdown "$udid"
   [ -z "$can_build" ] || build || problem "Xcode does not build again"

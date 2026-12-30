@@ -2,11 +2,28 @@
 # TEMPORARY. What macOS answers on a mount whose disk is gone: probe-dead.sh synthetic|simulator
 set -uo pipefail
 [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || exit 64
+lim() { perl -e 'alarm shift; exec @ARGV or die' "$@"; }
+if [ "$1" = watch ]; then # DIRECTORY_OF_THE_PROBES FOLDER IMAGE
+  for s in 5 30 60 60; do
+    sleep $s; mount | grep -c " on $3 " >/dev/null || { echo "watch: gone within $SECONDS s"; exit 0; }
+    { echo "== watch +$SECONDS"
+      echo "   $(lim 20 "$2/probe" "$3" || echo "probe $?")"
+      lim 60 "$2/tool" "$3" "$4" || echo "tool $?"
+      hdiutil info | grep -A25 "image-path.*$4" | grep -E "process ID|/dev/disk"
+      lim 30 lsof -w "$3" | head -40 || echo "lsof $?"
+      ps -axo pid,stat,etime,comm | grep -E "launchd_sim|SimLaunchHost|diskimages|macos-offload|simctl" | head -20
+      agent=$(launchctl print "gui/$(id -u)/io.github.rudironsoni.macos-offload.mounts-user" | awk '$1 == "pid" { print $3; exit }')
+      lsof -w -p "$agent" | grep -vE " (txt|cwd) " | tail -15
+      lim 30 sample "$agent" 1 -mayDie 2>/dev/null | sed -n '/Call graph/,/Total number/p' | head -70
+      log show --last 4m --style compact --predicate 'process == "diskarbitrationd"' | tail -40 | cut -c1-260; } 2>&1 | sed 's/^/W /'
+  done
+  exit 0
+fi
 W=$(cd "$(mktemp -d "$RUNNER_TEMP/probe-dead.XXXXXX")" && pwd -P); P=$W/probe; mkdir -p "$W/SSD"
 cc -o "$P" scripts/probe-dead.c && swiftc -o "$W/regid" scripts/probe-regid.swift || exit 1
 cp scripts/probe-dead.swift "$W/main.swift"; swiftc -swift-version 6 -o "$W/tool" $(find Sources/MacOSOffloadCore -name "*.swift") "$W/main.swift" || exit 1
 sw_vers -productVersion
-lim() { perl -e 'alarm shift; exec @ARGV or die' "$@"; }
+[ "$1" != agent ] || { PROBE_TOOL=$W exec bash scripts/verify-xcode.sh runtime; }
 attach() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$1" "$2"; }
 folder=$W/in; [ "$1" = synthetic ] || folder=$HOME/Library/Developer/CoreSimulator/Profiles/Runtimes
 mkdir -p "$folder"
