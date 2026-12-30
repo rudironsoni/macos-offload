@@ -272,42 +272,50 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   xcrun simctl io "$udid" screenshot "$work/screen.png"
   [ -s "$work/screen.png" ] || fail "no screenshot"
 
-  step "pull the disk while it runs"
-  pull
-  released() { ! mounted; }
   # Temporary: what the folder answers and what the agent does, when it stays.
-  (sleep 60; mounted || exit 0
-    device=$(mount | awk -v p="$mounts" 'index($0, " on " p " (") { print $1 }'); device=${device%s*}
-    echo "---- after 60 s: $device"
-    limited 40 python3 scripts/ask-dead.py "$mounts" "$device" 10 || echo "    the folder does not answer ($?)"
+  examine() {
+    local device agent
+    mount | grep -F " on $mounts ("
+    device=$(mount | awk -v p="$mounts" 'index($0, " on " p " (") { print $1 }')
+    for one in "${device%s*}" "$(hdiutil info | awk '/^image-path/ { own = /Runtimes.sparsebundle/ } own && /^\/dev\/disk[0-9]+[ \t]/ { print $1; exit }')"; do
+      echo "    $one"; limited 40 python3 scripts/ask-dead.py "$mounts" "$one" 5 || echo "    no answer ($?)"
+    done
     agent=$(launchctl print "gui/$(id -u)/io.github.rudironsoni.macos-offload.mounts-user" | awk '$1 == "pid" { print $3; exit }')
-    limited 40 sudo sample "$agent" 2 -file "$work/sample" >/dev/null 2>&1 && head -150 "$work/sample" | cut -c1-220
+    limited 60 sudo sample "$agent" 2 -file "$work/sample" >/dev/null 2>&1 && sed -n '/^Call graph/,/^Total number/p' "$work/sample" | cut -c1-200 | head -120
     ps -axo pid,stat,etime,comm | grep -E "launchd_sim|diskimages|$mounts" | head -20
-    pgrep -f "$mounts" | wc -l) &
-  wait_for 180 "the dead runtime folder was not released" released
-  if (echo stray >"$mounts/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
-  limited 60 xcrun simctl list devices >/dev/null || fail "simctl hangs without the disk"
-  # What macOS says about it does not matter here. It must end.
-  code=0; limited 120 xcrun simctl shutdown "$udid" >"$work/out" 2>&1 || code=$?
-  [ $code != 142 ] || fail "simctl shutdown hangs"
+    limited 60 log show --last 3m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | cut -c1-500 | tail -20
+  }
+  for round in $(seq "${ROUNDS:-1}"); do
+    step "pull the disk while it runs, round $round"
+    pull
+    released() { ! mounted; }
+    stays=
+    for _ in $(seq 60); do mounted || break; sleep 1; done
+    if mounted; then stays=1; problem "round $round: the dead runtime folder stays"; examine || true; fi
+    if [ -z "$stays" ] && (echo stray >"$mounts/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
+    limited 60 xcrun simctl list devices >/dev/null || fail "simctl hangs without the disk"
+    # What macOS says about it does not matter here. It must end.
+    code=0; limited 120 xcrun simctl shutdown "$udid" >"$work/out" 2>&1 || code=$?
+    [ $code != 142 ] || fail "simctl shutdown hangs"
 
-  step "reconnect"
-  connect
-  wait_for 180 "the runtime folder did not come back" mounted
-  wait_for 120 "macOS does not offer the runtime again" available
-  # Only a simulator that is off can prove that a start works.
-  is_off() {
-    limited 60 xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
-    limited 60 xcrun simctl list devices -j | python3 -c '
+    step "reconnect"
+    connect
+    wait_for 180 "the runtime folder did not come back" mounted
+    wait_for 120 "macOS does not offer the runtime again" available
+    # Only a simulator that is off can prove that a start works.
+    is_off() {
+      limited 60 xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
+      limited 60 xcrun simctl list devices -j | python3 -c '
 import json, sys
 sys.exit([d["state"] for all in json.load(sys.stdin)["devices"].values() for d in all if d["udid"] == sys.argv[1]] != ["Shutdown"])' "$udid"
-  }
-  wait_for 120 "the simulator from before the unplug does not stop" is_off
-  # The agent restarts Apple's service once no simulator runs. The new one needs a moment to list the runtime.
-  settled() { ! grep -q runtimesUnseen "$HOME/Library/Application Support/macos-offload/mount-state.json"; }
-  wait_for 120 "the agent did not restart the simulator service" settled
-  wait_for 120 "macOS does not offer the runtime after the restart of its service" available
-  start_simulator "$udid" || fail "the simulator does not start again after the reconnect ($?)"
+    }
+    wait_for 120 "the simulator from before the unplug does not stop" is_off
+    # The agent restarts Apple's service once no simulator runs. The new one needs a moment to list the runtime.
+    settled() { ! grep -q runtimesUnseen "$HOME/Library/Application Support/macos-offload/mount-state.json"; }
+    wait_for 120 "the agent did not restart the simulator service" settled
+    wait_for 120 "macOS does not offer the runtime after the restart of its service" available
+    start_simulator "$udid" || fail "the simulator does not start again after the reconnect ($?)"
+  done
   xcrun simctl shutdown "$udid"
   [ -z "$can_build" ] || build || problem "Xcode does not build again"
   [ -z "$download_failed" ] || problem "$download_failed"
