@@ -11,7 +11,7 @@
 - Show an unplugged SSD as `OFFLINE` with exit code 69 in `mounts status` and `doctor`, and notify once when it disconnects.
 - Eject the SSD from Finder or Disk Utility. The agent saves and closes the images first, or says which program is in the way.
 - Restart Apple's simulator service after a runtime import and when the SSD returns, because it does not see the runtime otherwise. Wait while a simulator or a build runs.
-- Let macOS prepare a runtime right after `xcodes runtime-import`, and wait for it. On macOS 26 the first start of a simulator then takes 3 minutes. It took 11.
+- Let macOS prepare a runtime right after `xcodes runtime-import`, and wait for it. The first start of a simulator is then much faster. The runtimes of Xcode 27 come prepared.
 - Wait up to two minutes when macOS keeps a folder on the SSD open after a simulator or a build, and say what it is doing or which simulators to shut down.
 - End Apple's simulator service before `eject` closes the simulator runtimes, because it keeps them open. Not while a simulator or a build runs.
 - Wait in `eject` while macOS prepares a simulator runtime on the SSD, and say so. It takes minutes after the first start and after a reconnect.

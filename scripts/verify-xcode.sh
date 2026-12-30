@@ -26,7 +26,9 @@ wait_for() { # seconds, description, command
 }
 # Ends a command that hangs, and says so with 142.
 limited() { perl -e 'alarm shift; exec @ARGV or die' "$@"; }
-connect() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$ssd" "$disk"; }
+# Not with hdiutil: on macOS 26 and 27 its images answer one read at a time, unlike any SSD. A simulator
+# that starts in a minute then took more than 50.
+connect() { diskutil image attach --nobrowse --mountOptions owners --mountPoint "$ssd" "$disk" >/dev/null; }
 connected() { mount | grep -Fq " on $ssd ("; }
 unplugged() { ! connected; }
 pull() {
@@ -55,8 +57,7 @@ own_cache() { # runtime
 start_simulator() { # udid
   local watcher code=0 began=$SECONDS
   record_start & watcher=$!
-  # Less than the machine survives, so that the log is kept.
-  limited 3000 xcrun simctl bootstatus "$1" -b || code=$?
+  limited 1200 xcrun simctl bootstatus "$1" -b || code=$?
   pkill -P "$watcher" || true; kill "$watcher" || true; wait "$watcher" 2>/dev/null || true
   [ $code = 0 ] || return $code
   echo "    started after $((SECONDS - began)) s"

@@ -392,9 +392,13 @@ extension XcodesCompatibilityActions {
     }
 
     /// macOS makes a library cache for a new runtime. While it has none, every program of a simulator loads
-    /// its libraries one by one: the first start of a copied iOS 26.5 took 11 minutes, and 3 with the cache.
+    /// its libraries one by one, and the first start takes several times as long.
+    /// Since Xcode 27 a runtime comes with its cache, and the tool that makes one does nothing.
     /// Returns what the user has to know, which is nothing when it worked.
     private func prepareFirstStart(_ runtime: String, config: StorageConfig) -> String? {
+        let caches = runtime + "/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld"
+        if let files = try? fileManager.contentsOfDirectory(atPath: caches),
+           files.contains(where: { $0.hasPrefix("dyld_sim_shared_cache_") }) { return nil }
         let name = ((runtime as NSString).lastPathComponent as NSString).deletingPathExtension
         let slow = "It works, but its first start can take many minutes."
         guard let identifier = NSDictionary(contentsOfFile: runtime + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String else {

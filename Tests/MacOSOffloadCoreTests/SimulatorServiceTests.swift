@@ -113,12 +113,17 @@ private struct Preparation {
 
 /// Imports a runtime with Apple's identifier while an Xcode is there.
 private func importAndPrepare(_ lab: ServiceLab, answer: ProcessResult = ProcessResult(exitCode: 0, stdout: "", stderr: ""),
-                              saver: MountActions? = nil) throws -> Preparation {
+                              saver: MountActions? = nil, ownCache: Bool = false) throws -> Preparation {
     let config = lab.world.config
     let source = config.home + "/iOS 27.2.simruntime"
     try FileManager.default.createDirectory(atPath: source + "/Contents", withIntermediateDirectories: true)
     try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-2"], format: .xml, options: 0)
         .write(to: URL(fileURLWithPath: source + "/Contents/Info.plist"))
+    if ownCache {
+        let caches = source + "/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld"
+        try FileManager.default.createDirectory(atPath: caches, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: caches + "/dyld_sim_shared_cache_arm64", contents: Data("cache".utf8))
+    }
     try FileManager.default.createDirectory(atPath: lab.runtimes.mountPoint, withIntermediateDirectories: true)
     chmod(lab.runtimes.mountPoint, 0o755)
     let applications = try engineTemporaryDirectory()
@@ -144,7 +149,7 @@ private func importAndPrepare(_ lab: ServiceLab, answer: ProcessResult = Process
                        lockWasFree: seen.value.map(\.free), developer: seen.value.map { $0.developer.map { ($0 as NSString).lastPathComponent } })
 }
 
-/// Measured on macOS 26: the first start of a copied runtime took 11 minutes, and 3 after macOS had made its library cache.
+/// Without the library cache that macOS makes, the first start of a copied runtime takes several times as long.
 @Test func anImportedRuntimeIsPreparedForItsFirstStart() throws {
     let done = try importAndPrepare(try ServiceLab())
     #expect(done.requests == [["simctl", "runtime", "dyld_shared_cache", "update", "com.apple.CoreSimulator.SimRuntime.iOS-27-2"]])
@@ -171,4 +176,12 @@ private func importAndPrepare(_ lab: ServiceLab, answer: ProcessResult = Process
     #expect(try importAndPrepare(busy).requests.isEmpty)
     let other = try ServiceLab()
     #expect(try importAndPrepare(other, saver: other.world.actions).requests.isEmpty)
+}
+
+/// Since Xcode 27 a runtime comes with its library cache, and the tool of macOS that makes one does nothing.
+@Test func aRuntimeWithItsOwnLibraryCacheIsNotPrepared() throws {
+    let done = try importAndPrepare(try ServiceLab(), ownCache: true)
+    #expect(done.requests.isEmpty)
+    #expect(!done.steps.contains { $0.contains("prepares") }, "\(done.steps)")
+    #expect(!done.text.contains("could not prepare"), "\(done.text)")
 }
