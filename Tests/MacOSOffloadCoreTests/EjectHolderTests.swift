@@ -365,7 +365,7 @@ func aRealDiskWithAShellInItIsEjectedAfterTheShellLeaves() throws {
     defer {
         if shell.isRunning { shell.terminate(); shell.waitUntilExit() }
         _ = try? actions.unmount(managedMount: mount, dryRun: false)
-        if (try? actions.state.mounts().entry(at: folder)) != nil { try? hdiutil("detach", folder) }
+        if (try? actions.state.mounts().entry(at: folder)) != nil { try? detachImage(folder) }
         try? FileManager.default.removeItem(atPath: disk)
     }
     try FileManager.default.createDirectory(atPath: config.root, withIntermediateDirectories: true)

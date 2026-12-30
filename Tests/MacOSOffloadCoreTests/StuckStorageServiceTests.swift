@@ -99,7 +99,7 @@ func aMountPointOnADiskThatIgnoresOwnersNeverOpensAPasswordWindow() throws {
     }
     try hdiutil("create", "-quiet", "-size", "50m", "-type", "SPARSE", "-fs", "APFS", "-volname", "OffloadOwners", image)
     try hdiutil("attach", "-quiet", "-nobrowse", "-owners", "off", "-mountpoint", volume, image)
-    defer { try? hdiutil("detach", "-quiet", volume) }
+    defer { try? detachImage(volume) }
     try FileManager.default.createDirectory(atPath: volume + "/m", withIntermediateDirectories: true)
     // The attach itself is a fake: without the check a real one would open the window.
     let runner = EngineRunner { modernDiskImageHelp($0, $1) }

@@ -27,7 +27,7 @@ func aDiskPulledWhileInUseComesBackAtAnotherMountPoint() throws {
             where (try? actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint)) == true {
                 _ = try? actions.unmount(managedMount: mount, dryRun: false)
             }
-            if (try? actions.state.mounts().entry(at: root)) != nil { try? hdiutil("detach", root) }
+            if (try? actions.state.mounts().entry(at: root)) != nil { try? detachImage(root) }
         }
         try? fm.removeItem(atPath: disk)
     }
@@ -86,7 +86,7 @@ func aFolderOfAPulledDiskIsDeadFromTheFirstQuestionOn() throws {
             _ = try? SystemCommandRunner().run("/usr/bin/hdiutil", arguments: ["detach", "-force", device], environment: [:])
             #expect(!isAttached())
         }
-        if (try? state.mounts().entry(at: ssd)) != nil { try? hdiutil("detach", "-force", ssd) }
+        if (try? state.mounts().entry(at: ssd)) != nil { try? detachImage(ssd, force: true) }
         try? FileManager.default.removeItem(atPath: work)
     }
     try hdiutil("create", "-quiet", "-size", "1g", "-type", "SPARSE", "-fs", "APFS", "-volname", "OffloadDead", disk)
@@ -187,7 +187,7 @@ struct ReusedDiskNumberTests {
         try hdiutil("create", "-quiet", "-size", "200m", "-type", "SPARSE", "-fs", "APFS", "-volname", "OffloadPulled", disk)
         defer {
             detachAll()
-            if (try? state.mounts().entry(at: folder)) != nil { try? hdiutil("detach", "-force", folder) }
+            if (try? state.mounts().entry(at: folder)) != nil { try? detachImage(folder, force: true) }
             try? FileManager.default.removeItem(atPath: disk)
         }
         try hdiutil("attach", "-quiet", "-nobrowse", "-owners", "on", "-mountpoint", folder, disk)

@@ -71,7 +71,7 @@ private final class DisposableDisk {
         where (try? actions.state.attachments().contains(imagePath: mount.imagePath, mountedAt: mount.mountPoint)) == true {
             _ = try? actions.unmount(managedMount: mount, dryRun: false)
         }
-        if (try? actions.state.mounts().entry(at: folder)) != nil { try? hdiutil("detach", folder) }
+        if (try? actions.state.mounts().entry(at: folder)) != nil { try? detachImage(folder) }
         try? FileManager.default.removeItem(atPath: disk)
     }
 }

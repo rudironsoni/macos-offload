@@ -693,7 +693,7 @@ func aRealEjectTakesTheMarkAwayAndARealPullLeavesIt() throws {
         for attached in (try? actions.state.attachments().attachments(of: archives.imagePath)) ?? [] {
             _ = try? actions.eject(attached, force: true, dryRun: false)
         }
-        if isConnected() { try? hdiutil("detach", "-quiet", "-force", folder) }
+        if isConnected() { try? detachImage(folder, force: true) }
     }
     try FileManager.default.createDirectory(atPath: c.root, withIntermediateDirectories: true)
     _ = try installer.install(config: c, toolPath: "/tmp/macos-offload", scope: .user, load: false, dryRun: false,
