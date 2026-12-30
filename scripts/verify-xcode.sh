@@ -224,8 +224,6 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   step "pull the disk while it runs"
   pull
   released() { ! mounted; }
-  # TEMPORARY, only for probe-dead.sh agent.
-  [ -z "${PROBE_TOOL:-}" ] || { bash scripts/probe-dead.sh watch "$PROBE_TOOL" "$mounts" "$root/Xcode/CoreSimulator/Runtimes.sparsebundle" & }
   wait_for 180 "the dead runtime folder was not released" released
   if (echo stray >"$mounts/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
   limited 60 xcrun simctl list devices >/dev/null || fail "simctl hangs without the disk"
@@ -257,14 +255,22 @@ fi
 
 holders() {
   ps -axo pid,ppid,user,etime,comm | grep -iE "SimLaunchHost|dyld|launchd_sim|spindump|ReportCrash" || true
-  sudo lsof +f -- "$mounts" 2>/dev/null | awk '{ print $1, $2, $3 }' | sort | uniq -c || true
+  sudo lsof -w +fg -- "$mounts" 2>/dev/null | awk '{ print $1, $2, $3, $4, $5, $6 }' | sort | uniq -c | sort -rn | head -20 || true
 }
 step "eject"
 [ "$part" = app ] || holders
 began=$SECONDS
 # Who macOS has at work there, if the eject has to wait.
 (while sleep 5; do holders; done) & watcher=$!
-code=0; "$bin" eject || code=$?
+code=0; "$bin" eject >"$work/eject" 2>&1 || code=$?
+cat "$work/eject"
+# Apple prepares a runtime for minutes, as root. Eject has to say so, and to work after that.
+if [ $code != 0 ] && grep -q "still preparing a simulator runtime" "$work/eject"; then
+  prepared() { ! pgrep -f "$mounts/.*update_dyld_sim_shared_cache" >/dev/null; }
+  wait_for 1200 "macOS does not finish to prepare the runtime" prepared
+  began=$SECONDS
+  code=0; "$bin" eject || code=$?
+fi
 kill "$watcher"; wait "$watcher" 2>/dev/null || true
 if [ $code = 0 ]; then
   echo "    ejected after $((SECONDS - began)) s"

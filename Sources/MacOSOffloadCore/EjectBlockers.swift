@@ -104,29 +104,15 @@ extension MountActions {
         var engine = release
         engine.flusher = flusher
         var left = mounts
-        var hasEndedHelper = false
         while true {
+            // Every round, because any program can start them again.
+            endSimulatorService(using: left)
             let round: Duration = .seconds(max(1, ejectPatience))
             let failed = engine.release(left, deadline: .now + round).filter { $0.error != nil }
             let closedAny = failed.count < left.count
             if failed.isEmpty || failed.contains(where: { $0.error?.exitCode != 75 }) || giveUp(failed, closedAny) { return failed }
             left = left.filter { mount in failed.contains { $0.id == mount.id } }
-            if !hasEndedHelper, left.contains(where: \.isRuntime) { hasEndedHelper = endSimulatorHelper() }
         }
-    }
-
-    /// SimLaunchHost keeps a library of each runtime open that a simulator ran from, also when no
-    /// simulator runs any more. macOS starts it again when it needs it. Every simulator of this
-    /// user has the same one, so it stays while any of them runs. False when there was none to end.
-    private func endSimulatorHelper() -> Bool {
-        guard let running = try? EjectPreparation(runner: runner).processes().filter({ $0.uid == getuid() }),
-              !running.contains(where: \.isSimulator) else { return false }
-        let helpers = running.map(\.name).filter { $0.hasPrefix("SimLaunchHost.") }
-        for helper in helpers {
-            let service = "user/\(getuid())/com.apple.CoreSimulator." + helper.replacingOccurrences(of: ".", with: "-")
-            _ = try? runner.run("/bin/launchctl", arguments: ["kill", "SIGKILL", service], environment: [:], timeoutSeconds: 10)
-        }
-        return !helpers.isEmpty
     }
 
     /// What keeps a runtime while no program of the user has a file open there: a simulator, or work of

@@ -6,6 +6,9 @@ import Testing
 private let host = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/SimLaunchHost.arm64.xpc/Contents/MacOS/SimLaunchHost.arm64"
 private let endHost = "/bin/launchctl kill SIGKILL user/\(getuid())/com.apple.CoreSimulator.SimLaunchHost-arm64"
 
+private let service = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc/Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService"
+private let endService = "/bin/launchctl kill SIGTERM user/\(getuid())/com.apple.CoreSimulator.CoreSimulatorService"
+
 /// One folder, usually a runtime that a simulator ran from: macOS refuses to let go of it.
 private struct UsedRuntime {
     let seen = LockedBox(Seen())
@@ -15,9 +18,9 @@ private struct UsedRuntime {
     /// Runs when macOS refuses.
     let onRefusal = LockedBox<@Sendable () -> Void>({})
 
-    /// `refusals` is how often macOS says no. Nil: until the helper of the simulators ended.
+    /// `refusals` is how often macOS says no. Nil: until `releasedBy` ran, the end of the helper of the simulators.
     init(refusals: Int? = nil, running: [(Int, String)] = [(50, host)], components: [String] = ["runtimes", "archives"],
-         stuck: String = "runtimes") throws {
+         stuck: String = "runtimes", releasedBy: String = endHost) throws {
         let (seen, world) = (seen, try ejectWorld(seen, components: components))
         self.world = world
         seen.update { $0.processes = [(111, "/bin/test")] + running }
@@ -25,7 +28,7 @@ private struct UsedRuntime {
         let folder = try #require(Components.mounts(ids: [stuck], config: world.config).first).mountPoint
         let (left, onRefusal) = (LockedBox(refusals), onRefusal)
         runner = EngineRunner { exe, args in
-            if ([exe] + args).joined(separator: " ") == endHost, refusals == nil { world.failEject = [] }
+            if ([exe] + args).joined(separator: " ") == releasedBy, refusals == nil { world.failEject = [] }
             if args.first == "eject", args.last == folder, let now = left.value {
                 left.update { $0 = now - 1 }
                 if now <= 1 { world.failEject = [] }
@@ -38,10 +41,11 @@ private struct UsedRuntime {
         }
     }
 
-    func eject(patience: TimeInterval = 5, isStopped: @escaping @Sendable () -> Bool = { false }) throws -> [String] {
+    func eject(patience: TimeInterval = 5, serviceHome: String? = nil, isStopped: @escaping @Sendable () -> Bool = { false }) throws -> [String] {
         var actions = MountActions(runner: runner, state: world.state, probe: StaticMountProbe(dead: []))
         actions.ejectPatience = 0
         actions.systemPatience = patience
+        actions.serviceHome = serviceHome ?? world.config.home
         actions.isStopped = isStopped
         actions.diskSiblings = { _, _ in [] }
         if let xcodes = world.xcodes { actions.xcodes = xcodes }
@@ -49,6 +53,7 @@ private struct UsedRuntime {
         return try actions.eject(config: world.config, dryRun: false)
     }
     var ends: Int { runner.commands.filter { $0 == endHost }.count }
+    var serviceEnds: Int { runner.commands.filter { $0 == endService }.count }
 }
 
 @Test func ejectEndsTheSimulatorHelperThatKeepsAUsedRuntime() throws {
@@ -57,6 +62,35 @@ private struct UsedRuntime {
     #expect(used.world.attached.isEmpty)
     #expect(used.ends == 1)
     #expect(!used.runner.commands.contains { $0.contains("force") })
+}
+
+/// Seen on macOS 26: Apple's service keeps the folder of the runtimes open as long as it runs.
+@Test func ejectEndsTheSimulatorServiceThatKeepsTheRuntimes() throws {
+    let used = try UsedRuntime(running: [(50, service)], releasedBy: endService)
+    _ = try used.eject()
+    #expect(used.world.attached.isEmpty)
+    #expect(used.serviceEnds == 1)
+    #expect(!used.steps.value.contains { $0.contains("still using") }, "\(used.steps.value)")
+}
+
+/// Without the service a simulator ends. While macOS prepares the runtime, the end of it does not help.
+@Test(arguments: ["launchd_sim", "simctl", "update_dyld_sim_shared_cache"])
+func theSimulatorServiceStaysWhileItIsNeeded(program: String) throws {
+    let used = try UsedRuntime(refusals: 9, running: [(50, service), (51, host)])
+    let runtime = used.world.config.home + "/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 26.5.simruntime/Contents/Resources/"
+    used.seen.update { $0.processes.append((52, program.hasPrefix("update") ? runtime + program : program)) }
+    _ = try used.eject()
+    #expect(used.world.attached.isEmpty)
+    #expect(used.serviceEnds == 0)
+    #expect(used.ends == 0)
+}
+
+/// The service belongs to the person at the Mac, not to another home.
+@Test func anotherHomeLeavesTheSimulatorServiceAlone() throws {
+    let used = try UsedRuntime(refusals: 9, running: [(50, service), (51, host)])
+    _ = try used.eject(serviceHome: "/Users/somebody-else")
+    #expect(used.serviceEnds == 0)
+    #expect(used.ends == 0)
 }
 
 /// Seen on macOS 27: the parts of macOS let go of the runtime after 45 seconds.
