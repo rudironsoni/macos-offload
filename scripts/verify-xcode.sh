@@ -275,6 +275,15 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   step "pull the disk while it runs"
   pull
   released() { ! mounted; }
+  # Temporary: what the folder answers and what the agent does, when it stays.
+  (sleep 60; mounted || exit 0
+    device=$(mount | awk -v p="$mounts" 'index($0, " on " p " (") { print $1 }'); device=${device%s*}
+    echo "---- after 60 s: $device"
+    limited 40 python3 scripts/ask-dead.py "$mounts" "$device" 10 || echo "    the folder does not answer ($?)"
+    agent=$(launchctl print "gui/$(id -u)/io.github.rudironsoni.macos-offload.mounts-user" | awk '$1 == "pid" { print $3; exit }')
+    limited 40 sudo sample "$agent" 2 -file "$work/sample" >/dev/null 2>&1 && head -150 "$work/sample" | cut -c1-220
+    ps -axo pid,stat,etime,comm | grep -E "launchd_sim|diskimages|$mounts" | head -20
+    pgrep -f "$mounts" | wc -l) &
   wait_for 180 "the dead runtime folder was not released" released
   if (echo stray >"$mounts/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
   limited 60 xcrun simctl list devices >/dev/null || fail "simctl hangs without the disk"

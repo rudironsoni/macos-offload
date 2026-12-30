@@ -120,6 +120,22 @@ jobs:
       - name: Move, use, unplug and restore real simulators
         run: bash scripts/verify-simulator.sh
 
+  # Temporary: what a dead folder answers on macOS 27.0.
+  dead:
+    name: Ask a dead folder
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      - name: Ask
+        run: |
+          sw_vers
+          for how in volume disk; do for load in none both; do for opener in diskutil hdiutil; do
+            bash scripts/ask-dead.sh $load $how $opener 2>&1 || true
+          done; done; done
+
   xcode:
     name: A real Xcode ${{ matrix.part }} on an external disk on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
