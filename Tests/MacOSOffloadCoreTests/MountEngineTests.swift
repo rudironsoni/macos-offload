@@ -97,6 +97,62 @@ import Testing
     #expect(runner.commands == ["/usr/sbin/diskutil image create blank --help", expected])
 }
 
+/// Seen on macOS 15: `hdiutil create` answered "Resource busy" once in many installs.
+private func busyCreate(_ refusals: Int, leaves: Bool, isAttached: Bool = false, message: String = "hdiutil: create failed - Resource busy")
+    throws -> (tool: DiskImageTool, runner: EngineRunner, image: String) {
+    let image = try engineTemporaryDirectory() + "/Test.sparsebundle"
+    let left = LockedBox(refusals)
+    let runner = EngineRunner { executable, args in
+        if executable == "/usr/sbin/diskutil", args == ["image", "create", "blank", "--help"] { return legacyDiskImageHelp }
+        if executable == "/usr/bin/hdiutil", args == ["info"] {
+            let info = isAttached ? "image-path      : \(image)\n/dev/disk12\tGUID_partition_scheme\t\n" : ""
+            return ProcessResult(exitCode: 0, stdout: info, stderr: "")
+        }
+        guard executable == "/usr/bin/hdiutil", args.first == "create" else { return nil }
+        // hdiutil refuses an image that is there already.
+        if FileManager.default.fileExists(atPath: image) { return ProcessResult(exitCode: 1, stdout: "", stderr: "hdiutil: create failed - File exists") }
+        if left.value > 0 {
+            left.update { $0 -= 1 }
+            if leaves { try? FileManager.default.createDirectory(atPath: image, withIntermediateDirectories: false) }
+            return ProcessResult(exitCode: 1, stdout: "", stderr: message)
+        }
+        try? FileManager.default.createDirectory(atPath: image, withIntermediateDirectories: false)
+        return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+    }
+    return (DiskImageTool(runner: runner, now: { 0 }, createPause: 0), runner, image)
+}
+private func creates(_ runner: EngineRunner) -> Int { runner.commands.filter { $0.hasPrefix("/usr/bin/hdiutil create") }.count }
+
+@Test(arguments: [false, true]) func anImageIsCreatedAlthoughMacOSIsBusyForAMoment(leaves: Bool) throws {
+    let lab = try busyCreate(2, leaves: leaves)
+    try lab.tool.create(imagePath: lab.image, size: "1g", volumeName: "Test")
+    #expect(creates(lab.runner) == 3)
+    #expect(FileManager.default.fileExists(atPath: lab.image))
+}
+
+@Test func aBusyCreateGivesUpAndOtherErrorsEndItAtOnce() throws {
+    let busy = try busyCreate(1_000, leaves: true)
+    #expect(throws: CommandError.self) { try busy.tool.create(imagePath: busy.image, size: "1g", volumeName: "Test") }
+    #expect(creates(busy.runner) == 5)
+    let full = try busyCreate(1_000, leaves: false, message: "hdiutil: create failed - No space left on device")
+    #expect(throws: CommandError.self) { try full.tool.create(imagePath: full.image, size: "1g", volumeName: "Test") }
+    #expect(creates(full.runner) == 1)
+}
+
+/// What was there before, or what macOS still has attached, is not ours to delete.
+@Test func aBusyCreateDeletesNothingThatIsNotItsOwn() throws {
+    let attached = try busyCreate(1, leaves: true, isAttached: true)
+    let error = #expect(throws: CommandError.self) { try attached.tool.create(imagePath: attached.image, size: "1g", volumeName: "Test") }
+    #expect(error?.message.contains(attached.image) == true)
+    #expect(FileManager.default.fileExists(atPath: attached.image))
+    #expect(creates(attached.runner) == 1)
+    let old = try busyCreate(1, leaves: false)
+    try FileManager.default.createDirectory(atPath: old.image, withIntermediateDirectories: false)
+    try "mine".write(toFile: old.image + "/file", atomically: true, encoding: .utf8)
+    #expect(throws: CommandError.self) { try old.tool.create(imagePath: old.image, size: "1g", volumeName: "Test") }
+    #expect(FileManager.default.fileExists(atPath: old.image + "/file"))
+}
+
 @Test func installFallsBackToHdiutilWhereDiskutilImageDoesNotExist() throws {
     let root = try engineTemporaryDirectory()
     let home = try engineTemporaryDirectory()

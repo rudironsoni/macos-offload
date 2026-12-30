@@ -4,6 +4,7 @@
 - Remember the SSD. Commands no longer need `--root` or `MACOS_OFFLOAD_ROOT` after the first install.
 - Add `tools clean` to delete the old caches of tools that now use the SSD.
 - Try again when macOS keeps a disk image busy for a moment. One refusal could undo a whole restore.
+- Try again when macOS 15 is busy for a moment while an image is created. One refusal ended the whole install.
 - Save pending data in the images to the SSD every second, so that an unplug loses less.
 - Mount the images again when the SSD returns under another name before macOS let go of the old ones.
 - Move Rust, Python and Node toolchains, the pnpm store, the Android SDK and virtual devices, Playwright browsers, Hugging Face and Ollama models, Colima and JetBrains caches as disk images at their normal paths. They work from every terminal, editor and the Dock.

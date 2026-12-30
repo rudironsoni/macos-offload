@@ -19,13 +19,16 @@ public struct DiskImageTool: Sendable {
     private let runner: CommandRunning
     private let cache = BackendCache()
     private let now: @Sendable () -> TimeInterval
+    /// Seconds before another try to create an image.
+    private let createPause: TimeInterval
 
     public init(runner: CommandRunning) {
         self.init(runner: runner, now: { ProcessInfo.processInfo.systemUptime })
     }
 
-    init(runner: CommandRunning, now: @escaping @Sendable () -> TimeInterval) {
+    init(runner: CommandRunning, now: @escaping @Sendable () -> TimeInterval, createPause: TimeInterval = 2) {
         self.runner = runner
+        self.createPause = createPause
         self.now = now
     }
 
@@ -194,7 +197,7 @@ public struct DiskImageTool: Sendable {
     public func create(imagePath: String, size: String, volumeName: String, fileManager: FileManager = .default) throws {
         switch backend {
         case .hdiutil:
-            try run(hdiutilCreateCommand(imagePath: imagePath, size: size, volumeName: volumeName))
+            try createWithHdiutil(imagePath: imagePath, size: size, volumeName: volumeName, fileManager: fileManager)
         case .diskutil:
             try run(["/usr/sbin/diskutil", "image", "create", "blank", "--format", "UDSB", "--size", size, "--fs", "None", imagePath])
             guard let created = try StorageTransfer.info(imagePath), created.st_mode & S_IFMT == S_IFDIR else {
@@ -235,6 +238,31 @@ public struct DiskImageTool: Sendable {
                 }
                 try fileManager.removeItem(atPath: imagePath)
                 throw error
+            }
+        }
+    }
+
+    /// macOS 15 can answer "Resource busy" for a moment. Only that is worth another try, and only
+    /// after what the failed one left is gone.
+    private func createWithHdiutil(imagePath: String, size: String, volumeName: String, fileManager: FileManager) throws {
+        let command = hdiutilCreateCommand(imagePath: imagePath, size: size, volumeName: volumeName)
+        guard try StorageTransfer.info(imagePath) == nil else {
+            try run(command)
+            return
+        }
+        for attempt in 1...5 {
+            do {
+                try run(command)
+                return
+            } catch let error as CommandError where error.message.contains("Resource busy") {
+                if try StorageTransfer.info(imagePath) != nil {
+                    guard (try? MountStateFactory.matching(runner).attachments().attachments(of: imagePath).isEmpty) == true else {
+                        throw CommandError("\(error). Cleanup unconfirmed. Inspect \(imagePath)", exitCode: error.exitCode)
+                    }
+                    try fileManager.removeItem(atPath: imagePath)
+                }
+                guard attempt < 5 else { throw error }
+                Thread.sleep(forTimeInterval: createPause)
             }
         }
     }
