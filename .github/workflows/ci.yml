@@ -120,30 +120,6 @@ jobs:
       - name: Move, use, unplug and restore real simulators
         run: bash scripts/verify-simulator.sh
 
-  # Temporary: is it the image on an image, or the save every second?
-  compare:
-    name: Compare the first start, ${{ matrix.arm }}
-    runs-on: xcode-27
-    strategy:
-      fail-fast: false
-      matrix:
-        arm: [nested, unsaved]
-    timeout-minutes: 120
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.0
-
-      - name: Select the Xcode
-        run: sudo xcode-select -s /Applications/Xcode_27.2.app
-
-      - name: Nested
-        if: ${{ matrix.arm == 'nested' }}
-        run: bash scripts/compare-starts.sh nested
-
-      - name: Unsaved
-        if: ${{ matrix.arm == 'unsaved' }}
-        run: swift build && UNSAVED=1 bash scripts/verify-xcode.sh runtime
-
   xcode:
     name: A real Xcode ${{ matrix.part }} on an external disk on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -154,7 +130,7 @@ jobs:
           - {os: macos-26, part: app}
           - {os: macos-26, part: runtime}
           # macOS 27. Its first Xcode has no runtime for most iPhones.
-          - {os: xcode-27, part: runtime, select: /Applications/Xcode_27.2.app}
+          - {os: xcode-27, part: runtime, select: /Applications/Xcode_27.2.app, volume: 1}
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -168,6 +144,8 @@ jobs:
         run: sudo xcode-select -s ${{ matrix.select }}
 
       - name: Copy, use, unplug and use again
+        env:
+          VOLUME: ${{ matrix.volume }}
         run: bash scripts/verify-xcode.sh ${{ matrix.part }}
 
   release-rehearsal:

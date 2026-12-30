@@ -2,6 +2,9 @@
 # Use a real Xcode (app) or a real Apple simulator runtime (runtime) from the external disk: copy it
 # there, build or start a simulator with it, pull the disk meanwhile, reconnect and use it again.
 #
+# VOLUME=1: the pretend SSD is a second volume of the internal disk, not a disk image. The image with the
+# runtime then lies on a disk directly, as on a real SSD, and not inside another image.
+#
 # It changes the home folder of the machine it runs on, so it only runs on GitHub's own machines.
 set -euo pipefail
 if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
@@ -26,12 +29,15 @@ wait_for() { # seconds, description, command
 }
 # Ends a command that hangs, and says so with 142.
 limited() { perl -e 'alarm shift; exec @ARGV or die' "$@"; }
-# Not with hdiutil: on macOS 26 and 27 its images answer one read at a time, unlike any SSD. A simulator
-# that starts in a minute then took more than 50.
-connect() { diskutil image attach --nobrowse --mountOptions owners --mountPoint "$ssd" "$disk" >/dev/null; }
+# Not with hdiutil: on macOS 26 and 27 its images answer one read at a time, unlike any SSD.
+connect() {
+  if [ -n "${VOLUME:-}" ]; then sudo diskutil mount -mountPoint "$ssd" "$disk"
+  else diskutil image attach --nobrowse --mountOptions owners --mountPoint "$ssd" "$disk" >/dev/null; fi
+}
 connected() { mount | grep -Fq " on $ssd ("; }
 unplugged() { ! connected; }
 pull() {
+  if [ -n "${VOLUME:-}" ]; then export TAKE_AWAY="sudo diskutil unmount force"; fi
   scripts/unannounced-pull.sh launchd "$ssd"
 }
 # Slow, or stuck: every minute the busiest programs, the memory, and whether macOS makes the library cache.
@@ -74,13 +80,21 @@ report() {
 }
 trap report EXIT
 
-# Temporary: the agent does not save the images every second.
-[ -z "${UNSAVED:-}" ] || launchctl setenv MACOS_OFFLOAD_FLUSH_SECONDS 0
 step "the machine"
 sw_vers -productVersion
 df -h / | tail -1
-hdiutil create -quiet -size 200g -type SPARSE -fs APFS -volname OffloadXcode "$disk"
-connect
+if [ -n "${VOLUME:-}" ]; then
+  container=$(diskutil info -plist /System/Volumes/Data | plutil -extract APFSContainerReference raw -)
+  disk=$(sudo diskutil apfs addVolume "$container" APFS OffloadXcode -nomount | sed -n 's/.*Created new APFS Volume \(disk[0-9s]*\).*/\1/p')
+  [ -n "$disk" ] || fail "no second volume"
+  connect
+  sudo diskutil enableOwnership "$ssd"
+  sudo chown "$(id -u)" "$ssd"
+else
+  hdiutil create -quiet -size 200g -type SPARSE -fs APFS -volname OffloadXcode "$disk"
+  connect
+fi
+mount | grep -F " on $ssd ("
 mkdir "$root"
 
 if [ "$part" = app ]; then
@@ -296,10 +310,17 @@ holders() {
 }
 step "eject"
 [ "$part" = app ] || holders
+# Our eject command and the agent take a whole disk away. Here that is the one that macOS runs from, so
+# uninstall ends the agent and closes the images. The check on macOS 26 uses eject.
+eject() {
+  if [ -z "${VOLUME:-}" ]; then "$bin" eject; return; fi
+  "$bin" mounts uninstall --scope user --unload --root "$root" >"$work/out" 2>&1 || { cat "$work/out"; return 1; }
+  sudo diskutil unmount "$ssd"
+}
 began=$SECONDS
 # Who macOS has at work there, if the eject has to wait.
 (while sleep 5; do holders; done) & watcher=$!
-code=0; "$bin" eject || code=$?
+code=0; eject || code=$?
 kill "$watcher"; wait "$watcher" 2>/dev/null || true
 if [ $code = 0 ]; then
   echo "    ejected after $((SECONDS - began)) s"
@@ -317,7 +338,7 @@ else
     ls "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports 2>/dev/null | diff "$work/crashes" - || true
     echo "    forced after $((SECONDS - began)) s"
   fi
-  "$bin" eject || fail "eject"
+  eject || fail "eject"
 fi
 unplugged || fail "the disk is still there after eject"
 [ $problems = 0 ] || fail "$problems problems, see above"
