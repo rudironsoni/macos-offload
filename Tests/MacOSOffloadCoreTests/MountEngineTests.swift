@@ -578,6 +578,11 @@ final class LockedBox<Value>: @unchecked Sendable {
     #expect(!SystemMountProbe().isDead(mountPoint: "\(folder)/missing"))   // unknown is alive
     #expect(SystemMountProbe.meansDead(ENXIO) && SystemMountProbe.meansDead(EIO) && SystemMountProbe.meansDead(ENODEV))
     #expect(!SystemMountProbe.meansDead(ENOENT) && !SystemMountProbe.meansDead(EACCES) && !SystemMountProbe.meansDead(EPERM))
+    // Once the folder is open, these are about the image file below it. macOS 26 said "not a directory"
+    // for minutes after a pull while a simulator ran from the folder.
+    #expect(SystemMountProbe.answerMeansDead(ENOTDIR) && SystemMountProbe.answerMeansDead(ENOENT) && SystemMountProbe.answerMeansDead(EBADF))
+    #expect(![EACCES, EPERM, EINTR, ENOSPC, EROFS, EINVAL, ENOTSUP, EBUSY].contains(where: SystemMountProbe.answerMeansDead))
+    #expect(!SystemMountProbe.meansDead(ENOTDIR))
 }
 
 // MARK: - folders locked when the disk goes away, unlocked by uninstall

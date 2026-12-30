@@ -311,7 +311,7 @@ public enum MountStateFactory {
 /// A missing image file is not proof: the volume may have been renamed while its images stay
 /// mounted and alive. Reads are no proof either: they are answered from memory. Seen on a
 /// disposable image: setting the root folder's timestamps and forcing a full sync succeeds on a live
-/// mount and fails with ENXIO, EIO or EBADF on a mount whose disk was pulled.
+/// mount and fails on a mount whose disk was pulled.
 public protocol MountProbing: Sendable {
     func isDead(mountPoint: String) -> Bool
 }
@@ -336,10 +336,11 @@ public struct SystemMountProbe: MountProbing {
         return fcntl(descriptor, F_FULLFSYNC) == -1 && Self.answerMeansDead(errno)
     }
 
-    /// The descriptor is open, so "bad file descriptor" is about the device below the volume. Seen
-    /// after an unplug, sometimes for seconds before APFS says ENXIO.
+    /// The folder is open, so an error about a wrong descriptor or a missing file or folder is not
+    /// about it. The driver hands on what it got for the image file below. All but ENOENT were seen after
+    /// an unplug. An image whose folder or disk is only renamed stays open there and answers well.
     static func answerMeansDead(_ code: Int32) -> Bool {
-        code == EBADF || meansDead(code)
+        [EBADF, ENOENT, ENOTDIR].contains(code) || meansDead(code)
     }
 
     /// Only errors that say "the device is gone". Anything else is unknown, and unknown is alive.

@@ -13,6 +13,7 @@
 - Wait up to two minutes when macOS keeps a folder on the SSD open after a simulator or a build, and say what it is doing or which simulators to shut down.
 - Mount the images again when Ctrl-C stops an `eject`.
 - Do not report another disk when macOS only takes too long to name the SSD.
+- Release the runtime folder of a pulled SSD also while a simulator still runs from it on macOS 26.
 - Name the programs that keep the SSD in use before `eject` stops anything.
 - Let `eject` go on while Docker or OrbStack run with their data on the Mac.
 - Answer `mounts status` in about 2 seconds with every component installed. It took 5 or more.
