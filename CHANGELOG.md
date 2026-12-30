@@ -13,7 +13,7 @@
 - Restart Apple's simulator service after a runtime import and when the SSD returns, because it does not see the runtime otherwise. Wait while a simulator or a build runs.
 - Let macOS prepare a runtime right after `xcodes runtime-import`, and wait for it. The first start of a simulator is then much faster. The runtimes of Xcode 27 come prepared.
 - Wait up to two minutes when macOS keeps a folder on the SSD open after a simulator or a build, and say what it is doing or which simulators to shut down.
-- End Apple's simulator service before `eject` closes the simulator runtimes, because it keeps them open. Not while a simulator or a build runs.
+- End Apple's simulator service before `eject`, `uninstall`, `restore` or `compact --detach` closes the simulator runtimes, because it keeps them open. Not while a simulator or a build runs.
 - Wait in `eject` while macOS prepares a simulator runtime on the SSD, and say so. It takes minutes after the first start and after a reconnect.
 - Eject also in the first seconds after a quick unplug and replug. Folders of the old connection stopped it with "cannot be saved".
 - Say which last changes may be lost also when the SSD returns within a minute after the agent started or the Mac woke up.

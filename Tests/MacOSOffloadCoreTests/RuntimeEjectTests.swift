@@ -53,6 +53,14 @@ private struct UsedRuntime {
         actions.onStep = { [steps] step in steps.update { $0.append(step) } }
         return try actions.eject(config: world.config, dryRun: false)
     }
+    /// Every other command that closes images.
+    func actions(serviceHome: String? = nil) -> MountActions {
+        var actions = MountActions(runner: runner, state: world.state, probe: StaticMountProbe(dead: []))
+        actions.ejectPatience = 1
+        actions.serviceHome = serviceHome ?? world.config.home
+        if let xcodes = world.xcodes { actions.xcodes = xcodes }
+        return actions
+    }
     var ends: Int { runner.commands.filter { $0 == endHost }.count }
     var serviceEnds: Int { runner.commands.filter { $0 == endService }.count }
 }
@@ -63,6 +71,33 @@ private struct UsedRuntime {
     #expect(used.world.attached.isEmpty)
     #expect(used.ends == 1)
     #expect(!used.runner.commands.contains { $0.contains("force") })
+}
+
+/// Seen on macOS 27.0: after a simulator ran from the SSD, uninstall stopped halfway with "Resource busy".
+@Test(arguments: ["uninstall", "uninstall --only", "compact --detach", "restore"])
+func everyCommandThatClosesAUsedRuntimeEndsItsHelper(command: String) throws {
+    let used = try UsedRuntime(running: [(50, host), (51, service)])
+    let (actions, config) = (used.actions(), used.world.config)
+    try used.world.giveImagesASize()
+    switch command {
+    case "uninstall": _ = try actions.uninstall(config: config, scope: .user, unload: false, dryRun: false)
+    case "uninstall --only": _ = try actions.uninstall(components: ComponentRequest(profile: nil, only: ["runtimes"]), config: config, dryRun: false)
+    case "compact --detach": _ = try actions.compact(config: config, only: ["runtimes"], dryRun: false, detach: true)
+    default: _ = try actions.restore(config: config, only: ["runtimes"], unload: false, leaveOnSSD: true, dryRun: false)
+    }
+    // Compact mounts the runtime again. The service sees it only after another start.
+    #expect(used.serviceEnds == (command == "compact --detach" ? 2 : 1))
+    #expect(used.ends == 1)
+    #expect(!used.runner.commands.contains { $0.contains("force") })
+}
+
+@Test func aDryRunAndAnotherHomeLeaveTheSimulatorServiceAlone() throws {
+    let used = try UsedRuntime(refusals: 0, running: [(50, host), (51, service)])
+    _ = try used.actions().uninstall(config: used.world.config, scope: .user, unload: false, dryRun: true)
+    #expect(used.serviceEnds + used.ends == 0)
+    used.world.failEject = []
+    _ = try used.actions(serviceHome: "/Users/somebody-else").uninstall(config: used.world.config, scope: .user, unload: false, dryRun: false)
+    #expect(used.serviceEnds + used.ends == 0)
 }
 
 /// Seen on macOS 26: Apple's service keeps the folder of the runtimes open as long as it runs.

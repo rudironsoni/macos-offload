@@ -1828,7 +1828,10 @@ public struct MountActions {
             return ["not mounted \(managedMount.mountPoint.shellQuoted)"] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
         }
         try PowerWindow.check()
-        if !dryRun { try release.release(managedMount, deadline: .now + .seconds(ejectPatience)) }
+        if !dryRun {
+            endSimulatorService(using: [managedMount])
+            try release.release(managedMount, deadline: .now + .seconds(ejectPatience))
+        }
         let plan = releaser.plan(attachment, device: attachment.wholeDisk ?? "", at: managedMount.mountPoint, force: false)
         return [plan] + (unlock ? try unlockMountpoint(managedMount, dryRun: dryRun) : [])
     }
@@ -1864,6 +1867,7 @@ public struct MountActions {
                 }
             }
             let callback = WhileWaiting(call: finish)
+            endSimulatorService(using: ready)
             _ = release.release(ready, patience: .seconds(ejectPatience)) { callback.call($0) }
         }
         return (mounts.flatMap { group.lines[$0.id] ?? [] }, group.failures, mounts.compactMap { group.failures[$0.id] }.first)
