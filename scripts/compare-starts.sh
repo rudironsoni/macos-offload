@@ -6,7 +6,7 @@ if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-ho
   exit 64
 fi
 arm=${1:-}
-case "$arm" in apple|internal|image|root|block) ;; *) echo "usage: compare-starts.sh apple|internal|image|root|block" >&2; exit 64 ;; esac
+case "$arm" in bench) exec bash "$(dirname "$0")/reads.sh" "$RUNNER_TEMP" ;; cold|diskutil|asif) ;; *) echo "usage: compare-starts.sh bench|cold|diskutil|asif" >&2; exit 64 ;; esac
 work=$(cd "$(mktemp -d "$RUNNER_TEMP/compare.XXXXXXXX")" && pwd -P)
 runtimes="$HOME/Library/Developer/CoreSimulator/Profiles/Runtimes"
 step() { echo "==> $* (${SECONDS}s)"; }
@@ -24,32 +24,37 @@ print(*[(k + " " + r["path"]) for k, r in json.load(open(sys.argv[1])).items() i
 [ ! -d "$path" ] || path=$(find "$path" -name '*.dmg' -type f | head -1)
 echo "$identifier $id $path"
 
-if [ "$arm" != apple ]; then
+if true; then
   step "take the image and delete Apple's runtime"
   cp "$path" "$work/Apple.dmg"
   xcrun simctl runtime delete "$id"
   for _ in $(seq 60); do limited 60 xcrun simctl runtime list | grep -q "$id" || break; sleep 2; done
   mkdir -p "$runtimes"
-  if [ "$arm" = block ]; then
-    step "convert the image, which keeps the owners"
-    hdiutil convert "$work/Apple.dmg" -format UDSB -o "$work/block.sparsebundle" -quiet
-    rm "$work/Apple.dmg"
-    mkdir "$work/block"
-    hdiutil attach -nobrowse -owners on -mountpoint "$work/block" "$work/block.sparsebundle"
-    for one in "$work/block/Library/Developer/CoreSimulator/Profiles/Runtimes/"*.simruntime; do ln -s "$one" "$runtimes/"; done
-  else
-    if [ "$arm" != internal ]; then
-      hdiutil create -quiet -size 100g -type SPARSEBUNDLE -fs APFS -volname Runtimes "$work/copy.sparsebundle"
-      hdiutil attach -nobrowse -owners on -mountpoint "$runtimes" "$work/copy.sparsebundle"
-    fi
-    step "copy the runtime"
-    mkdir "$work/Apple"
-    hdiutil attach -nobrowse -readonly -owners off -mountpoint "$work/Apple" "$work/Apple.dmg"
-    for one in "$work/Apple/Library/Developer/CoreSimulator/Profiles/Runtimes/"*.simruntime; do ditto "$one" "$runtimes/$(basename "$one")"; done
-    hdiutil detach "$work/Apple" -force
-    rm "$work/Apple.dmg"
-    if [ "$arm" = root ]; then sudo chown -R root:admin "$runtimes"/*.simruntime/Contents/Resources/RuntimeRoot/System/Library/Caches/com.apple.dyld; fi
+  image="$work/copy.sparsebundle"
+  case "$arm" in
+    diskutil) hdiutil create -quiet -size 100g -type SPARSEBUNDLE -fs APFS -volname Runtimes "$image" ;;
+    asif) image="$work/copy.asif"; diskutil image create blank --format ASIF --size 100g --volumeName Runtimes "$image" ;;
+  esac
+  open_image() { diskutil image attach --nobrowse --mountOptions owners --mountPoint "$runtimes" "$image"; }
+  if [ "$arm" != cold ]; then
+    open_image
+    sudo chown "$(id -u)" "$runtimes"
   fi
+  step "copy the runtime"
+  mkdir "$work/Apple"
+  hdiutil attach -nobrowse -readonly -owners off -mountpoint "$work/Apple" "$work/Apple.dmg"
+  for one in "$work/Apple/Library/Developer/CoreSimulator/Profiles/Runtimes/"*.simruntime; do ditto "$one" "$runtimes/$(basename "$one")"; done
+  hdiutil detach "$work/Apple" -force
+  rm "$work/Apple.dmg"
+  # Nothing may come from the memory: after a restart or a reconnect nothing does.
+  sync
+  if [ "$arm" != cold ]; then
+    pkill -TERM -f com.apple.CoreSimulator.CoreSimulatorService || true
+    sleep 5
+    diskutil eject "$runtimes" || diskutil eject force "$runtimes"
+    open_image
+  fi
+  sudo purge
   sync
   pkill -TERM -f com.apple.CoreSimulator.CoreSimulatorService || true
   sleep 5
@@ -103,5 +108,6 @@ limited 120 sudo log show --start "$began" --style compact --predicate '(process
   | sed -E 's/^[^ ]+ [^ ]+ //; s/[0-9]+/N/g' | cut -c1-260 | sort | uniq -c | sort -rn | head -20 || true
 step "start again"
 limited 120 xcrun simctl shutdown "$udid" || true
+sudo purge
 first=$SECONDS code=0; limited 600 xcrun simctl bootstatus "$udid" -b >"$work/boot" || code=$?
 echo "RESULT $arm again: ended with $code after $((SECONDS - first)) s"
