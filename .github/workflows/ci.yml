@@ -120,21 +120,29 @@ jobs:
       - name: Move, use, unplug and restore real simulators
         run: bash scripts/verify-simulator.sh
 
-  # Temporary: how fast each macOS reads through a disk image.
-  reads:
-    name: Reads through a disk image on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  # Temporary: is it the image on an image, or the save every second?
+  compare:
+    name: Compare the first start, ${{ matrix.arm }}
+    runs-on: xcode-27
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26, xcode-27]
-    timeout-minutes: 15
+        arm: [nested, unsaved]
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.0
 
-      - name: Measure
-        run: bash scripts/reads.sh "$RUNNER_TEMP"
+      - name: Select the Xcode
+        run: sudo xcode-select -s /Applications/Xcode_27.2.app
+
+      - name: Nested
+        if: ${{ matrix.arm == 'nested' }}
+        run: bash scripts/compare-starts.sh nested
+
+      - name: Unsaved
+        if: ${{ matrix.arm == 'unsaved' }}
+        run: swift build && UNSAVED=1 bash scripts/verify-xcode.sh runtime
 
   xcode:
     name: A real Xcode ${{ matrix.part }} on an external disk on ${{ matrix.os }}

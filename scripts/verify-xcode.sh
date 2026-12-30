@@ -74,6 +74,8 @@ report() {
 }
 trap report EXIT
 
+# Temporary: the agent does not save the images every second.
+[ -z "${UNSAVED:-}" ] || launchctl setenv MACOS_OFFLOAD_FLUSH_SECONDS 0
 step "the machine"
 sw_vers -productVersion
 df -h / | tail -1
