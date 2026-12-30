@@ -317,6 +317,8 @@ With Xcode 27 or later you can choose the simulators of these runtimes as usual.
 
 Apple's simulator service reads the runtimes only when it starts. macos-offload restarts it after an import and when the SSD returns, but not while a simulator or a build runs. Then it waits until they end.
 
+After the copy, the import asks macOS to make its library cache for the runtime and waits for it, which takes minutes. Without this cache the first start of a simulator takes much longer. macOS keeps the cache on the internal disk, about 3 GB for iOS 26.5. If macOS cannot make it, the import says so and the runtime still works.
+
 An unpacked `.simruntime` folder works too, if you can read all of it. The folders that macOS shows for its own runtimes have protected parts, so use the installer for those. Existing user runtime folders require an explicit migration choice.
 
 **Read-only runtime** uses one Apple DMG containing `Library/Developer/CoreSimulator/Profiles/Runtimes`. It needs less space, but Xcode and `xcodebuild` do not see it. Without the writable runtimes, the import keeps the DMG as it is. Import it first, then attach it. The import copies the file to `Xcode/RuntimeInstallers/Runtime.dmg` and verifies the copy. Existing files are never replaced.

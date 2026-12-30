@@ -385,10 +385,38 @@ extension XcodesCompatibilityActions {
             }
             path = folder + "/" + image
         }
-        return try importRuntime(at: path, config: given, dryRun: dryRun)
+        var usable: [String] = []
+        let done = try importRuntime(at: path, config: given, dryRun: dryRun, usable: &usable)
+        // Without the lock: this takes minutes, and the agent and an eject need it.
+        return done + usable.compactMap { prepareFirstStart($0, config: given) }
     }
 
-    private func importRuntime(at path: String, config given: StorageConfig, dryRun: Bool) throws -> [String] {
+    /// macOS makes a library cache for a new runtime. While it has none, every program of a simulator loads
+    /// its libraries one by one: the first start of a copied iOS 26.5 took 11 minutes, and 3 with the cache.
+    /// Returns what the user has to know, which is nothing when it worked.
+    private func prepareFirstStart(_ runtime: String, config: StorageConfig) -> String? {
+        let name = ((runtime as NSString).lastPathComponent as NSString).deletingPathExtension
+        let slow = "It works, but its first start can take many minutes."
+        guard let identifier = NSDictionary(contentsOfFile: runtime + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String else {
+            return "macOS could not prepare \(name): it has no identifier. \(slow)"
+        }
+        guard let developer = LocalXcode.developerFolder(config: config, runner: runner, environment: environment, places: places) else {
+            return "macOS could not prepare \(name), because that needs an Xcode. \(slow)"
+        }
+        onStep?("macOS prepares \(name) for its first start. This can take minutes")
+        do {
+            let result = try runner.run("/usr/bin/xcrun", arguments: ["simctl", "runtime", "dyld_shared_cache", "update", identifier],
+                                        environment: ["DEVELOPER_DIR": developer], timeoutSeconds: 1800)
+            guard !result.succeeded else { return nil }
+            let reason = result.stderr.split(separator: "\n").first.map { $0.trimmingCharacters(in: ["."]) } ?? "exit code \(result.exitCode)"
+            return "macOS could not prepare \(name): \(reason). \(slow)"
+        } catch {
+            return "macOS could not prepare \(name): \((error as? CommandError)?.message ?? error.localizedDescription). \(slow)"
+        }
+    }
+
+    /// `usable` gets the runtimes that a simulator can start with now.
+    private func importRuntime(at path: String, config given: StorageConfig, dryRun: Bool, usable: inout [String]) throws -> [String] {
         guard let node = try StorageTransfer.info(path) else { throw CommandError("missing runtime: \(path)") }
         let image = path.lowercased().hasSuffix(".dmg") && node.st_mode & S_IFMT == S_IFREG
         guard image || (path.hasSuffix(".simruntime") && node.st_mode & S_IFMT == S_IFDIR) else {
@@ -402,7 +430,7 @@ extension XcodesCompatibilityActions {
             let config = try storage(given, apps: false)
             let actions = saver ?? MountActions(runner: runner)
             if image, let mount = try ManagedMounts.installed(config: config).first(where: { $0.id == "runtimes" }) {
-                return try unpackRuntimes(from: path, into: mount, given: given, config: config, dryRun: dryRun)
+                return try unpackRuntimes(from: path, into: mount, given: given, config: config, dryRun: dryRun, usable: &usable)
             }
             let folder: String
             if image {
@@ -454,7 +482,7 @@ extension XcodesCompatibilityActions {
                 }
                 guard try storage(given, apps: false) == config else { throw CommandError("storage changed during import") }
             }
-            return plan + (image ? [] : showToService(config)) + internalRuntimes(config)
+            return plan + (image ? [] : showToService([dest], config, usable: &usable)) + internalRuntimes(config)
         }
         if dryRun { return try work() }
         return try MountLifecycleFiles.withLock(config: given, fileManager: fileManager, operation: work)
@@ -479,7 +507,8 @@ extension XcodesCompatibilityActions {
 
     /// Copies the runtimes out of Apple's image into the sparsebundle in the folder where macOS
     /// itself looks for them, so Xcode finds them too.
-    private func unpackRuntimes(from image: String, into mount: ManagedMount, given: StorageConfig, config: StorageConfig, dryRun: Bool) throws -> [String] {
+    private func unpackRuntimes(from image: String, into mount: ManagedMount, given: StorageConfig, config: StorageConfig, dryRun: Bool,
+                                usable: inout [String]) throws -> [String] {
         let folder = mount.mountPoint
         let actions = saver ?? MountActions(runner: runner)
         func requireReady() throws {
@@ -527,13 +556,19 @@ extension XcodesCompatibilityActions {
             }
             return (missing, there)
         }
-        return plan + copied.map { "Copied \($0)" } + skipped.map { "Already there: \($0)" } + showToService(config) + internalRuntimes(config)
+        return plan + copied.map { "Copied \($0)" } + skipped.map { "Already there: \($0)" }
+            + showToService(copied.map { folder + "/" + $0 }, config, usable: &usable) + internalRuntimes(config)
     }
 
     /// What the user has to do before a new runtime works. Nothing in most cases.
-    private func showToService(_ config: StorageConfig) -> [String] {
-        (saver ?? MountActions(runner: runner)).showRuntimesToService(config) ? []
-            : ["No simulator starts with the new runtime yet, because a simulator or a build is running. Shut down the simulators. It works within a minute after that."]
+    private func showToService(_ runtimes: [String], _ config: StorageConfig, usable: inout [String]) -> [String] {
+        let actions = saver ?? MountActions(runner: runner)
+        guard !actions.showRuntimesToService(config) else {
+            // The service looks only in the home of the real user.
+            if PathMatching.same(config.home, actions.serviceHome) { usable = runtimes }
+            return []
+        }
+        return ["No simulator starts with the new runtime yet, because a simulator or a build is running. Shut down the simulators. It works within a minute after that."]
     }
 
     /// A beta and the final version of a runtime have the same name.

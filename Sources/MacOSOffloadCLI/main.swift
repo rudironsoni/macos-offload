@@ -719,7 +719,7 @@ struct CLI {
             guard let value = arguments.popCommand(), !value.hasPrefix("-") else {
                 throw CommandError("xcodes \(subcommand) requires a version or path", exitCode: 64)
             }
-            let tool = XcodesCompatibilityActions()
+            var tool = XcodesCompatibilityActions()
             if subcommand == "run" {
                 let rest = arguments.remaining
                 guard let separator = rest.firstIndex(of: "--"), separator + 1 < rest.count else {
@@ -736,6 +736,9 @@ struct CLI {
             try arguments.rejectUnknown()
             log?.start()
             if subcommand == "runtime-import" {
+                let reporter = reporter()
+                defer { reporter.finish() }
+                tool.onStep = { reporter.step($0) }
                 printActions(try tool.importRuntime(value, config: config, dryRun: dry), verbose: false)
             } else if subcommand == "adopt" {
                 let plan = try tool.adopt(value, config: config, dryRun: dry) { path in

@@ -13,6 +13,8 @@ public struct XcodesCompatibilityActions {
     var saver: MountActions?
     /// The free space for a runtime from Apple's image. Only tests set it.
     var freeBytes: (String) throws -> Int64 = SpaceReserve.volumeFreeBytes
+    /// Gets a line when a part starts that takes minutes.
+    public var onStep: ((String) -> Void)?
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),
