@@ -16,8 +16,10 @@ private final class Desk: @unchecked Sendable {
     let exits = LockedBox<[Int32]>([])
     private(set) var context: MountAgentContext!
 
-    init(_ components: [String] = ["archives", "previews"], limits: EjectLimits = Desk.limits) throws {
+    /// The folders of `dead` are left over from a connection that is gone.
+    init(_ components: [String] = ["archives", "previews"], dead: [String] = [], limits: EjectLimits = Desk.limits) throws {
         world = try ejectWorld(seen, components: components)
+        world.probe = StaticMountProbe(dead: Set(Components.mounts(ids: dead, config: world.config).map(\.mountPoint)))
         var hooks = EjectHooks()
         let (present, ejects, refusal, exits, root) = (present, ejects, refusal, exits, world.config.root)
         let (duringEject, isConnected) = (duringEject, isConnected)
@@ -56,12 +58,15 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [String] = []
     let isBlocked = LockedBox(false)
+    /// Folders that cannot be saved.
+    let broken = LockedBox<[String]>([])
 
     var paths: [String] { lock.withLock { recorded } }
     func forget() { lock.withLock { recorded = [] } }
 
     func sync(mountPoint: String) throws {
         while isBlocked.value { usleep(10_000) }
+        if broken.value.contains(mountPoint) { throw CommandError("cannot flush \(mountPoint): Input/output error", exitCode: 74) }
         lock.withLock { recorded.append(mountPoint) }
     }
 }
@@ -81,6 +86,30 @@ private final class SlowSyncer: VolumeSyncing, @unchecked Sendable {
         desk.context.send(.pathLost(device: "disk987s1"))
         try MountLifecycleFiles.withLock(config: desk.world.config, fileManager: .default, timeoutSeconds: 10) {}
         #expect(desk.ejects.value.isEmpty, "the agent ejects nothing that macOS ejects")
+    }
+
+    /// After a quick unplug and replug some folders are still from the old connection for a few seconds.
+    @Test func aFolderOfAConnectionThatIsGoneIsNoReasonToRefuse() throws {
+        let desk = try Desk(dead: ["archives"])
+        let folder = desk.world.config.mountArchivesMount
+        desk.syncer.broken.update { $0 = [folder] }
+        #expect(desk.ask().text == nil)
+        #expect(desk.world.attached.isEmpty)
+        #expect(desk.world.runner.commands.filter { $0.contains("eject force") }.count == 1, "only the dead one is forced")
+        #expect(desk.world.snapshot()?.unchecked == ["archives"], "it was not closed, so the next mount checks it")
+        desk.present.update { $0 = false }
+        desk.context.send(.pathLost(device: "disk987s1"))
+        waitFor("a word about the loss", 10) { desk.alerts.contains { $0.contains("The last changes in archives may be lost") } }
+    }
+
+    @Test func aFolderThatWorksButCannotBeSavedIsAReasonToRefuse() throws {
+        let desk = try Desk(dead: ["previews"])
+        let mounts = Components.mounts(ids: ["archives", "previews"], config: desk.world.config).map(\.mountPoint)
+        desk.syncer.broken.update { $0 = mounts }
+        let text = desk.ask().text
+        #expect(text?.contains("cannot be saved") == true && text?.contains(desk.world.config.mountArchivesMount) == true)
+        #expect(desk.world.attached.contains("archives"))
+        #expect(!desk.world.runner.commands.contains { $0.contains("eject force") })
     }
 
     @Test func macOSGetsAMomentAfterTheLastImageLeft() throws {

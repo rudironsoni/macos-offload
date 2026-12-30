@@ -487,7 +487,7 @@ extension MountActions {
                 let runtimes = mounts.filter(\.isRuntime)
                 var hasSaidSo = false
                 var hasNamedPreparation = false
-                let left = closeImages(mounts, flusher: MountFlusher(state: state)) { failed, closedAny in
+                let left = closeImages(mounts, config: config, flusher: MountFlusher(state: state)) { failed, closedAny in
                     if isStopped() { return true }
                     if closedAny { return false }
                     let busyRuntimes = runtimes.filter { runtime in failed.contains { $0.id == runtime.id } }

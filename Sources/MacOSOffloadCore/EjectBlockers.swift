@@ -99,7 +99,7 @@ extension MountActions {
     /// Closes the images and goes on with the ones that are left until `giveUp` says stop. It gets
     /// what is left and whether this round closed any. Something other than "busy" ends it at once.
     func closeImages(
-        _ mounts: [ManagedMount], flusher: MountFlusher, giveUp: ([ManagedRelease.Outcome], Bool) -> Bool
+        _ mounts: [ManagedMount], config: StorageConfig, flusher: MountFlusher, giveUp: ([ManagedRelease.Outcome], Bool) -> Bool
     ) -> [ManagedRelease.Outcome] {
         var engine = release
         engine.flusher = flusher
@@ -108,7 +108,10 @@ extension MountActions {
             // Every round, because any program can start them again.
             endSimulatorService(using: left)
             let round: Duration = .seconds(max(1, ejectPatience))
-            let failed = engine.release(left, deadline: .now + round).filter { $0.error != nil }
+            let mounts = left
+            let failed = engine.release(mounts, deadline: .now + round).filter { outcome in
+                outcome.error != nil && !mounts.contains { $0.id == outcome.id && cutOffIfDead($0, config: config) }
+            }
             let closedAny = failed.count < left.count
             if failed.isEmpty || failed.contains(where: { $0.error?.exitCode != 75 }) || giveUp(failed, closedAny) { return failed }
             left = left.filter { mount in failed.contains { $0.id == mount.id } }

@@ -14,6 +14,8 @@
 - Wait up to two minutes when macOS keeps a folder on the SSD open after a simulator or a build, and say what it is doing or which simulators to shut down.
 - End Apple's simulator service before `eject` closes the simulator runtimes, because it keeps them open. Not while a simulator or a build runs.
 - Wait in `eject` while macOS prepares a simulator runtime on the SSD, and say so. It takes minutes after the first start and after a reconnect.
+- Eject also in the first seconds after a quick unplug and replug. Folders of the old connection stopped it with "cannot be saved".
+- Say which last changes may be lost also when the SSD returns within a minute after the agent started or the Mac woke up.
 - Mount the images again when Ctrl-C stops an `eject`.
 - Do not report another disk when macOS only takes too long to name the SSD.
 - Release the runtime folder of a pulled SSD also while a simulator still runs from it on macOS 26.

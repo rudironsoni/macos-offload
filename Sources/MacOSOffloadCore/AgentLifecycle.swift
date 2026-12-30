@@ -4,7 +4,7 @@ import OSLog
 /// Called on the agent's serial queue. The file lock also excludes install, restore and eject.
 final class AgentLifecycle {
     private let config: StorageConfig
-    private let actions: MountActions
+    let actions: MountActions
     private let flusher: MountFlusher
     private let logger = Logger(subsystem: "io.github.rudironsoni.macos-offload", category: "mount-agent")
     private var warnedSelection = false
@@ -188,7 +188,6 @@ final class AgentLifecycle {
             wasReady = false
             lost = check.label.contains("locked") ? check.label : actions.disconnectedMessage(config: config, saved: saved)
         }
-        if let loss = takeLoss() { lost = [lost, loss].compactMap { $0 }.joined(separator: " ") }
         deliverDisconnect()
     }
 
@@ -214,7 +213,10 @@ final class AgentLifecycle {
     }
 
     private func deliverDisconnect() {
-        guard let message = lost, Date() >= quietUntil else { return }
+        guard Date() >= quietUntil else { return }
+        // Not earlier: when the disk returns before that, `lost` is dropped, and this must still be said.
+        if let loss = takeLoss() { lost = [lost, loss].compactMap { $0 }.joined(separator: " ") }
+        guard let message = lost else { return }
         if notify(message, title: message.contains("locked") ? "SSD locked" : "SSD disconnected") { lost = nil }
     }
 

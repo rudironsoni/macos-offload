@@ -206,7 +206,7 @@ extension MountAgentContext {
 
                 for mount in open { try StorageTransfer.checkPath(mount.mountPoint, below: config.home) }
                 var late = ""
-                let left = closer.closeImages(open, flusher: flusher) { _, _ in
+                let left = closer.closeImages(open, config: job.config, flusher: flusher) { _, _ in
                     late = (try? inTheWay()) ?? ""
                     return !late.isEmpty || .now >= end
                 }
@@ -254,8 +254,9 @@ extension MountAgentContext {
         work.maxConcurrentOperationCount = 8
         work.qualityOfService = .userInitiated
         for mount in mine where table.entry(at: mount.mountPoint) != nil {
-            work.addOperation { [flusher] in
-                if let error = flusher.sync(mount.mountPoint).error { errors.finish(error) }
+            work.addOperation { [flusher, probe = actions.probe] in
+                // A folder of a connection that is gone has nothing left to save.
+                if let error = flusher.sync(mount.mountPoint).error, !probe.isDead(mountPoint: mount.mountPoint) { errors.finish(error) }
             }
         }
         work.waitUntilAllOperationsAreFinished()

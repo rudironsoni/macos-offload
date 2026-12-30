@@ -441,3 +441,28 @@ func aProgramForDevicesUsesTheFilesOfEveryKindOfDevice(_ name: String) {
     let used = EjectPreparation.components(usedBy: .init(uid: getuid(), pid: 50, path: "/somewhere/" + name))
     #expect(Set(ids).isSubset(of: used))
 }
+
+private struct BrokenSyncer: VolumeSyncing {
+    let folder: String
+    func sync(mountPoint: String) throws {
+        if mountPoint == folder { throw CommandError("cannot flush \(folder): Input/output error", exitCode: 74) }
+    }
+}
+
+@Test(arguments: [true, false]) func onlyAFolderOfAConnectionThatIsGoneIsForced(isDead: Bool) throws {
+    let world = try ejectWorld(LockedBox(Seen()), components: ["archives", "previews"])
+    let mounts = try ManagedMounts.installed(config: world.config)
+    let folder = world.config.mountArchivesMount
+    world.probe = StaticMountProbe(dead: isDead ? [folder] : [])
+    let flusher = MountFlusher(state: world.state, syncer: BrokenSyncer(folder: folder), inProgress: FlushesInProgress())
+    let steps = LockedBox<[String]>([])
+    var actions = world.actions
+    actions.onStep = { step in steps.update { $0.append(step) } }
+
+    let left = actions.closeImages(mounts, config: world.config, flusher: flusher) { _, _ in true }
+
+    #expect(left.map(\.id) == (isDead ? [] : ["archives"]))
+    #expect(world.attached == left.map(\.id))
+    #expect(world.runner.commands.filter { $0.contains("eject force") }.count == (isDead ? 1 : 0))
+    #expect(steps.value.contains { $0.contains("The last changes in archives may be lost") } == isDead)
+}

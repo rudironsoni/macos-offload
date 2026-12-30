@@ -430,7 +430,7 @@ final class ComponentWorld: @unchecked Sendable {
     }
     private let attachHook = LockedBox<() -> Void>({})
 
-    private let probe: MountProbing?
+    var probe: MountProbing?
 
     init(probe: MountProbing? = nil, extra: @escaping EngineRunner.Handler = { _, _ in nil }) throws {
         self.probe = probe

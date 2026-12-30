@@ -26,6 +26,24 @@ private extension ComponentWorld {
     #expect(world.alerts.count == 1)
 }
 
+/// The agent is quiet for a minute after its start and after a wake. An SSD that is back by then is no news,
+/// but what was lost is.
+@Test func aLossIsAnnouncedAlsoWhenTheDiskReturnsInTheQuietTime() throws {
+    let world = try ComponentWorld()
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let mount = try #require(try ManagedMounts.installed(config: world.config).first)
+    world.probe = StaticMountProbe(dead: [mount.mountPoint])
+    let agent = AgentLifecycle(config: world.config, actions: world.actions,
+                               flusher: MountFlusher(state: world.state, syncer: RecordingSyncer()), grace: 60)
+    try world.pull()
+    #expect(throws: CommandError.self) { try agent.reconcile() }
+    #expect(world.attached.isEmpty && world.alerts.isEmpty)
+    try FileManager.default.moveItem(atPath: world.config.root + ".away", toPath: world.config.root)
+    try agent.reconcile()
+    #expect(world.alerts.count == 1, "\(world.alerts)")
+    #expect(world.alerts.first?.contains("The last changes in archives may be lost.") == true)
+}
+
 /// A program can make the folder again where the disk was, or another disk takes its place.
 @Test func deadMountsAreReleasedAlsoWhenAnotherVolumeIsAtThePathOfTheDisk() throws {
     let uuid = LockedBox("AAAA-1111")

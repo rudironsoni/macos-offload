@@ -1656,12 +1656,7 @@ public struct MountActions {
                     exitCode: 78
                 )
             }
-            markForCheck([managedMount], config: config)
-            for occupant in occupants {
-                try stopZombies(in: managedMount, attachment: occupant)
-                guard try state.attachments().contains(occupant) else { continue }
-                actions.append(contentsOf: try eject(occupant, force: true, dryRun: false))
-            }
+            actions += try cutOff(occupants, of: managedMount, config: config)
         }
 
         let nestedMounts = mounts.nested(under: managedMount.mountPoint).map(\.mountPoint)
@@ -1754,6 +1749,35 @@ public struct MountActions {
         let image = managedMount.imagePath
         let ends = ["/Xcode/", "/Tools/"].compactMap { image.range(of: $0, options: .backwards)?.lowerBound }
         return ends.max().map { String(image[..<$0]) } ?? image
+    }
+
+    /// Forced, so the caller has proven that the mount is dead.
+    private func cutOff(_ attachments: [DiskImageAttachment], of mount: ManagedMount, config: StorageConfig) throws -> [String] {
+        var actions: [String] = []
+        markForCheck([mount], config: config)
+        for attachment in attachments {
+            try stopZombies(in: mount, attachment: attachment)
+            guard try state.attachments().contains(attachment) else { continue }
+            actions += try eject(attachment, force: true, dryRun: false)
+        }
+        return actions
+    }
+
+    /// After a quick unplug and replug a folder can still be from the old connection. Nothing in it can be
+    /// saved or closed any more. False when it works, or when that is not certain.
+    func cutOffIfDead(_ mount: ManagedMount, config: StorageConfig) -> Bool {
+        do {
+            let ours = try state.attachments().attachments(of: mount.imagePath).filter { !$0.mountPoints.isEmpty }
+            guard !ours.isEmpty,
+                  ours.allSatisfy({ $0.mountPoints.allSatisfy { PathMatching.same($0, mount.mountPoint) } }),
+                  probe.isDead(mountPoint: mount.mountPoint) else { return false }
+            _ = try cutOff(ours, of: mount, config: config)
+        } catch {
+            logger.error("cannot release the dead mount \(mount.id, privacy: .public): \(describe(error), privacy: .public)")
+            return false
+        }
+        onStep?("The last changes in \(mount.id) may be lost, because the SSD was disconnected without an eject")
+        return true
     }
 
     /// Called only after proving this managed image dead. Never query a bare device

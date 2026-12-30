@@ -272,11 +272,12 @@ final class MountAgentContext: @unchecked Sendable {
          sleepLimit: TimeInterval = 10, settleDelay: TimeInterval = 0.5,
          retryDelays: [TimeInterval] = [1, 2, 4, 8, 15, 30], limits: EjectLimits = EjectLimits(), hooks: EjectHooks = EjectHooks()) {
         self.config = config
-        self.actions = actions
         self.flusher = flusher
         self.limits = limits
         self.hooks = hooks
         lifecycle = AgentLifecycle(config: config, actions: actions, flusher: flusher)
+        // These note what an eject cuts off, for the notification.
+        self.actions = lifecycle.actions
         diskIsPresent = { FileManager.default.fileExists(atPath: actions.effectiveConfig(config).root) }
         foldersRemain = { actions.deadFoldersRemain(config: config) }
         self.sleepLimit = sleepLimit
