@@ -1,7 +1,10 @@
 #!/bin/bash
 # Use a real Xcode (app) or a real Apple simulator runtime (runtime) from the external disk: copy it
 # there, build or start a simulator with it, pull the disk meanwhile, reconnect and use it again.
-# "internal" only times the first start of the same runtime from the internal disk, to compare.
+# The others only time the first start, to find out what makes it slow: "internal" with the runtime
+# that macOS has, "plain" with a copy in the same folder but on the internal disk and without our
+# agent, "unsaved" with an agent that does not save every second, and "prepared" after macOS has
+# made its library cache for the runtime.
 #
 # It changes the home folder of the machine it runs on, so it only runs on GitHub's own machines.
 set -euo pipefail
@@ -10,7 +13,9 @@ if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-ho
   exit 64
 fi
 part=${1:-}
-case "$part" in app|runtime|internal) ;; *) echo "usage: verify-xcode.sh app|runtime|internal" >&2; exit 64 ;; esac
+case "$part" in app|runtime|internal|plain|unsaved|prepared) ;;
+  *) echo "usage: verify-xcode.sh app|runtime|internal|plain|unsaved|prepared" >&2; exit 64 ;;
+esac
 bin="$PWD/.build/debug/macos-offload"
 work=$(cd "$(mktemp -d "$RUNNER_TEMP/offload-xcode.XXXXXXXX")" && pwd -P)
 disk="$work/disk.sparseimage" ssd="$work/SSD" root="$work/SSD/offload"
@@ -33,27 +38,26 @@ unplugged() { ! connected; }
 pull() {
   scripts/unannounced-pull.sh launchd "$ssd"
 }
-# Slow, or stuck: every minute the busiest programs, and every fifth what the programs of the start do.
-record_start() { # udid
-  local n=0 name pid
+# Slow, or stuck: every minute the busiest programs, the memory, and whether macOS makes the library cache.
+# Nothing heavier: a slow machine that also has to search its log loses the connection to GitHub.
+record_start() {
   while sleep 60; do
-    n=$((n + 1)); uptime; ps -Aceo %cpu,etime,comm -r | sed -n 2,6p
-    iostat -d -c 2 -w 2 | tail -1
-    limited 40 xcrun simctl spawn "$1" log show --last 1m --style compact 2>/dev/null | grep -iE 'backboardd|SpringBoard|datamigrat|error' | tail -5 | cut -c1-220 || true
-    [ $((n % 5)) = 0 ] || continue
-    for name in securityd com.apple.datamigrator; do
-      pid=$(ps -axo pid,command | grep -E "\.simruntime/.*/$name( |\$)" | grep -v grep | awk 'NR == 1 { print $1 }') || true
-      [ -n "$pid" ] || continue
-      echo "    what $name ($pid) does:"
-      limited 60 sudo sample "$pid" 2 2>/dev/null | sed -n '/^Call graph/,/^Total number/p' | grep -E '^ +[+!:| ]*[0-9]+ ' | head -45 | cut -c1-170 || true
-    done
+    uptime; ps -Aceo %cpu,etime,comm -r | sed -n 2,6p; sysctl vm.swapusage; memory_pressure -Q | tail -1
+    pgrep -lf update_dyld_sim_shared_cache | cut -c1-200 || echo "    macOS makes no library cache now"
   done
+}
+library_caches() {
+  echo "    library caches:"
+  sudo find "$HOME/Library/Developer/CoreSimulator/Caches" /Library/Developer/CoreSimulator/Caches -maxdepth 4 -exec du -sh {} + 2>/dev/null || true
 }
 start_simulator() { # udid
   local watcher code=0 began=$SECONDS
-  record_start "$1" & watcher=$!
-  limited 5400 xcrun simctl bootstatus "$1" -b || code=$?
+  library_caches
+  record_start & watcher=$!
+  # Less than the machine survives, so that the log is kept.
+  limited 3000 xcrun simctl bootstatus "$1" -b || code=$?
   pkill -P "$watcher" || true; kill "$watcher" || true; wait "$watcher" 2>/dev/null || true
+  library_caches
   [ $code = 0 ] || return $code
   echo "    started after $((SECONDS - began)) s"
 }
@@ -179,23 +183,34 @@ print([[d for d in r["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][
   fi
 
   step "install the runtime folder on the disk"
-  "$bin" mounts install --profile yolo --only runtimes --load --root "$root"
-  mounted || fail "the runtime folder is not on the disk"
-  if "$bin" xcodes runtime-import "$source" --root "$root" >"$work/out" 2>&1; then fail "a folder with protected parts was copied"; fi
-  grep "cannot be copied completely" "$work/out" || fail "the refusal says something else: $(cat "$work/out")"
+  if [ "$part" = plain ]; then
+    mkdir -p "$mounts"
+  else
+    # The agent that launchd starts gets this too.
+    [ "$part" != unsaved ] || launchctl setenv MACOS_OFFLOAD_FLUSH_SECONDS 0
+    "$bin" mounts install --profile yolo --only runtimes --load --root "$root"
+    mounted || fail "the runtime folder is not on the disk"
+  fi
+  if [ "$part" = runtime ]; then
+    if "$bin" xcodes runtime-import "$source" --root "$root" >"$work/out" 2>&1; then fail "a folder with protected parts was copied"; fi
+    grep "cannot be copied completely" "$work/out" || fail "the refusal says something else: $(cat "$work/out")"
 
-  step "download Apple's installer for iOS $version to the disk"
-  download_failed=
-  "$bin" xcodes runtime-download "iOS $version" --root "$root" || download_failed="the download ended with $?"
-  mkdir -p "$root/Xcode/RuntimeInstallers"
-  find "$root/Xcode/RuntimeInstallers" -maxdepth 4 -exec ls -ld {} + | cut -c1-250
-  # The folder has the build number in its name. Another one is a runtime that nobody asked for.
-  installer=$(find "$root/Xcode/RuntimeInstallers" -path "*_$number.exportedBundle/*" -name '*.dmg' -type f | head -1)
-  if [ -z "$installer" ]; then
-    # Go on with the image that macOS installed, to see the rest too. The job fails at the end.
-    [ -n "$download_failed" ] || download_failed="the download has no .dmg of $number"
-    echo "    $download_failed"
-    find "$root/Xcode/RuntimeInstallers" -mindepth 1 -delete
+    step "download Apple's installer for iOS $version to the disk"
+    download_failed=
+    "$bin" xcodes runtime-download "iOS $version" --root "$root" || download_failed="the download ended with $?"
+    mkdir -p "$root/Xcode/RuntimeInstallers"
+    find "$root/Xcode/RuntimeInstallers" -maxdepth 4 -exec ls -ld {} + | cut -c1-250
+    # The folder has the build number in its name. Another one is a runtime that nobody asked for.
+    installer=$(find "$root/Xcode/RuntimeInstallers" -path "*_$number.exportedBundle/*" -name '*.dmg' -type f | head -1)
+    if [ -z "$installer" ]; then
+      # Go on with the image that macOS installed, to see the rest too. The job fails at the end.
+      [ -n "$download_failed" ] || download_failed="the download has no .dmg of $number"
+      echo "    $download_failed"
+      find "$root/Xcode/RuntimeInstallers" -mindepth 1 -delete
+      installer="$root/Apple.dmg"
+      cp "$image" "$installer"
+    fi
+  else
     installer="$root/Apple.dmg"
     cp "$image" "$installer"
   fi
@@ -215,10 +230,18 @@ print([[d for d in r["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][
   df -h / | tail -1
 
   step "import the runtime from the installer"
-  "$bin" xcodes runtime-import "$installer" --root "$root"
+  if [ "$part" = plain ]; then
+    mkdir "$work/Apple"
+    hdiutil attach -quiet -readonly -nobrowse -owners off -mountpoint "$work/Apple" "$installer"
+    cp -R "$work/Apple/Library/Developer/CoreSimulator/Profiles/Runtimes/"*.simruntime "$mounts/"
+    hdiutil detach -quiet "$work/Apple"
+  else
+    "$bin" xcodes runtime-import "$installer" --root "$root"
+  fi
+  echo "    copied, now at ${SECONDS}s"
   if hdiutil info | grep -F "$installer"; then fail "the installer is still open"; fi
   rm "$installer"
-  du -sh "$root/Xcode/CoreSimulator/Runtimes.sparsebundle"
+  [ "$part" = plain ] || du -sh "$root/Xcode/CoreSimulator/Runtimes.sparsebundle"
   df -h / | tail -1
   runtime() { limited 60 xcrun simctl list runtimes -j | python3 -c '
 import json, sys
@@ -229,8 +252,26 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   wait_for 120 "macOS does not offer the runtime on the disk" available
   runtime
 
-  step "build with Xcode for a simulator with the runtime on the disk"
   udid=$(xcrun simctl create "On the disk" "$(runtime | awk '{ print $NF }')" "$identifier")
+  if [ "$part" != runtime ]; then
+    if [ "$part" = prepared ]; then
+      step "let macOS make its library cache for the runtime"
+      library_caches
+      limited 120 xcrun simctl runtime dyld_shared_cache update "$identifier" </dev/null || echo "    the request ended with $?"
+      sleep 10
+      idle() { ! pgrep -f update_dyld_sim_shared_cache >/dev/null; }
+      wait_for 2400 "macOS does not finish the library cache" idle
+    fi
+    step "start a simulator with the copy of the runtime"
+    start_simulator "$udid" || fail "the simulator does not start ($?)"
+    xcrun simctl shutdown "$udid"
+    step "start it again"
+    start_simulator "$udid" || fail "the simulator does not start again ($?)"
+    step "$part verification passed"
+    exit 0
+  fi
+
+  step "build with Xcode for a simulator with the runtime on the disk"
   mkdir -p "$work/Package/Sources/Lab"
   printf '// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: "Lab", platforms: [.iOS(.v15)], products: [.library(name: "Lab", targets: ["Lab"])], targets: [.target(name: "Lab")])\n' >"$work/Package/Package.swift"
   echo 'import UIKit; public let lab = UIDevice.current.name' >"$work/Package/Sources/Lab/Lab.swift"
