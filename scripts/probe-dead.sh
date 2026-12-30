@@ -10,6 +10,13 @@ lim() { perl -e 'alarm shift; exec @ARGV or die' "$@"; }
 attach() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$1" "$2"; }
 folder=$W/in; [ "$1" = synthetic ] || folder=$HOME/Library/Developer/CoreSimulator/Profiles/Runtimes
 mkdir -p "$folder"
+# As the tool does it: the new disk image driver.
+inside() { diskutil image attach --mountPoint "$folder" --nobrowse --mountOptions owners "$W/SSD/in.sparsebundle" >/dev/null; }
+make_inside() {
+  diskutil image create blank --format UDSB --size "$1" --fs None "$W/SSD/in.sparsebundle" >/dev/null || return 1
+  local dev; dev=$(diskutil image attach --noMount "$W/SSD/in.sparsebundle" | grep -oE '/dev/disk[0-9]+' | head -1)
+  newfs_apfs -U "$(id -u)" -G "$(id -g)" -v ProbeIn "$dev" >/dev/null && diskutil eject "$dev" >/dev/null
+}
 look() {
   echo "$1: info=$(hdiutil info | grep -c "image-path.*$W/SSD/in") mounted=$(mount | grep -c " on $folder ")"
   echo "   $(lim 20 "$P" "$folder" || echo "probe $?")"
@@ -17,7 +24,7 @@ look() {
   "$W/regid" | grep -E " ($disks)" | sed 's/^/   /'
 }
 hdiutil create -quiet -size 60g -type SPARSE -fs APFS -volname ProbeDisk "$W/disk.sparseimage"; attach "$W/SSD" "$W/disk.sparseimage"
-hdiutil create -quiet -size 40g -type SPARSEBUNDLE -fs APFS -volname ProbeIn "$W/SSD/in.sparsebundle"; attach "$folder" "$W/SSD/in.sparsebundle"
+make_inside 40g && inside || exit 1
 for f in cold hot dirty; do dd if=/dev/urandom of="$folder/$f" bs=1m count=30 2>/dev/null; done; cp "$P" "$folder/run"
 if [ "$1" = simulator ]; then
   xcode=/Applications/Xcode_26.6.app; sudo xcode-select -s $xcode
@@ -46,5 +53,5 @@ for round in 1 2 3; do
   [ -z "$pids" ] || kill -9 $pids
   s=$SECONDS; dev=$(mount | grep " on $folder " | cut -d' ' -f1); [ -z "$dev" ] || { hdiutil detach -force "$dev"; echo "forced: $? after $((SECONDS - s)) s"; }
   [ "$1" = synthetic ] || break
-  attach "$folder" "$W/SSD/in.sparsebundle" || { echo "attach failed"; break; }
+  inside || { echo "attach failed"; break; }
 done
