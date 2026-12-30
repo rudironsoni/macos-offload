@@ -450,9 +450,11 @@ public struct MountActions {
             let state: MountLifecycleState
             // Another volume at this path says as clearly that the disk is gone: a program can make
             // the folder again, or a disk with the same name can take the place.
-            let isWrongVolume = message.contains("UUID")
+            let isWrongVolume = message.contains("UUID mismatch")
+            // A disk that goes away can fail this question too. What is not proven dead stays.
+            let isUnknown = message.contains("cannot determine external volume UUID")
             let isGone = message.hasPrefix(Self.rootUnavailable) && !message.hasPrefix(Self.lockedVolume)
-            if isGone || isWrongVolume {
+            if isGone || isWrongVolume || isUnknown {
                 // Images that are still attached are dead weight: an idle mount can stay listed,
                 // accept writes that are lost, and block the next attach. Release the dead ones so
                 // the locked folders show through.
@@ -1400,6 +1402,10 @@ public struct MountActions {
             )
         }
         let detected = try detectVolume(of: config.root)
+        // No answer from diskutil, for example on a busy Mac, does not say that this is another disk.
+        guard saved.volumeUUID.hasPrefix("local:") || !detected.uuid.hasPrefix("local:") else {
+            throw CommandError("cannot determine external volume UUID for \(config.root)", exitCode: 69)
+        }
         guard detected.uuid == saved.volumeUUID else {
             throw CommandError(
                 "external volume UUID mismatch at \(config.root): expected \(saved.volumeUUID), found \(detected.uuid). "

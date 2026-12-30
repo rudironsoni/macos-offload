@@ -131,8 +131,8 @@ jobs:
           - {os: macos-26, part: runtime}
           # macOS 27. Its first Xcode has no runtime for most iPhones.
           - {os: xcode-27, part: runtime, select: /Applications/Xcode_27.2.app}
-    # The import of a runtime alone took 40 minutes on macOS 27.
-    timeout-minutes: 120
+    # The import of a runtime alone took 40 minutes on macOS 27, and the first start more than 15.
+    timeout-minutes: 180
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.0

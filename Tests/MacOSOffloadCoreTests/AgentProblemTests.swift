@@ -48,6 +48,41 @@ private extension ComponentWorld {
     #expect(world.alerts.contains { $0.contains("The last changes in archives may be lost.") }, "\(world.alerts)")
 }
 
+/// On a busy Mac diskutil can take too long. That says nothing about which disk is there.
+@Test func aDiskThatMacOSDoesNotNameInTimeIsNotAnotherDisk() throws {
+    let slow = LockedBox(false)
+    let world = try ComponentWorld { _, arguments in
+        guard arguments.starts(with: ["info", "-plist"]) else { return nil }
+        return slow.value ? ProcessResult(exitCode: 124, stdout: "", stderr: "timed out")
+            : diskInfo(["VolumeUUID": "AAAA-1111", "FilesystemType": "apfs"])
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    slow.update { $0 = true }
+    let error = #expect(throws: CommandError.self) { _ = try world.actions.reconcile(config: world.config, dryRun: false) }
+    #expect(error?.exitCode == 69)
+    #expect(error?.message.contains("cannot determine external volume UUID") == true, "\(error?.message ?? "")")
+    #expect(MountLifecycleFiles.loadSnapshot(config: world.config, fileManager: .default)?.state != .blockedWrongVolume)
+    #expect(world.attached == ["archives"])
+}
+
+/// A disk that goes away can fail that question too, and its dead folders must not stay.
+@Test func deadFoldersAreReleasedAlsoWhenMacOSDoesNotNameTheDisk() throws {
+    let slow = LockedBox(false)
+    let world = try ComponentWorld { _, arguments in
+        guard arguments.starts(with: ["info", "-plist"]) else { return nil }
+        return slow.value ? ProcessResult(exitCode: 124, stdout: "", stderr: "timed out")
+            : diskInfo(["VolumeUUID": "AAAA-1111", "FilesystemType": "apfs"])
+    }
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let probe = StaticMountProbe(dead: Set(try ManagedMounts.installed(config: world.config).map(\.mountPoint)))
+    try world.pull()
+    try FileManager.default.createDirectory(atPath: world.config.root, withIntermediateDirectories: true)
+    slow.update { $0 = true }
+    let actions = MountActions(runner: world.runner, state: world.state, probe: probe)
+    #expect(throws: CommandError.self) { _ = try actions.reconcile(config: world.config, dryRun: false) }
+    #expect(world.attached.isEmpty)
+}
+
 /// A disk that macOS shows under a new path keeps its images alive.
 @Test func liveMountsStayWhenAnotherVolumeIsAtThePathOfTheDisk() throws {
     let wrong = LockedBox(false)

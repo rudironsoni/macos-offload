@@ -37,7 +37,7 @@ report() {
   trap - EXIT
   if [ $result != 0 ]; then
     { df -h / || true; "$bin" mounts status --verbose || true; mount; hdiutil info || true; limited 60 xcrun simctl list runtimes || true
-      log show --last 10m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | cut -c1-300 | tail -n 60 || true
+      log show --last 10m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | tail -n 60 || true
       tail -n 60 "$HOME/Library/Logs/CoreSimulator/CoreSimulator.log" 2>/dev/null | cut -c1-900 || true; } >&2 2>&1
   fi
   exit $result
@@ -216,7 +216,8 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   fi
 
   step "start a simulator with the runtime on the disk"
-  limited 900 xcrun simctl bootstatus "$udid" -b
+  # The first start of a new runtime prepares it. These machines need 10 to 20 minutes for that.
+  limited 3000 xcrun simctl bootstatus "$udid" -b
   xcrun simctl io "$udid" screenshot "$work/screen.png"
   [ -s "$work/screen.png" ] || fail "no screenshot"
 

@@ -1853,7 +1853,9 @@ func preReleaseAgentRejectsLinksAfterInstall(_ mode: String) throws {
 }
 
 @Test func preReleaseStatusRefusesWrongUUIDForInstallerOnlyProfile() throws {
-    let w = try ComponentWorld()
+    let w = try ComponentWorld { _, arguments in
+        arguments.starts(with: ["info", "-plist"]) ? diskInfo(["VolumeUUID": "AAAA-1111", "FilesystemType": "apfs"]) : nil
+    }
     _ = try w.install(ComponentRequest(only: ["runtime-installers"]))
     try MountLifecycleFiles.write(configuration: MountConfiguration(rootPath: w.config.root, volumeUUID: "OTHER",
         components: ["runtime-installers"]), config: w.config, fileManager: .default)
