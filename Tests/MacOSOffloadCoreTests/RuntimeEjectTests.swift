@@ -41,10 +41,11 @@ private struct UsedRuntime {
         }
     }
 
-    func eject(patience: TimeInterval = 5, serviceHome: String? = nil, isStopped: @escaping @Sendable () -> Bool = { false }) throws -> [String] {
+    func eject(patience: TimeInterval = 5, preparation: TimeInterval = 0, serviceHome: String? = nil, isStopped: @escaping @Sendable () -> Bool = { false }) throws -> [String] {
         var actions = MountActions(runner: runner, state: world.state, probe: StaticMountProbe(dead: []))
         actions.ejectPatience = 0
         actions.systemPatience = patience
+        actions.preparationPatience = preparation
         actions.serviceHome = serviceHome ?? world.config.home
         actions.isStopped = isStopped
         actions.diskSiblings = { _, _ in [] }
@@ -83,6 +84,27 @@ func theSimulatorServiceStaysWhileItIsNeeded(program: String) throws {
     #expect(used.world.attached.isEmpty)
     #expect(used.serviceEnds == 0)
     #expect(used.ends == 0)
+}
+
+/// Seen on macOS 26: the preparation ended 3 seconds before the eject gave up, and nobody had ended the
+/// service yet.
+@Test func ejectWaitsUntilMacOSHasPreparedTheRuntimeAndThenEndsTheService() throws {
+    let used = try UsedRuntime(running: [(50, service)], releasedBy: endService)
+    let tool = used.world.config.home + "/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 26.5.simruntime/Contents/Resources/update_dyld_sim_shared_cache"
+    let seen = used.seen
+    seen.update { $0.processes.append((60, tool)) }
+    let start = Date()
+    let timer = DispatchSource.makeTimerSource()
+    timer.schedule(deadline: .now() + 6)
+    timer.setEventHandler { seen.update { $0.processes.removeAll { $0.1 == tool } } }
+    timer.resume()
+    defer { timer.cancel() }
+    // Shorter than the preparation.
+    _ = try used.eject(patience: 2, preparation: 60)
+    #expect(Date().timeIntervalSince(start) >= 5)
+    #expect(used.world.attached.isEmpty)
+    #expect(used.serviceEnds == 1)
+    #expect(used.steps.value.filter { $0.contains("macOS is preparing a simulator runtime") }.count == 1, "\(used.steps.value)")
 }
 
 /// The service belongs to the person at the Mac, not to another home.

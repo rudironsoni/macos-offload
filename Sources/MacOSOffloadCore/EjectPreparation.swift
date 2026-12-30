@@ -482,15 +482,28 @@ extension MountActions {
                     prep.advice(prep.holders(on: [volume.MountPoint] + mounts.map(\.mountPoint), ignoring: []))
                 }
                 // macOS uses a runtime for up to minutes after its last simulator, and an Xcode after a build.
-                let end: ContinuousClock.Instant = .now + .seconds(systemPatience)
+                var end: ContinuousClock.Instant = .now + .seconds(systemPatience)
+                let prepared: ContinuousClock.Instant = .now + .seconds(preparationPatience)
                 let runtimes = mounts.filter(\.isRuntime)
                 var hasSaidSo = false
+                var hasNamedPreparation = false
                 let left = closeImages(mounts, flusher: MountFlusher(state: state)) { failed, closedAny in
                     if isStopped() { return true }
                     if closedAny { return false }
                     let busyRuntimes = runtimes.filter { runtime in failed.contains { $0.id == runtime.id } }
-                    guard .now < end, users().isEmpty, busyRuntimes.isEmpty
-                        || (try? prep.runsSimulator(from: busyRuntimes.map(\.mountPoint), prep.processes())) != true else { return true }
+                    let running = try? prep.processes()
+                    guard users().isEmpty,
+                          running.map({ prep.runsSimulator(from: busyRuntimes.map(\.mountPoint), $0) }) != true else { return true }
+                    if .now < prepared, let running, !preparation(in: busyRuntimes, running).isEmpty {
+                        if !hasNamedPreparation {
+                            onStep?("macOS is preparing a simulator runtime, which can take minutes. Eject goes on after that. Ctrl-C stops the eject")
+                        }
+                        hasNamedPreparation = true
+                        // The other parts of macOS let go only after it.
+                        end = .now + .seconds(systemPatience)
+                        return false
+                    }
+                    guard .now < end else { return true }
                     if !hasSaidSo {
                         onStep?("macOS is still using \(names(failed, runtimes: busyRuntimes)). Waiting up to \(Int(systemPatience)) seconds")
                     }

@@ -247,7 +247,14 @@ sys.exit([d["state"] for all in json.load(sys.stdin)["devices"].values() for d i
   settled() { ! grep -q runtimesUnseen "$HOME/Library/Application Support/macos-offload/mount-state.json"; }
   wait_for 120 "the agent did not restart the simulator service" settled
   wait_for 120 "macOS does not offer the runtime after the restart of its service" available
-  limited 900 xcrun simctl bootstatus "$udid" -b
+  # Slow, or stuck: every minute the busiest programs, and what the simulator says.
+  (while sleep 60; do
+    uptime; ps -Aceo %cpu,etime,comm -r | sed -n 2,6p
+    limited 40 xcrun simctl spawn "$udid" log show --last 1m --style compact 2>/dev/null | grep -iE 'backboardd|SpringBoard|datamigrat|error' | tail -5 | cut -c1-220 || true
+  done) & watcher=$!
+  code=0; limited 3000 xcrun simctl bootstatus "$udid" -b || code=$?
+  pkill -P "$watcher" || true; kill "$watcher" || true; wait "$watcher" 2>/dev/null || true
+  [ $code = 0 ] || fail "the simulator does not start again after the reconnect ($code)"
   xcrun simctl shutdown "$udid"
   [ -z "$can_build" ] || build || problem "Xcode does not build again"
   [ -z "$download_failed" ] || problem "$download_failed"
@@ -262,15 +269,7 @@ step "eject"
 began=$SECONDS
 # Who macOS has at work there, if the eject has to wait.
 (while sleep 5; do holders; done) & watcher=$!
-code=0; "$bin" eject >"$work/eject" 2>&1 || code=$?
-cat "$work/eject"
-# Apple prepares a runtime for minutes, as root. Eject has to say so, and to work after that.
-if [ $code != 0 ] && grep -q "still preparing a simulator runtime" "$work/eject"; then
-  prepared() { ! pgrep -f "$mounts/.*update_dyld_sim_shared_cache" >/dev/null; }
-  wait_for 1200 "macOS does not finish to prepare the runtime" prepared
-  began=$SECONDS
-  code=0; "$bin" eject || code=$?
-fi
+code=0; "$bin" eject || code=$?
 kill "$watcher"; wait "$watcher" 2>/dev/null || true
 if [ $code = 0 ]; then
   echo "    ejected after $((SECONDS - began)) s"

@@ -59,6 +59,8 @@ public struct MountActions {
     var ejectPatience: TimeInterval = 10
     /// Seconds that `macos-offload eject` waits for macOS while no program that it can see is in the way.
     var systemPatience: TimeInterval = 120
+    /// macOS prepares a runtime once as root, for minutes, and nobody can use or stop that work.
+    var preparationPatience: TimeInterval = 1200
     /// Other volumes on the disk of this device. Only tests set it.
     var diskSiblings: @Sendable (String, [MountEntry]) -> [MountEntry] = { DiskFamily.siblings(of: $0, in: $1) }
     var diskExit: DiskExiting
