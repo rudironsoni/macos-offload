@@ -80,7 +80,12 @@ func aFolderOfAPulledDiskIsDeadFromTheFirstQuestionOn() throws {
     let state = SystemMountState()
     var device: String?
     defer {
-        if let device, (try? state.attachments().attachments(of: image).isEmpty) == false { try? hdiutil("detach", "-force", device) }
+        // macOS can take the dead image away between the question and the detach. It only has to be gone.
+        func isAttached() -> Bool { (try? state.attachments().attachments(of: image).isEmpty) != true }
+        if let device, isAttached() {
+            _ = try? SystemCommandRunner().run("/usr/bin/hdiutil", arguments: ["detach", "-force", device], environment: [:])
+            #expect(!isAttached())
+        }
         if (try? state.mounts().entry(at: ssd)) != nil { try? hdiutil("detach", "-force", ssd) }
         try? FileManager.default.removeItem(atPath: work)
     }
