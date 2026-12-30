@@ -121,7 +121,7 @@ jobs:
         run: bash scripts/verify-simulator.sh
 
   xcode:
-    name: A real Xcode ${{ matrix.part }} on an external disk on ${{ matrix.os }}
+    name: A real Xcode ${{ matrix.part }} on ${{ matrix.disk || 'an external disk' }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -131,8 +131,10 @@ jobs:
           - {os: macos-26, part: runtime}
           # macOS 27. Its first Xcode has no runtime for most iPhones.
           - {os: xcode-27, part: runtime, select: /Applications/Xcode_27.2.app}
-    # The import of a runtime alone took 40 minutes on macOS 27, and the first start more than 15.
-    timeout-minutes: 180
+          # Is the first start as slow without the external disk?
+          - {os: xcode-27, part: internal, disk: the internal disk, select: /Applications/Xcode_27.2.app}
+    # The import of a runtime alone took 40 minutes on macOS 27, and the first start 50.
+    timeout-minutes: 240
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.0

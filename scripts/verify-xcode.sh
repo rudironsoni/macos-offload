@@ -1,6 +1,7 @@
 #!/bin/bash
 # Use a real Xcode (app) or a real Apple simulator runtime (runtime) from the external disk: copy it
 # there, build or start a simulator with it, pull the disk meanwhile, reconnect and use it again.
+# "internal" only times the first start of the same runtime from the internal disk, to compare.
 #
 # It changes the home folder of the machine it runs on, so it only runs on GitHub's own machines.
 set -euo pipefail
@@ -9,7 +10,7 @@ if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-ho
   exit 64
 fi
 part=${1:-}
-case "$part" in app|runtime) ;; *) echo "usage: verify-xcode.sh app|runtime" >&2; exit 64 ;; esac
+case "$part" in app|runtime|internal) ;; *) echo "usage: verify-xcode.sh app|runtime|internal" >&2; exit 64 ;; esac
 bin="$PWD/.build/debug/macos-offload"
 work=$(cd "$(mktemp -d "$RUNNER_TEMP/offload-xcode.XXXXXXXX")" && pwd -P)
 disk="$work/disk.sparseimage" ssd="$work/SSD" root="$work/SSD/offload"
@@ -32,6 +33,30 @@ unplugged() { ! connected; }
 pull() {
   scripts/unannounced-pull.sh launchd "$ssd"
 }
+# Slow, or stuck: every minute the busiest programs, and every fifth what the programs of the start do.
+record_start() { # udid
+  local n=0 name pid
+  while sleep 60; do
+    n=$((n + 1)); uptime; ps -Aceo %cpu,etime,comm -r | sed -n 2,6p
+    iostat -d -c 2 -w 2 | tail -1
+    limited 40 xcrun simctl spawn "$1" log show --last 1m --style compact 2>/dev/null | grep -iE 'backboardd|SpringBoard|datamigrat|error' | tail -5 | cut -c1-220 || true
+    [ $((n % 5)) = 0 ] || continue
+    for name in securityd com.apple.datamigrator; do
+      pid=$(ps -axo pid,command | grep -E "\.simruntime/.*/$name( |\$)" | grep -v grep | awk 'NR == 1 { print $1 }') || true
+      [ -n "$pid" ] || continue
+      echo "    what $name ($pid) does:"
+      limited 60 sudo sample "$pid" 2 2>/dev/null | sed -n '/^Call graph/,/^Total number/p' | grep -E '^ +[+!:| ]*[0-9]+ ' | head -45 | cut -c1-170 || true
+    done
+  done
+}
+start_simulator() { # udid
+  local watcher code=0 began=$SECONDS
+  record_start "$1" & watcher=$!
+  limited 5400 xcrun simctl bootstatus "$1" -b || code=$?
+  pkill -P "$watcher" || true; kill "$watcher" || true; wait "$watcher" 2>/dev/null || true
+  [ $code = 0 ] || return $code
+  echo "    started after $((SECONDS - began)) s"
+}
 report() {
   result=$?
   trap - EXIT
@@ -47,9 +72,11 @@ trap report EXIT
 step "the machine"
 sw_vers -productVersion
 df -h / | tail -1
-hdiutil create -quiet -size 200g -type SPARSE -fs APFS -volname OffloadXcode "$disk"
-connect
-mkdir "$root"
+if [ "$part" != internal ]; then
+  hdiutil create -quiet -size 200g -type SPARSE -fs APFS -volname OffloadXcode "$disk"
+  connect
+  mkdir "$root"
+fi
 
 if [ "$part" = app ]; then
   mounts="$HOME/Library/Developer/Offload/Xcodes"
@@ -140,6 +167,17 @@ print([r["version"] for r in json.load(sys.stdin)["runtimes"] if r["identifier"]
   echo "    version $version ($number), image $image, CoreSimulator $(defaults read /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Info CFBundleVersion)"
   mount | grep CoreSimulator || true
 
+  if [ "$part" = internal ]; then
+    step "start a simulator with the runtime on the internal disk"
+    device=$(xcrun simctl list runtimes -j | python3 -c '
+import json, sys
+print([[d for d in r["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][-1]["identifier"] for r in json.load(sys.stdin)["runtimes"] if r["identifier"] == sys.argv[1]][0])' "$identifier")
+    udid=$(xcrun simctl create "On the internal disk" "$device" "$identifier")
+    start_simulator "$udid" || fail "the simulator does not start from the internal disk ($?)"
+    step "$part verification passed"
+    exit 0
+  fi
+
   step "install the runtime folder on the disk"
   "$bin" mounts install --profile yolo --only runtimes --load --root "$root"
   mounted || fail "the runtime folder is not on the disk"
@@ -216,8 +254,8 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   fi
 
   step "start a simulator with the runtime on the disk"
-  # The first start of a new runtime prepares it. These machines need 10 to 20 minutes for that.
-  limited 3000 xcrun simctl bootstatus "$udid" -b
+  # The first start of a new runtime prepares it: 13 minutes on macOS 26 and up to 50 with Xcode 27.
+  start_simulator "$udid" || fail "the simulator does not start ($?)"
   xcrun simctl io "$udid" screenshot "$work/screen.png"
   [ -s "$work/screen.png" ] || fail "no screenshot"
 
@@ -247,14 +285,7 @@ sys.exit([d["state"] for all in json.load(sys.stdin)["devices"].values() for d i
   settled() { ! grep -q runtimesUnseen "$HOME/Library/Application Support/macos-offload/mount-state.json"; }
   wait_for 120 "the agent did not restart the simulator service" settled
   wait_for 120 "macOS does not offer the runtime after the restart of its service" available
-  # Slow, or stuck: every minute the busiest programs, and what the simulator says.
-  (while sleep 60; do
-    uptime; ps -Aceo %cpu,etime,comm -r | sed -n 2,6p
-    limited 40 xcrun simctl spawn "$udid" log show --last 1m --style compact 2>/dev/null | grep -iE 'backboardd|SpringBoard|datamigrat|error' | tail -5 | cut -c1-220 || true
-  done) & watcher=$!
-  code=0; limited 3000 xcrun simctl bootstatus "$udid" -b || code=$?
-  pkill -P "$watcher" || true; kill "$watcher" || true; wait "$watcher" 2>/dev/null || true
-  [ $code = 0 ] || fail "the simulator does not start again after the reconnect ($code)"
+  start_simulator "$udid" || fail "the simulator does not start again after the reconnect ($?)"
   xcrun simctl shutdown "$udid"
   [ -z "$can_build" ] || build || problem "Xcode does not build again"
   [ -z "$download_failed" ] || problem "$download_failed"
