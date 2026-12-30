@@ -27,7 +27,29 @@ wait_for() { # seconds, description, command
 }
 mounted() { mount | grep -Fq " on $devices ("; }
 unmounted() { ! mounted; }
-connect() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$ssd" "$disk"; }
+# Seen once on macOS 15: this took 14 minutes and failed. Normal is a second.
+connect() {
+  local code=0 watcher
+  (sleep 60; stuck) >&2 & watcher=$!
+  hdiutil attach -nobrowse -owners on -mountpoint "$ssd" "$disk" || code=$?
+  pkill -P "$watcher" 2>/dev/null || true
+  kill "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
+  [ $code = 0 ] || { echo "hdiutil attach answered $code" >&2; return $code; }
+}
+# Who is in the way of an attach: the disk services of macOS, or our agent.
+stuck() {
+  local name pid
+  echo "    the attach takes longer than 60 s"
+  hdiutil info & sleep 10; kill $! 2>/dev/null || echo "    hdiutil info answered"
+  for name in hdiutil diskimages-helper diskimagesiod diskarbitrationd macos-offload; do
+    for pid in $(pgrep -x "$name"); do
+      echo "--- $name $pid"
+      sudo sample "$pid" 1 -mayDie 2>/dev/null | sed -n '/Call graph/,/Total number/p' | head -60 || true
+    done
+  done
+  sudo log show --last 3m --style compact --info --predicate 'process == "diskarbitrationd" OR process == "diskimages-helper" OR process == "diskimagesiod" OR subsystem == "io.github.rudironsoni.macos-offload"' | cut -c1-240 | tail -80 || true
+}
 agent_log() { log show --last 10m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | tail -n 60 || true; }
 # What the agent did in this step, and whether the machine itself is slow.
 explain() { # how far back
