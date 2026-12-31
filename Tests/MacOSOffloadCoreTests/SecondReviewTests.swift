@@ -93,6 +93,44 @@ private func attachAttempts(_ world: ComponentWorld) -> Int {
     withExtendedLifetime(context) {}
 }
 
+/// A folder that stays without a reason cannot be explained afterwards. Seen once on macOS 27.0.
+@Test(arguments: ["answers", "no image", "other image", "image there"])
+func aFolderThatStaysAfterAPullSaysWhy(kind: String) throws {
+    let world = try ComponentWorld(probe: StaticMountProbe(dead: []))
+    _ = try world.install(ComponentRequest(only: ["archives"]))
+    let mount = try #require(Components.mounts(ids: ["archives"], config: world.config).first)
+    try FileManager.default.moveItem(atPath: world.config.root, toPath: world.config.root + ".away")
+    let image: String? = switch kind {
+    case "answers": mount.imagePath
+    case "other image": world.config.root + "/lost/Foreign.sparsebundle"
+    case "image there": world.config.root + ".away"
+    default: nil
+    }
+    let state = FakeMountState(
+        mounts: [MountEntry(device: "/dev/disk60s1", mountPoint: mount.mountPoint, fileSystem: "apfs", ownersIgnored: false)],
+        attachments: image.map { [DiskImageAttachment(imagePath: $0, devices: ["/dev/disk60"], mountPoints: [mount.mountPoint])] } ?? [])
+    let actions = MountActions(runner: world.runner, state: state, probe: StaticMountProbe(dead: []))
+
+    let error = #expect(throws: CommandError.self) { try actions.reconcile(config: world.config, dryRun: false) }
+
+    let reason = switch kind {
+    case "answers": "it still answers: alive"
+    case "other image": "another image is mounted there"
+    case "image there": "its image can still be reached"
+    default: "macOS lists no image for it"
+    }
+    #expect(error?.message.contains("still mounted: \(mount.mountPoint) (\(reason))") == true, "\(error?.message ?? "")")
+    #expect(!world.runner.commands.contains { $0.contains("eject force") })
+}
+
+@Test func theProbeSaysWhatMacOSAnswered() throws {
+    let folder = try engineTemporaryDirectory()
+    let live = SystemMountProbe().ask(mountPoint: folder)
+    #expect(!live.isDead)
+    #expect(live.text == "times ok, sync ok")
+    #expect(SystemMountProbe().ask(mountPoint: folder + "/missing").text == "open \(String(cString: strerror(ENOENT)))")
+}
+
 private struct LateProbe: MountProbing {
     let dead: LockedBox<Bool>
     func isDead(mountPoint: String) -> Bool { dead.value }

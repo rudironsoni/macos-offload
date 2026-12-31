@@ -36,6 +36,7 @@
 - Stop and name the attached images when the saved list `mounts.json` is lost, instead of forgetting them. The agent still saves them every second.
 - Release the folders of a pulled SSD also while programs still use them, and keep trying until they are gone. They could stay in the way, even after the SSD was back.
 - Release the folders of a pulled SSD also when another disk or a leftover folder is at its path.
+- Say why a folder of a pulled SSD stays, and write each try to the log.
 - Close images together before sleep, uninstall and compact, so that one busy image does not use up the time of the others.
 - Leave new images with rebuildable data out of Time Machine.
 - Download runtimes for iOS 18 and later with Apple's own command, by version or build number. Take the build of the normal runtime from Apple's public list, because some iPhones have one of their own with the same version.

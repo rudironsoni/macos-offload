@@ -461,15 +461,16 @@ public struct MountActions {
                 // accept writes that are lost, and block the next attach. Release the dead ones so
                 // the locked folders show through.
                 var problems: [String] = []
+                var reasons: [String: String] = [:]
                 do {
                     let effective = effectiveConfig(config)
-                    _ = try releaseOrphanedAttachments(config: effective, dryRun: false)
+                    _ = try releaseOrphanedAttachments(config: effective, dryRun: false) { reasons[$0] = $1 }
                     try lockEmptyBareMountFolders(config: effective)
                 } catch {
                     problems.append(describe(error))
                 }
                 if let left = try? stillMounted(config: config), !left.isEmpty {
-                    problems.append("still mounted: " + left.joined(separator: ", "))
+                    problems.append("still mounted: " + left.map { "\($0) (\(reasons[$0] ?? "macOS lists no image for it"))" }.joined(separator: ", "))
                 }
                 if !problems.isEmpty {
                     message = ([message] + problems).joined(separator: "; ")
@@ -623,29 +624,56 @@ public struct MountActions {
     /// - mounted on a managed folder: force-ejected only when the probe proves the mount dead;
     /// - one of this install's images, attached but not mounted: ejected without force;
     /// - anything else, including an image mounted somewhere unrelated: left alone.
-    public func releaseOrphanedAttachments(config: StorageConfig, dryRun: Bool) throws -> [String] {
+    ///
+    /// `onKept` gets each managed folder that is left alone, and why.
+    public func releaseOrphanedAttachments(
+        config: StorageConfig, dryRun: Bool, onKept: (String, String) -> Void = { _, _ in }
+    ) throws -> [String] {
         var actions: [String] = []
         let managedMounts = try ManagedMounts.installed(config: config, fileManager: fileManager)
-        for attachment in try state.attachments() where isGone(attachment.imagePath) {
+        for attachment in try state.attachments() {
             let managedMountPoints = attachment.mountPoints.filter { mountPoint in
                 managedMounts.contains { PathMatching.same($0.mountPoint, mountPoint) }
+            }
+            func keep(_ reason: String) {
+                for mount in managedMounts where managedMountPoints.contains(where: { PathMatching.same($0, mount.mountPoint) }) {
+                    onKept(mount.mountPoint, reason)
+                }
+            }
+            guard isGone(attachment.imagePath) else {
+                keep("its image can still be reached")
+                continue
             }
             if !managedMountPoints.isEmpty {
                 guard managedMountPoints.count == attachment.mountPoints.count,
                       managedMountPoints.allSatisfy({ point in
                           managedMounts.contains { PathMatching.same($0.mountPoint, point)
                               && Self.isImage(attachment.imagePath, of: $0, root: config.root) }
-                      }) else { continue }
+                      }) else {
+                    keep("another image is mounted there")
+                    continue
+                }
                 if dryRun {
                     actions.append("release \(managedMountPoints.joined(separator: ", ")) if it no longer answers")
-                } else if managedMountPoints.allSatisfy({ probe.isDead(mountPoint: $0) }) {
+                    continue
+                }
+                if let alive = managedMountPoints.lazy.map({ probe.ask(mountPoint: $0) }).first(where: { !$0.isDead }) {
+                    keep("it still answers: \(alive.text)")
+                } else {
                     let dead = managedMounts.filter { mount in managedMountPoints.contains { PathMatching.same($0, mount.mountPoint) } }
                     markForCheck(dead, config: config)
                     for mount in dead {
                         try stopZombies(in: mount, attachment: attachment)
                     }
-                    guard try state.attachments().contains(attachment) else { continue }
+                    guard try state.attachments().contains(attachment) else {
+                        keep("macOS changed its image meanwhile")
+                        continue
+                    }
+                    let folders = managedMountPoints.joined(separator: ", ")
+                    logger.notice("releasing the dead folder \(folders, privacy: .public)")
                     actions.append(contentsOf: try eject(attachment, force: true, dryRun: false))
+                    logger.notice("released \(folders, privacy: .public)")
+                    keep("macOS keeps it after the release")
                 }
             } else if attachment.mountPoints.isEmpty,
                       managedMounts.contains(where: { Self.isImage(attachment.imagePath, of: $0, root: config.root) }) {

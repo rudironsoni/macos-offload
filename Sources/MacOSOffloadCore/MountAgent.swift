@@ -437,6 +437,8 @@ final class MountAgentContext: @unchecked Sendable {
             let workItem = DispatchWorkItem { [weak self] in
                 guard let self, window.valid() else { return }
                 self.retryWorkItem = nil
+                // The same error is logged only once. This tells a wait from a call that hangs.
+                self.logger.notice("try \(self.retryIndex, privacy: .public) after a failure")
                 self.reconcile(window)
             }
             retryWorkItem = workItem

@@ -314,26 +314,47 @@ public enum MountStateFactory {
 /// mount and fails on a mount whose disk was pulled.
 public protocol MountProbing: Sendable {
     func isDead(mountPoint: String) -> Bool
+    func ask(mountPoint: String) -> MountAnswer
+}
+
+/// `text` is what macOS said, for the log and the message about a folder that stays.
+public struct MountAnswer: Sendable {
+    public let isDead: Bool
+    public let text: String
+}
+
+extension MountProbing {
+    public func ask(mountPoint: String) -> MountAnswer {
+        let isDead = isDead(mountPoint: mountPoint)
+        return MountAnswer(isDead: isDead, text: isDead ? "dead" : "alive")
+    }
 }
 
 public struct SystemMountProbe: MountProbing {
     public init() {}
 
-    public func isDead(mountPoint: String) -> Bool {
+    public func isDead(mountPoint: String) -> Bool { ask(mountPoint: mountPoint).isDead }
+
+    public func ask(mountPoint: String) -> MountAnswer {
+        func text(_ code: Int32) -> String { code == 0 ? "ok" : String(cString: strerror(code)) }
         let descriptor = open(mountPoint, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard descriptor >= 0 else {
-            return Self.meansDead(errno)
+            let code = errno
+            return MountAnswer(isDead: Self.meansDead(code), text: "open \(text(code))")
         }
         defer { close(descriptor) }
         // A clean full sync can succeed from cache even on a dead attachment.
         // Set the existing timestamps via the same descriptor to force metadata
         // through the device without moving the directory's modification time.
         var metadata = stat()
-        guard fstat(descriptor, &metadata) == 0 else { return Self.answerMeansDead(errno) }
-        if futimens(descriptor, [metadata.st_atimespec, metadata.st_mtimespec]) != 0, Self.answerMeansDead(errno) {
-            return true
+        guard fstat(descriptor, &metadata) == 0 else {
+            let code = errno
+            return MountAnswer(isDead: Self.answerMeansDead(code), text: "stat \(text(code))")
         }
-        return fcntl(descriptor, F_FULLFSYNC) == -1 && Self.answerMeansDead(errno)
+        let times = futimens(descriptor, [metadata.st_atimespec, metadata.st_mtimespec]) == 0 ? 0 : errno
+        if Self.answerMeansDead(times) { return MountAnswer(isDead: true, text: "times \(text(times))") }
+        let sync = fcntl(descriptor, F_FULLFSYNC) == -1 ? errno : 0
+        return MountAnswer(isDead: Self.answerMeansDead(sync), text: "times \(text(times)), sync \(text(sync))")
     }
 
     /// The folder is open, so an error about a wrong descriptor or a missing file or folder is not
