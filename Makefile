@@ -19,6 +19,8 @@ test:
 	@swift test
 
 check-makefile:
+	@# CI generates metadata in the working tree. The committed fallback must remain unstamped.
+	@git show ":$(METADATA)" | grep -Fx '    public static let commit = ""' >/dev/null || { echo "stale build stamp in $(METADATA)" >&2; exit 1; }
 	@$(MAKE) --no-print-directory --dry-run generate-version-source check-docs check-no-machine-defaults smoke-cli >/dev/null
 
 generate-version-source:
@@ -113,9 +115,7 @@ smoke-cli:
 	fi; \
 	tmp_parent="$${TMPDIR:-/tmp}"; \
 	tmp_parent="$${tmp_parent%/}"; \
-	tmp="$$tmp_parent/macos-offload-cli-smoke.$$"; \
-	rm -rf "$$tmp"; \
-	mkdir -p "$$tmp"; \
+	tmp="$$(mktemp -d "$$tmp_parent/macos-offload-cli-smoke.XXXXXX")"; \
 	trap 'rm -rf "$$tmp"' EXIT INT TERM; \
 	require_output() { \
 	  description="$$1"; \
@@ -174,8 +174,11 @@ smoke-cli:
 	require_output "xcodes profile dry-run" "==> Set XCODES_DIRECTORY for launchd sessions" "$$output"; \
 	reject_output "xcodes profile dry-run" "XcodeApps.sparsebundle" "$$output"; \
 	reject_output "xcodes profile dry-run" "/Applications/Xcodes" "$$output"; \
-	output="$$("$$bin" xcodes env install --directory /Applications/Xcodes --dry-run)"; \
-	require_output "xcodes env install dry-run" "export XCODES_DIRECTORY=/Applications/Xcodes" "$$output"; \
+	expect_failure "$$bin" xcodes env install --directory "$$tmp/Xcodes" --dry-run; \
+	grep -F "Create it first, or connect its disk" "$$tmp/stderr" >/dev/null; \
+	mkdir "$$tmp/Xcodes"; \
+	output="$$("$$bin" xcodes env install --directory "$$tmp/Xcodes" --dry-run)"; \
+	require_output "xcodes env install dry-run" "export XCODES_DIRECTORY=$$tmp/Xcodes" "$$output"; \
 	if "$$bin" doctor --root "$$tmp/missing-root" --skip-simctl --json >"$$tmp/doctor.json" 2>"$$tmp/doctor.err"; then \
 	  echo "expected doctor to fail for missing root" >&2; \
 	  exit 1; \
@@ -225,9 +228,7 @@ check-release-artifact:
 	  echo "unexpected archive name: $$archive_name, expected $$expected" >&2; \
 	  exit 1; \
 	fi; \
-	tmp="$${TMPDIR:-/tmp}/macos-offload-release-smoke.$$"; \
-	rm -rf "$$tmp"; \
-	mkdir -p "$$tmp"; \
+	tmp="$$(mktemp -d "$${TMPDIR:-/tmp}/macos-offload-release-smoke.XXXXXX")"; \
 	trap 'rm -rf "$$tmp"' EXIT INT TERM; \
 	cp "$$archive" "$$checksum" "$$tmp/"; \
 	( \

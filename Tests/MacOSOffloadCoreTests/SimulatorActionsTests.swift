@@ -24,18 +24,20 @@ import Testing
     #expect(output == "== Devices ==\n")
 }
 
-@Test func simulatorRecreateDeletesCreatesBootsAndWaits() throws {
+@Test func simulatorRecreateCreatesBootsAndWaitsBeforeDeleting() throws {
     let runner = RecordingRunner { _, arguments, environment in
         switch arguments {
-        case ["simctl", "shutdown", "Orlix"]:
+        case ["simctl", "list", "devices", "-j"]:
+            return ProcessResult(exitCode: 0, stdout: #"{"devices":{"runtime":[{"name":"Orlix","udid":"11111111-2222-3333-4444-555555555555","state":"Booted"}]}}"#, stderr: "")
+        case ["simctl", "shutdown", "11111111-2222-3333-4444-555555555555"]:
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")
-        case ["simctl", "delete", "Orlix"]:
+        case ["simctl", "delete", "11111111-2222-3333-4444-555555555555"]:
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")
         case ["simctl", "create", "Orlix", "com.apple.CoreSimulator.SimDeviceType.iPhone-17", "com.apple.CoreSimulator.SimRuntime.iOS-26-5"]:
-            return ProcessResult(exitCode: 0, stdout: "NEW-UDID\n", stderr: "")
-        case ["simctl", "boot", "NEW-UDID"]:
+            return ProcessResult(exitCode: 0, stdout: "66666666-7777-8888-9999-000000000000\n", stderr: "")
+        case ["simctl", "boot", "66666666-7777-8888-9999-000000000000"]:
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")
-        case ["simctl", "bootstatus", "NEW-UDID", "-b"]:
+        case ["simctl", "bootstatus", "66666666-7777-8888-9999-000000000000", "-b"]:
             #expect(environment["SIMCTL_CHILD_BOOTSTATUS_TIMEOUT"] == "42")
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")
         default:
@@ -52,19 +54,22 @@ import Testing
     )
 
     #expect(plan == [
-        "xcrun simctl delete Orlix",
         "xcrun simctl create Orlix com.apple.CoreSimulator.SimDeviceType.iPhone-17 com.apple.CoreSimulator.SimRuntime.iOS-26-5",
-        "xcrun simctl boot NEW-UDID",
-        "xcrun simctl bootstatus NEW-UDID -b"
+        "xcrun simctl boot 66666666-7777-8888-9999-000000000000",
+        "xcrun simctl bootstatus 66666666-7777-8888-9999-000000000000 -b",
+        "xcrun simctl shutdown 11111111-2222-3333-4444-555555555555",
+        "xcrun simctl delete 11111111-2222-3333-4444-555555555555"
     ])
 }
 
 @Test func simulatorRecreateAcceptsAlreadyBootedDevice() throws {
     let runner = RecordingRunner { _, arguments, _ in
         switch arguments {
+        case ["simctl", "list", "devices", "-j"]:
+            return ProcessResult(exitCode: 0, stdout: #"{"devices":{}}"#, stderr: "")
         case ["simctl", "create", "Orlix", "device", "runtime"]:
-            return ProcessResult(exitCode: 0, stdout: "BOOTED-UDID\n", stderr: "")
-        case ["simctl", "boot", "BOOTED-UDID"]:
+            return ProcessResult(exitCode: 0, stdout: "66666666-7777-8888-9999-000000000000\n", stderr: "")
+        case ["simctl", "boot", "66666666-7777-8888-9999-000000000000"]:
             return ProcessResult(exitCode: 2, stdout: "", stderr: "Unable to boot device in current state: Booted")
         default:
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")
@@ -79,7 +84,7 @@ import Testing
         bootTimeoutSeconds: 5
     )
 
-    #expect(plan.contains("xcrun simctl boot BOOTED-UDID"))
+    #expect(plan.contains("xcrun simctl boot 66666666-7777-8888-9999-000000000000"))
 }
 
 @Test func simulatorVerifyBootsSpawnsAndCapturesScreenshot() throws {
@@ -127,20 +132,22 @@ import Testing
 @Test func simulatorResetCanVerifyNewDevice() throws {
     let runner = RecordingRunner { _, arguments, environment in
         switch arguments {
-        case ["simctl", "shutdown", "Orlix"]:
+        case ["simctl", "list", "devices", "-j"]:
+            return ProcessResult(exitCode: 0, stdout: #"{"devices":{"runtime":[{"name":"Orlix","udid":"11111111-2222-3333-4444-555555555555","state":"Booted"}]}}"#, stderr: "")
+        case ["simctl", "shutdown", "11111111-2222-3333-4444-555555555555"]:
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")
-        case ["simctl", "delete", "Orlix"]:
+        case ["simctl", "delete", "11111111-2222-3333-4444-555555555555"]:
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")
         case ["simctl", "create", "Orlix", "device", "runtime"]:
-            return ProcessResult(exitCode: 0, stdout: "RESET-UDID\n", stderr: "")
-        case ["simctl", "boot", "RESET-UDID"]:
+            return ProcessResult(exitCode: 0, stdout: "66666666-7777-8888-9999-000000000000\n", stderr: "")
+        case ["simctl", "boot", "66666666-7777-8888-9999-000000000000"]:
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")
-        case ["simctl", "bootstatus", "RESET-UDID", "-b"]:
+        case ["simctl", "bootstatus", "66666666-7777-8888-9999-000000000000", "-b"]:
             #expect(environment["SIMCTL_CHILD_BOOTSTATUS_TIMEOUT"] == "11")
             return ProcessResult(exitCode: 0, stdout: "Finished\n", stderr: "")
-        case ["simctl", "spawn", "RESET-UDID", "/bin/echo", "responsive"]:
+        case ["simctl", "spawn", "66666666-7777-8888-9999-000000000000", "/bin/echo", "responsive"]:
             return ProcessResult(exitCode: 0, stdout: "responsive\n", stderr: "")
-        case ["simctl", "io", "RESET-UDID", "screenshot", "/tmp/reset.png"]:
+        case ["simctl", "io", "66666666-7777-8888-9999-000000000000", "screenshot", "/tmp/reset.png"]:
             return ProcessResult(exitCode: 0, stdout: "Wrote screenshot\n", stderr: "")
         default:
             return ProcessResult(exitCode: 99, stdout: "", stderr: "unexpected \(arguments)")
@@ -158,12 +165,13 @@ import Testing
     )
 
     #expect(plan == [
-        "xcrun simctl delete Orlix",
         "xcrun simctl create Orlix device runtime",
-        "xcrun simctl boot RESET-UDID",
-        "xcrun simctl bootstatus RESET-UDID -b",
-        "xcrun simctl spawn RESET-UDID /bin/echo responsive",
-        "xcrun simctl io RESET-UDID screenshot /tmp/reset.png"
+        "xcrun simctl boot 66666666-7777-8888-9999-000000000000",
+        "xcrun simctl bootstatus 66666666-7777-8888-9999-000000000000 -b",
+        "xcrun simctl spawn 66666666-7777-8888-9999-000000000000 /bin/echo responsive",
+        "xcrun simctl io 66666666-7777-8888-9999-000000000000 screenshot /tmp/reset.png",
+        "xcrun simctl shutdown 11111111-2222-3333-4444-555555555555",
+        "xcrun simctl delete 11111111-2222-3333-4444-555555555555"
     ])
 }
 
@@ -212,11 +220,11 @@ import Testing
 @Test func simulatorOpenByUDIDAcceptsAlreadyBootedError() throws {
     let runner = RecordingRunner { executable, arguments, _ in
         switch (executable, arguments) {
-        case ("/usr/bin/xcrun", ["simctl", "boot", "BOOTED-UDID"]):
+        case ("/usr/bin/xcrun", ["simctl", "boot", "66666666-7777-8888-9999-000000000000"]):
             return ProcessResult(exitCode: 2, stdout: "", stderr: "Unable to boot device in current state: Booted")
-        case ("/usr/bin/xcrun", ["simctl", "bootstatus", "BOOTED-UDID", "-b"]):
+        case ("/usr/bin/xcrun", ["simctl", "bootstatus", "66666666-7777-8888-9999-000000000000", "-b"]):
             return ProcessResult(exitCode: 0, stdout: "Device already booted, nothing to do.\n", stderr: "")
-        case ("/usr/bin/open", ["-a", "Simulator", "--args", "-CurrentDeviceUDID", "BOOTED-UDID"]):
+        case ("/usr/bin/open", ["-a", "Simulator", "--args", "-CurrentDeviceUDID", "66666666-7777-8888-9999-000000000000"]):
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")
         case ("/usr/bin/osascript", ["-e", "tell application \"Simulator\" to activate"]):
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")
@@ -227,12 +235,12 @@ import Testing
 
     let plan = try SimulatorActions(runner: runner).open(
         name: nil,
-        udid: "BOOTED-UDID",
+        udid: "66666666-7777-8888-9999-000000000000",
         bootTimeoutSeconds: 5
     )
 
-    #expect(plan.contains("xcrun simctl boot BOOTED-UDID"))
-    #expect(plan.contains("open -a Simulator --args -CurrentDeviceUDID BOOTED-UDID"))
+    #expect(plan.contains("xcrun simctl boot 66666666-7777-8888-9999-000000000000"))
+    #expect(plan.contains("open -a Simulator --args -CurrentDeviceUDID 66666666-7777-8888-9999-000000000000"))
 }
 
 @Test func simulatorOpenByNameRequiresUDIDWhenNameIsAmbiguous() {
@@ -266,9 +274,11 @@ import Testing
 @Test func simulatorRecreateFailsWhenBootstatusFails() {
     let runner = RecordingRunner { _, arguments, _ in
         switch arguments {
+        case ["simctl", "list", "devices", "-j"]:
+            return ProcessResult(exitCode: 0, stdout: #"{"devices":{}}"#, stderr: "")
         case ["simctl", "create", "Orlix", "device", "runtime"]:
-            return ProcessResult(exitCode: 0, stdout: "UDID\n", stderr: "")
-        case ["simctl", "bootstatus", "UDID", "-b"]:
+            return ProcessResult(exitCode: 0, stdout: "66666666-7777-8888-9999-000000000000\n", stderr: "")
+        case ["simctl", "bootstatus", "66666666-7777-8888-9999-000000000000", "-b"]:
             return ProcessResult(exitCode: 65, stdout: "", stderr: "Data Migration Failed")
         default:
             return ProcessResult(exitCode: 0, stdout: "", stderr: "")

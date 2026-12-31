@@ -33,7 +33,7 @@ import Testing
         validateSimctl: false
     )
 
-    #expect(report.passed)
+    #expect(report.checks.filter { $0.status == .fail }.map(\.label) == [MissingSavedState.label])
     #expect(report.checks.contains(DoctorCheck(.pass, "CoreSimulator Devices uses managed sparsebundle backend", detail: config.deviceStoreImage)))
 }
 
@@ -57,15 +57,7 @@ import Testing
             stdout: "image-path      : \(config.cacheImage)\n",
             stderr: ""
         ),
-        "/usr/sbin/diskutil": ProcessResult(
-            exitCode: 0,
-            stdout: """
-            Volume Name:              XcodeSimulatorDevicesAPFS
-            File System Personality:  APFS
-            Owners:                   Enabled
-            """,
-            stderr: ""
-        )
+        "/usr/sbin/diskutil": diskInfo(["VolumeName": "XcodeSimulatorDevicesAPFS", "FilesystemType": "apfs"])
     ])
 
     let report = Doctor(runner: runner).run(
@@ -107,7 +99,7 @@ import Testing
         validateSimctl: false
     )
 
-    #expect(report.passed)
+    #expect(report.checks.filter { $0.status == .fail }.map(\.label) == [MissingSavedState.label])
     #expect(!report.checks.contains { $0.label.contains("CoreSimulator Caches") })
 }
 
@@ -188,8 +180,8 @@ import Testing
         validateSimctl: true
     )
 
-    #expect(!report.passed)
-    #expect(report.checks.contains(DoctorCheck(.fail, "simctl runtimes has available runtimes", detail: "== Runtimes ==")))
+    #expect(report.checks.filter { $0.status == .fail }.map(\.label) == [MissingSavedState.label])
+    #expect(report.checks.contains(DoctorCheck(.warn, "No simulator runtime is installed", detail: "simulators need one: Xcode > Settings > Components")))
 }
 
 private struct DoctorRunner: CommandRunning {
@@ -221,7 +213,7 @@ private func createDoctorFixture(config: StorageConfig) throws {
 }
 
 private func temporaryDirectory() throws -> String {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory())
+    let url = URL(fileURLWithPath: testFolder)
         .appendingPathComponent("macos-offload-test-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url.path

@@ -2,13 +2,26 @@ import Foundation
 
 public enum MountStatusFormatter {
     public static func messages(for report: MountStatusReport) -> [String] {
-        if let lifecycle = report.lifecycle, lifecycle.state != .ready {
-            let detail = lifecycle.lastError.map { ": \($0)" } ?? ""
-            return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"]
+        var history: [String] = []
+        if let sleep = report.lifecycle?.lastSleep {
+            history.append("Last sleep \(sleep.startedAt.ISO8601Format()) - \(sleep.summary)")
+            for (id, result) in sleep.components.sorted(by: { $0.key < $1.key }) {
+                history.append("  \(id) - \(result)")
+            }
+            if let wake = sleep.wake { history.append("Last wake - \(wake)") }
         }
+        if report.isOffline {
+            return report.checks.filter { $0.status != .pass }.map(\.humanLine) + history
+        }
+        if let lifecycle = report.lifecycle, lifecycle.state != .ready {
+            let interrupted = ": still running, or interrupted. If nothing runs, run macos-offload mounts repair"
+            let detail = lifecycle.lastError.map { ": \($0)" } ?? (lifecycle.state == .reconciling ? interrupted : "")
+            return ["FAIL mount lifecycle \(lifecycle.state.rawValue)\(detail)"] + localProblems(report) + history
+        }
+        let space = report.space?.lines ?? []
         let problemChecks = report.checks.filter { $0.status != .pass }
         if !problemChecks.isEmpty {
-            return problemChecks.map(\.humanLine)
+            return problemChecks.map(\.humanLine) + space + history
         }
 
         var messages: [String] = []
@@ -22,9 +35,32 @@ public enum MountStatusFormatter {
         }
 
         if messages.isEmpty, report.passed {
-            return ["OK all configured mount checks passed"]
+            messages = ["OK all configured mount checks passed"]
         }
-        return messages
+        return messages + space + history + availableMessages(for: report)
+    }
+
+    /// The mounts explain themselves in the lifecycle line. These do not.
+    private static func localProblems(_ report: MountStatusReport) -> [String] {
+        report.checks.filter { $0.status != .pass && $0.isAboutThisMac }.map(\.humanLine)
+    }
+
+    /// One line about what this version could also move, when the install is healthy.
+    private static func availableMessages(for report: MountStatusReport) -> [String] {
+        guard let components = report.components, components.contains(where: \.installed) else {
+            return []
+        }
+        func line(_ tier: ComponentTier, _ label: String, _ extra: String) -> String? {
+            let hasRuntime = components.contains { $0.installed && $0.id == "runtime-image" }
+            let others = components.filter { !$0.installed && !$0.pinned && !$0.isLeftOut && $0.supported && $0.tier == tier }
+            let ids = others.map(\.id).filter { $0 != "runtime-image" && !(hasRuntime && $0 == "runtimes") }
+            return ids.isEmpty ? nil
+                : "\(label): \(ids.joined(separator: ", ")). To add: macos-offload mounts install\(extra) --only \(ids.joined(separator: ","))"
+        }
+        return [
+            line(.standard, "NOTE not installed", ""),
+            line(.yolo, "NOTE not installed, risky when unplugged", " --profile yolo")
+        ].compactMap { $0 }
     }
 
     private static func message(for check: DoctorCheck) -> String? {
@@ -70,7 +106,7 @@ public enum MountStatusFormatter {
         case "xcode-apps":
             return "Xcode applications"
         default:
-            return id
+            return Components.component(id)?.title ?? id
         }
     }
 }

@@ -26,6 +26,33 @@ public enum ActionLogFormatter {
         if let path = suffix(after: "not mounted ", in: action) {
             return "\(displayName(for: path)) is already unmounted"
         }
+        if action.hasPrefix("release attached image ") || action.hasPrefix("/usr/sbin/diskutil eject force /dev/disk") || action.hasPrefix("/usr/sbin/diskutil eject /dev/disk") {
+            return "Detach stale sparsebundle attachment"
+        }
+        if action.hasPrefix("/usr/sbin/diskutil eject <device>") || action.hasPrefix("/usr/sbin/diskutil image attach --noMount ") {
+            return nil
+        }
+        if let path = suffix(after: "/usr/sbin/diskutil eject ", in: action) ?? suffix(after: "release image at ", in: action) {
+            return "Unmount \(displayName(for: path))"
+        }
+        if action.hasPrefix("/usr/sbin/diskutil image create blank ") {
+            return "Create \(displayName(for: action)) sparsebundle"
+        }
+        if action.hasPrefix("/sbin/newfs_apfs ") {
+            return nil
+        }
+        if action.hasPrefix("/usr/sbin/diskutil image attach ") {
+            if let mountPoint = value(after: " --mountPoint ", in: action) {
+                return "Mount \(displayName(for: mountPoint))"
+            }
+            return "Attach sparsebundle"
+        }
+        if action.hasPrefix("reserve ") {
+            return "Reserve free space on the external volume"
+        }
+        if action.hasPrefix("release the free-space reserve") {
+            return "Release the free-space reserve"
+        }
         if action.hasPrefix("/usr/bin/hdiutil detach /dev/disk") {
             return "Detach stale sparsebundle attachment"
         }
@@ -43,7 +70,8 @@ public enum ActionLogFormatter {
             return attachMessage(for: action)
         }
         if action.hasPrefix("mv ") {
-            let source = action.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+            // A quoted path may hold spaces: "mv '/a/iOS DeviceSupport' /b".
+            let source = value(after: "mv ", in: action) ?? ""
             return "Back up existing \(displayName(for: source))"
         }
         if action.hasPrefix("write ") {
@@ -122,6 +150,31 @@ public enum ActionLogFormatter {
         }
         if normalized.contains("Xcode/Archives") || normalized.contains("Archives.sparsebundle") {
             return "Xcode Archives"
+        }
+        if normalized.contains("iOS DeviceSupport") || normalized.contains("iOSDeviceSupport.sparsebundle") {
+            return "iOS device support files"
+        }
+        for platform in ["watchOS", "tvOS", "visionOS", "macOS"]
+        where normalized.contains(platform + " DeviceSupport") || normalized.contains(platform + "DeviceSupport.sparsebundle") {
+            return platform + " device support files"
+        }
+        if normalized.contains("UserData/Previews") || normalized.contains("Previews.sparsebundle") {
+            return "SwiftUI preview data"
+        }
+        if normalized.hasSuffix("/.rustup") || normalized.contains("Rustup.sparsebundle") {
+            return "Rust toolchains"
+        }
+        if normalized.contains("Caches/JetBrains") || normalized.contains("JetBrains.sparsebundle") {
+            return "JetBrains IDE caches and indexes"
+        }
+        if normalized.contains("XCTestDevices") {
+            return "Simulator devices made by test runs"
+        }
+        if normalized.hasSuffix("/mounts.json") {
+            return "saved configuration"
+        }
+        if normalized.hasSuffix("/mount-state.json") {
+            return "saved state"
         }
         if normalized.contains("CoreSimulator/Caches") || normalized.contains("Caches.sparsebundle") {
             return "CoreSimulator Caches"

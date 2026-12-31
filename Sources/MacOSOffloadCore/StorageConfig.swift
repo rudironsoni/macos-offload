@@ -24,6 +24,9 @@ public struct StorageConfig: Codable, Equatable, Sendable {
     public let mountSystemHelperPath: String
     public let mountUserLaunchAgentPath: String
     public let mountSystemLaunchDaemonPath: String
+    /// Where the root was while images that are still attached got attached. macOS lists them there,
+    /// even after the disk got another name. See `AttachedRoots`.
+    var earlierRoots: [String]?
 
     public init(
         root: String,
@@ -58,6 +61,16 @@ public struct StorageConfig: Codable, Equatable, Sendable {
         self.mountSystemHelperPath = "/Library/PrivilegedHelperTools/io.github.rudironsoni.macos-offload.mounts-system"
         self.mountUserLaunchAgentPath = "\(normalizedHome)/Library/LaunchAgents/io.github.rudironsoni.macos-offload.mounts-user.plist"
         self.mountSystemLaunchDaemonPath = "/Library/LaunchDaemons/io.github.rudironsoni.macos-offload.mounts-system.plist"
+    }
+
+    /// The same configuration with the storage root somewhere else.
+    public func replacingRoot(_ newRoot: String) -> StorageConfig {
+        StorageConfig(root: newRoot, home: home, shimDirectory: shimDirectory, apfsDeviceVolumeName: apfsDeviceVolumeName)
+    }
+
+    /// A preallocated file on the external volume. Deleting it frees room when the volume is full.
+    public var spaceReservePath: String {
+        "\(xcodeRoot)/.macos-offload-reserve"
     }
 
     public var xcrunShim: String {
@@ -166,8 +179,10 @@ public struct StorageConfig: Codable, Equatable, Sendable {
 public enum RootResolver {
     public static func resolveRoot(
         explicitRoot: String?,
+        home: String? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        runner: CommandRunning = SystemCommandRunner()
+        runner: CommandRunning = SystemCommandRunner(),
+        state: MountStateReading? = nil
     ) throws -> String {
         if let explicitRoot, !explicitRoot.isEmpty {
             return explicitRoot
@@ -182,9 +197,7 @@ public enum RootResolver {
 
         if let volumeUUID,
            !volumeUUID.isEmpty,
-           let result = try? runner.run("/usr/sbin/diskutil", arguments: ["info", volumeUUID], environment: [:]),
-           result.succeeded,
-           let mountPoint = TextParsers.volumeMountPoint(fromDiskutilInfo: result.stdout),
+           let mountPoint = (try? VolumeInfo.read(volumeUUID, runner: runner))?.MountPoint,
            !mountPoint.isEmpty {
             return mountPoint
         }
@@ -193,6 +206,42 @@ public enum RootResolver {
             return "/Volumes/\(volumeName)"
         }
 
-        throw CommandError("missing storage root. Pass --root PATH or set MACOS_OFFLOAD_ROOT.", exitCode: 78)
+        // What setup or install saved. Every use of it still checks the volume's UUID.
+        if let home, let saved = try MountLifecycleFiles.loadConfiguration(config: StorageConfig(root: "/", home: home), fileManager: .default) {
+            return saved.rootPath
+        }
+
+        if let home, let missing = try MissingSavedState.find(home: home, root: nil, state: state ?? MountStateFactory.matching(runner)) {
+            throw missing.error
+        }
+        throw CommandError("no disk is set up for \(home ?? "this user"). Run macos-offload setup, or pass --root PATH or set MACOS_OFFLOAD_ROOT.", exitCode: 78)
+    }
+}
+
+extension StorageConfig {
+    var appMount: String { home + "/Library/Developer/Offload/Xcodes" }
+    var runtimeInstallers: String { xcodeRoot + "/RuntimeInstallers" }
+    var userProfiles: String { home + "/Library/Developer/CoreSimulator/Profiles" }
+    var runtimeImageMount: String { home + "/Library/Developer/Offload/RuntimeImage" }
+    var imageProfiles: String { runtimeImageMount + "/Library/Developer/CoreSimulator/Profiles" }
+
+    public func appsDirectory() throws -> String {
+        let saved = try MountLifecycleFiles.loadConfiguration(config: self, fileManager: .default)
+        return try Components.installedIDs(saved: saved).contains("xcode-apps") ? appMount : xcodeRoot
+    }
+}
+
+extension ManagedMount {
+    var readOnlyRuntime: Bool { id == "runtime-image" }
+    var isRuntime: Bool { readOnlyRuntime || id == "runtimes" }
+}
+
+extension Array where Element == ManagedMount {
+    // Consumers detach before providers. Preserve the order of independent stores.
+    var detachOrder: [ManagedMount] {
+        filter { !$0.isRuntime && $0.id != "xcode-apps" } + filter(\.isRuntime) + filter { $0.id == "xcode-apps" }
+    }
+    func profileArguments(_ config: StorageConfig) -> [String] {
+        contains(where: \.readOnlyRuntime) ? ["--profiles", config.imageProfiles] : []
     }
 }

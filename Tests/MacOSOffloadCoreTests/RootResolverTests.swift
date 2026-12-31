@@ -42,11 +42,7 @@ import Testing
         explicitRoot: nil,
         environment: ["MACOS_OFFLOAD_VOLUME_UUID": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"],
         runner: StubRunner(
-            result: ProcessResult(
-                exitCode: 0,
-                stdout: "   Mount Point:              /Volumes/UUIDXcode\n",
-                stderr: ""
-            )
+            result: diskInfo(["MountPoint": "/Volumes/UUIDXcode"])
         )
     )
 

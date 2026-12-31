@@ -11,8 +11,13 @@ permissions:
 
 jobs:
   build-test:
-    name: Build and Test
-    runs-on: macos-15
+    name: Build and Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS 15 makes disk images with hdiutil, macOS 26 with diskutil. Both must work.
+        os: [macos-15, macos-26]
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.0
@@ -26,23 +31,134 @@ jobs:
         run: make check-makefile
 
       - name: Build
+        id: build
         run: swift build
 
       - name: Test
+        timeout-minutes: 30
+        env:
+          # Also run the tests that attach disposable disk images. One test at a time, because
+          # some of them stop when another test runs xcodebuild.
+          MACOS_OFFLOAD_DISK_TESTS: "1"
+        run: swift test --no-parallel
+
+      # A step that fails does not hide the results of the ones after it.
+      - name: Verify user mounts on a disposable APFS image
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: bash scripts/verify-user-image.sh
+
+      - name: Unplug and reconnect a disk under the real agent
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 12
+        run: bash scripts/verify-agent.sh
+
+      - name: Pull a disk during writes and look for damage in the image
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 5
-        run: swift test
+        run: bash scripts/verify-image-after-pull.sh
+
+      - name: Check the agent that launchd runs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 12
+        run: bash scripts/verify-agent.sh --load
+
+      - name: Unplug a disk during writes and count what is lost
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 5
+        run: bash scripts/verify-unplug.sh
+
+      - name: Upgrade from a running 0.3.3
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 8
+        run: bash scripts/verify-upgrade.sh
+
+      - name: Use real tools with, without and again with the disk
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 12
+        env:
+          NEEDED: brew gradle
+          # uv has no offline source for a Python.
+          NETWORK: "1"
+        run: bash scripts/verify-tools-offline.sh
 
       - name: Guard against machine-specific defaults
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make check-no-machine-defaults
 
       - name: Validate docs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make check-docs
 
       - name: Smoke version command
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make smoke-version
 
       - name: Smoke CLI behavior
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make smoke-cli
 
       - name: Smoke release artifact
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: make check-release-artifact
+
+  simulator:
+    name: Real simulators on an external disk on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      - name: Build
+        run: swift build
+
+      - name: Move, use, unplug and restore real simulators
+        run: bash scripts/verify-simulator.sh
+
+  xcode:
+    name: A real Xcode ${{ matrix.part }} on an external disk on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-26, part: app}
+          - {os: macos-26, part: runtime}
+          # macOS 27. Its first Xcode has no runtime for most iPhones.
+          # Four pulls, because the runtime folder stayed after one of the first ten.
+          - {os: xcode-27, part: runtime, select: /Applications/Xcode_27.2.app, volume: 1, rounds: 4}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+
+      - name: Build
+        run: swift build
+
+      - name: Select the Xcode
+        if: ${{ matrix.select }}
+        run: sudo xcode-select -s ${{ matrix.select }}
+
+      - name: Copy, use, unplug and use again
+        env:
+          VOLUME: ${{ matrix.volume }}
+          ROUNDS: ${{ matrix.rounds }}
+        run: bash scripts/verify-xcode.sh ${{ matrix.part }}
+
+  release-rehearsal:
+    name: Release and Homebrew rehearsal
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.0
+        with:
+          fetch-depth: 0
+
+      - name: Build the release and upgrade with Homebrew, without publishing
+        run: bash scripts/rehearse-release.sh

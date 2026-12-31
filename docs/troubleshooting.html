@@ -52,6 +52,27 @@
           Use JSON when you need exact labels and details. Use the normal output for quick terminal checks.
         </p>
 
+        <h2>Status says OFFLINE</h2>
+        <p>
+          The SSD is not connected, or it is locked. This is not a fault. Connect or unlock it. The agent mounts everything again and you can check with <code>macos-offload mounts status</code>.
+        </p>
+
+        <h2>The agent is turned off, old or blocked</h2>
+        <p>
+          <code>mounts status</code> says which one it is. Turn the agent on in System Settings, General, Login Items &amp; Extensions. If macOS blocks access to the SSD, allow <code>macos-offload</code> in Privacy &amp; Security under Files &amp; Folders or Full Disk Access. After an update of the tool the old agent keeps running. In the last two cases run this command.
+        </p>
+        <pre><code>macos-offload mounts repair --load</code></pre>
+
+        <h2>brew doctor warns about another brew</h2>
+        <p>
+          It found the launcher in <code>~/.local/bin</code>, which keeps downloads on the SSD. The warning is harmless. Do not follow its advice about PATH. To avoid it, run <code>macos-offload mounts uninstall --only homebrew</code>.
+        </p>
+
+        <h2>A tool is not found or says permission denied</h2>
+        <p>
+          Toolchains, SDKs, browsers and models that you moved to the SSD are locked while it is away, so that the tool does not download them again to the Mac. Some tools only say that a command is not found. Check <code>macos-offload mounts status</code> first.
+        </p>
+
         <h2>Need the full command log</h2>
         <p>
           Action commands show concise steps by default. Re-run the same command with <code>--verbose</code> to see both the readable summary and the underlying commands sent to macOS tools.
@@ -67,6 +88,41 @@ macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope 
         <h2>Managed path is a symlink</h2>
         <p>
           Replace the symlink with a real directory before using <code>mounts install</code>. Symlinked mount parents can fail under CoreSimulator.
+        </p>
+
+        <h2>Permission denied in DerivedData, Archives or Devices</h2>
+        <p>
+          The external disk is not mounted. The managed folders are read-only on purpose while their images are away, so that nothing is written to the internal disk by mistake.
+          Connect the disk and check the state.
+        </p>
+        <pre><code>macos-offload mounts status --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user
+macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user</code></pre>
+
+        <h2>Local files block a remount</h2>
+        <p>The agent leaves the files in place and requests a macOS notification with the repair command. If the notification is hidden, check the unified log. Reconnect the original disk, close Xcode and Simulator, shut down booted devices and preview the command.</p>
+        <pre><code>log show --last 1h --predicate 'subsystem == "io.github.rudironsoni.macos-offload" AND category == "mount-agent"'
+macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user --backup-only --dry-run</code></pre>
+        <p>Repeat without <code>--dry-run</code> to put local files in a verified backup and mount the existing image. The agent never merges the two copies.</p>
+
+        <h2>Stale attachment after reconnecting</h2>
+        <p>A listed mount may have lost its backing disk. Check <code>mounts status --verbose</code> and run <code>mounts repair</code> with the original root and home. Before releasing a proven dead device image the tool attempts shutdown in that set only. If CoreSimulator can no longer read it, check the agent log and verify simulator state after recovery.</p>
+
+        <h2>The external disk is full</h2>
+        <p>
+          macOS ejects the image that is being written when the disk has no room left. Release the reserve file, repair, delete what you do not need, then restore the reserve.
+        </p>
+        <pre><code>macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --release
+macos-offload mounts repair --root "$MACOS_OFFLOAD_ROOT" --home "$HOME" --scope user
+macos-offload mounts reserve --root "$MACOS_OFFLOAD_ROOT" --restore</code></pre>
+
+        <h2>Cannot read the mount table or list attached disk images</h2>
+        <p>
+          The command stopped because it could not find out what is mounted. It does not guess. Run it again. If the error stays, restart the Mac and report the full message.
+        </p>
+
+        <h2>Mounted from a different backend after renaming the external volume</h2>
+        <p>
+          The images stay mounted and usable, but their recorded path no longer exists, so the tool will not touch them. Close Xcode and Simulator, eject the disk in Finder, and connect it again.
         </p>
 
         <h2>Managed path uses another backend</h2>

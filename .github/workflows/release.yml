@@ -57,12 +57,23 @@ jobs:
           cd "$(dirname "$CHECKSUM")"
           shasum -a 256 -c "$(basename "$CHECKSUM")"
 
+      - name: Take the notes from the changelog
+        id: notes
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          NOTES: ${{ runner.temp }}/notes.md
+        run: |
+          # A tag from before 1.0.0 does not have the script.
+          if [ -f scripts/release-notes.sh ]; then bash scripts/release-notes.sh "$TAG" > "$NOTES"; else : > "$NOTES"; fi
+          if [ ! -s "$NOTES" ]; then echo "generate=true" >> "$GITHUB_OUTPUT"; fi
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@v3.0.1
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/notes.md
+          generate_release_notes: ${{ steps.notes.outputs.generate == 'true' }}
           files: |
             ${{ steps.build.outputs.archive }}
             ${{ steps.build.outputs.checksum }}

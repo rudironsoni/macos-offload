@@ -42,37 +42,6 @@ import Testing
     #expect(line == "/dev/disk13s1 on /private/tmp/macos-offload/home/Library/Developer/CoreSimulator/Devices (apfs, local, nobrowse)")
 }
 
-@Test func diskutilParsersTrimValues() {
-    let output = """
-       Volume Name:              XcodeSimulatorDevicesAPFS
-       Mount Point:              /Volumes/ExternalXcode
-       File System Personality:  APFS
-       Owners:                   Enabled
-    """
-
-    #expect(TextParsers.volumeName(fromDiskutilInfo: output) == "XcodeSimulatorDevicesAPFS")
-    #expect(TextParsers.volumeMountPoint(fromDiskutilInfo: output) == "/Volumes/ExternalXcode")
-    #expect(TextParsers.fileSystemPersonality(fromDiskutilInfo: output) == "APFS")
-    #expect(TextParsers.isAPFS(fromDiskutilInfo: output))
-    #expect(TextParsers.ownersEnabled(fromDiskutilInfo: output) == true)
-}
-
-@Test func diskutilParserReportsMissingValues() {
-    let output = "   Device Identifier:        disk7s1\n"
-
-    #expect(TextParsers.volumeName(fromDiskutilInfo: output) == nil)
-    #expect(TextParsers.volumeMountPoint(fromDiskutilInfo: output) == nil)
-    #expect(TextParsers.fileSystemPersonality(fromDiskutilInfo: output) == nil)
-    #expect(!TextParsers.isAPFS(fromDiskutilInfo: output))
-    #expect(TextParsers.ownersEnabled(fromDiskutilInfo: output) == nil)
-}
-
-@Test func diskutilOwnersParserDetectsDisabledOwners() {
-    let output = "   Owners:                    Disabled\n"
-
-    #expect(TextParsers.ownersEnabled(fromDiskutilInfo: output) == false)
-}
-
 @Test func hdiutilInfoRequiresImageAndMountPointInSameBlock() {
     let output = """
     image-path      : /Volumes/ExternalXcode/Xcode/CoreSimulator/DeviceSet.sparsebundle

@@ -47,13 +47,15 @@ import Testing
         }
     }
 
-    let report = XcodesCompatibilityActions(
+    var tool = XcodesCompatibilityActions(
         runner: runner,
         environment: ["XCODES_DIRECTORY": config.xcodeRoot, "PATH": "/usr/bin:/bin"]
-    ).doctor(config: config, requireXcodes: false, strict: false)
+    )
+    tool.places = try placesWithAnXcode()
+    let report = tool.doctor(config: config, requireXcodes: false, strict: false)
 
     #expect(report.passed)
-    #expect(report.warningCount == 1)
+    #expect(report.warningCount == 4)
     #expect(report.checks.contains { $0.status == .warn && $0.label == "xcodes executable is optional" })
     #expect(report.checks.contains { $0.status == .pass && $0.label == "External Xcode applications directory exists" })
     #expect(report.checks.contains { $0.status == .pass && $0.label == "simctl runtimes has available runtimes" })
@@ -71,15 +73,13 @@ import Testing
 }
 
 @Test func xcodesEnvironmentInstallDryRunUsesExplicitDirectoryWithoutRoot() throws {
+    let folder = try temporaryDirectory()
     let actions = try XcodesCompatibilityActions(
         runner: XcodesCompatibilityRunner { _, _, _ in ProcessResult(exitCode: 0, stdout: "", stderr: "") },
         environment: [:]
-    ).installEnvironment(directory: "/Applications/Xcodes", dryRun: true)
+    ).installEnvironment(directory: folder, dryRun: true)
 
-    #expect(actions == [
-        "/bin/launchctl setenv XCODES_DIRECTORY /Applications/Xcodes",
-        "export XCODES_DIRECTORY=/Applications/Xcodes"
-    ])
+    #expect(actions == ["/bin/launchctl setenv XCODES_DIRECTORY \(folder)", "export XCODES_DIRECTORY=\(folder)"])
 }
 
 private final class XcodesCompatibilityRunner: CommandRunning, @unchecked Sendable {
@@ -101,11 +101,11 @@ private final class XcodesCompatibilityRunner: CommandRunning, @unchecked Sendab
 }
 
 private func createXcodesFixture(config: StorageConfig) throws {
-    try FileManager.default.createDirectory(atPath: config.mountXcodeAppsImage, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(atPath: config.xcodeRoot + "/Xcode.app/Contents/Developer", withIntermediateDirectories: true)
 }
 
 private func temporaryDirectory() throws -> String {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory())
+    let url = URL(fileURLWithPath: testFolder)
         .appendingPathComponent("macos-offload-xcodes-test-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url.path
