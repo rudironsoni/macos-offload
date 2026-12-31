@@ -272,27 +272,12 @@ print(found[0]["bundlePath"], [d for d in found[0]["supportedDeviceTypes"] if d[
   xcrun simctl io "$udid" screenshot "$work/screen.png"
   [ -s "$work/screen.png" ] || fail "no screenshot"
 
-  # Temporary: what the folder answers and what the agent does, when it stays.
-  examine() {
-    local device agent
-    mount | grep -F " on $mounts ("
-    device=$(mount | awk -v p="$mounts" 'index($0, " on " p " (") { print $1 }')
-    for one in "${device%s*}" "$(hdiutil info | awk '/^image-path/ { own = /Runtimes.sparsebundle/ } own && /^\/dev\/disk[0-9]+[ \t]/ { print $1; exit }')"; do
-      echo "    $one"; limited 40 python3 scripts/ask-dead.py "$mounts" "$one" 5 || echo "    no answer ($?)"
-    done
-    agent=$(launchctl print "gui/$(id -u)/io.github.rudironsoni.macos-offload.mounts-user" | awk '$1 == "pid" { print $3; exit }')
-    limited 60 sudo sample "$agent" 2 -file "$work/sample" >/dev/null 2>&1 && sed -n '/^Call graph/,/^Total number/p' "$work/sample" | cut -c1-200 | head -120
-    ps -axo pid,stat,etime,comm | grep -E "launchd_sim|diskimages|$mounts" | head -20
-    limited 60 log show --last 3m --style compact --info --predicate 'subsystem == "io.github.rudironsoni.macos-offload"' | cut -c1-500 | tail -20
-  }
   for round in $(seq "${ROUNDS:-1}"); do
     step "pull the disk while it runs, round $round"
     pull
     released() { ! mounted; }
-    stays=
-    for _ in $(seq 60); do mounted || break; sleep 1; done
-    if mounted; then stays=1; problem "round $round: the dead runtime folder stays"; examine || true; fi
-    if [ -z "$stays" ] && (echo stray >"$mounts/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
+    wait_for 180 "the dead runtime folder was not released" released
+    if (echo stray >"$mounts/stray") 2>/dev/null; then fail "a write reached the internal disk"; fi
     limited 60 xcrun simctl list devices >/dev/null || fail "simctl hangs without the disk"
     # What macOS says about it does not matter here. It must end.
     code=0; limited 120 xcrun simctl shutdown "$udid" >"$work/out" 2>&1 || code=$?

@@ -121,7 +121,7 @@ jobs:
         run: bash scripts/verify-simulator.sh
 
   xcode:
-    name: A real Xcode ${{ matrix.part }} on an external disk on ${{ matrix.os }} ${{ matrix.again }}
+    name: A real Xcode ${{ matrix.part }} on an external disk on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -130,9 +130,8 @@ jobs:
           - {os: macos-26, part: app}
           - {os: macos-26, part: runtime}
           # macOS 27. Its first Xcode has no runtime for most iPhones.
-          # Temporary: twice, with four pulls each.
+          # Four pulls, because the runtime folder stayed after one of the first ten.
           - {os: xcode-27, part: runtime, select: /Applications/Xcode_27.2.app, volume: 1, rounds: 4}
-          - {os: xcode-27, part: runtime, select: /Applications/Xcode_27.2.app, volume: 1, rounds: 4, again: 2}
     timeout-minutes: 120
     steps:
       - name: Checkout
