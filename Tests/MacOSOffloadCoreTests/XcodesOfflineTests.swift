@@ -555,10 +555,11 @@ func aRuntimeWithProtectedPartsNamesTheWholeImage(_ isFolder: Bool) throws {
     }
 }
 
-@Test func untestedComponentsSaySo() {
-    for id in ["runtimes", "runtime-image"] {
-        #expect(Components.all.first { $0.id == id }?.title.contains("experimental, not tested with a real") == true, "\(id)")
-    }
+@Test func experimentalComponentsSaySo() {
+    func title(_ id: String) -> String { Components.all.first { $0.id == id }?.title ?? "" }
+    #expect(title("runtime-image").contains("experimental, not tested with a real"))
+    // Tested with Apple's runtimes on macOS 26 and 27, but one unplug on macOS 27 left the folder behind.
+    #expect(title("runtimes").contains("experimental") && !title("runtimes").contains("not tested"))
 }
 
 // MARK: - adopt

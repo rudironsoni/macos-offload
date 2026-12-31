@@ -524,7 +524,8 @@ extension XcodesCompatibilityActions {
         let unfinished = unfinishedCopies(in: folder, prefix: ".runtime-")
         let plan = ["Copy and verify the runtimes in \(image) at \(folder)", "Keep \(image). When the runtime works, you can delete it to free its space on the disk.",
                     Self.xcode26Limit] + unfinished
-            + ["Experimental: not tested with a real Apple runtime"]
+            + ["The copy can take 20 minutes or more.",
+               "Experimental: in one of 14 tests with Xcode 27 the folder of the runtimes stayed after the SSD was pulled"]
         // Unpacked it only gets larger.
         try requireSpace(StorageTransfer.info(image)?.st_size ?? 0, on: config, and: folder, unfinished: unfinished, freeBytes: freeBytes)
         if dryRun {

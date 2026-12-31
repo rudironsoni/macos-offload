@@ -164,7 +164,7 @@ Each managed folder is a component. `macos-offload components` lists them, says 
 | `ollama` (yolo) | `~/.ollama/models` |
 | `colima` (yolo) | `~/.colima` |
 
-`macos-offload components` also says whether the data of a component can be built again, downloaded again, or cannot be made again, and on which macOS versions it was tested with a real disk. `runtimes` and `runtime-image` are experimental: they are not tested with a real Apple runtime.
+`macos-offload components` also says whether the data of a component can be built again, downloaded again, or cannot be made again, and on which macOS versions it was tested with a real disk. `runtimes` and `runtime-image` are experimental. `runtime-image` is not tested with a real Apple runtime.
 
 If one of the optional folders is a link that you made yourself, the `yolo` profile leaves it as it is. If you name the component, the install is refused and says why.
 
@@ -302,9 +302,9 @@ You can run `xcodes adopt` again to finish an adoption. It checks the copy that 
 
 ### External simulator runtimes
 
-These modes are experimental and not tested with a real Apple runtime. Apple's system runtimes and `/Library/Developer/CoreSimulator` stay internal. Use `macos-offload xcodes runtime-download "iOS 26.2"` to download an installer to the SSD. For iOS and tvOS 18, watchOS 11, visionOS 2 and later it uses Apple's own `xcodebuild -downloadPlatform`. Older versions need the Xcodes CLI. A build number works too, for example `"iOS 24B8117"`. Some iPhones have a runtime of their own with the same version as the normal one. The tool finds the normal one in Apple's public list of runtimes and asks for exactly that build. This alone does not install a runtime. The command prints the line that installs it on the internal disk. Use trusted Apple files. Choose one of these two modes.
+These modes are experimental. The writable runtimes are tested with Apple's runtimes for Xcode 26 and 27, on test Macs and not with a cable that is really pulled. In one of 14 tests with Xcode 27 the folder of the runtimes stayed after the disk was gone, and the cause is not known. The read-only runtime is not tested with a real Apple runtime. Apple's system runtimes and `/Library/Developer/CoreSimulator` stay internal. Use `macos-offload xcodes runtime-download "iOS 26.2"` to download an installer to the SSD. For iOS and tvOS 18, watchOS 11, visionOS 2 and later it uses Apple's own `xcodebuild -downloadPlatform`. Older versions need the Xcodes CLI. A build number works too, for example `"iOS 24B8117"`. Some iPhones have a runtime of their own with the same version as the normal one. The tool finds the normal one in Apple's public list of runtimes and asks for exactly that build. This alone does not install a runtime. The command prints the line that installs it on the internal disk. Use trusted Apple files. Choose one of these two modes.
 
-**Writable runtimes** use an APFS sparsebundle in the folder where macOS itself looks for runtimes, so Xcode, `xcodebuild` and `simctl` can all find them. Point the import to Apple's installer. It opens the installer read-only, copies and compares the runtimes in it, and closes it again. It needs no administrator password. You can stop it with Ctrl-C and run it again.
+**Writable runtimes** use an APFS sparsebundle in the folder where macOS itself looks for runtimes, so Xcode, `xcodebuild` and `simctl` can all find them. Point the import to Apple's installer. It opens the installer read-only, copies and compares the runtimes in it, and closes it again. It needs no administrator password. It can take 20 minutes or more. You can stop it with Ctrl-C and run it again.
 
 ```sh
 macos-offload mounts install --profile yolo --only runtimes --dry-run

@@ -133,8 +133,8 @@ public enum Components {
                 mountPoint: config.appMount, volumeName: "OffloadXcodes", defaultSize: "300g",
                 requiredOwner: "user", requiredMode: "0755")]
         },
-        Component(id: "runtimes", title: "Writable simulator runtimes (experimental, not tested with a real Apple runtime)", tier: .yolo,
-                  whenUnplugged: "simulators using external runtimes become unavailable until reconnected", data: .downloadable) { config in
+        Component(id: "runtimes", title: "Writable simulator runtimes (experimental)", tier: .yolo,
+                  whenUnplugged: "simulators using external runtimes become unavailable until reconnected", data: .downloadable, testedMacOS: [26, 27]) { config in
             [ManagedMount(id: "runtimes", scope: .user, imagePath: config.coreSimulatorRoot + "/Runtimes.sparsebundle",
                 mountPoint: config.userProfiles + "/Runtimes", volumeName: "OffloadRuntimes", defaultSize: "200g",
                 requiredOwner: "user", requiredMode: "0755")]

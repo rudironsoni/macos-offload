@@ -1290,6 +1290,7 @@ private func cache(_ folder: String) throws -> String {
     #expect(ids(.rebuildable) == ["derived-data", "device-support", "device-support-watchos", "device-support-tvos", "device-support-visionos", "device-support-macos", "previews", "test-devices"])
     #expect(records.first { $0.id == "archives" }?.testedMacOS == [15, 26, 27])
     #expect(records.first { $0.id == "docker" }?.testedMacOS == [])
+    #expect(records.first { $0.id == "runtimes" }?.testedMacOS == [26, 27])
     let text = try run(tool, ["components", "--home", home]).stdout
     #expect(text.contains("cannot be made again") && text.contains("Tested with a real disk on macOS 15, 26, 27") && text.contains("Not tested"))
     // By allToolFoldersStayEmptyWhileTheDiskIsAway and scripts/verify-tools-offline.sh.
